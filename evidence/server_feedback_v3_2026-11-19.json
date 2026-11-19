@@ -1,0 +1,57 @@
+{
+  "provenance": "User-reported server summary in this conversation; raw reports, binary and gdb transcript are on the server and were not independently executed or obtained by the development agent.",
+  "tested_release": "0.3.0",
+  "tested_commit": "5951d840e61e3bc97a308e41eeae6bb36db35ca3",
+  "deployment_cann": "9.2.1",
+  "internal_lb": {
+    "reported_artifact": "results/internal_lb_source_v3.json",
+    "selector": "DPLBAsyncMPClient.get_core_engine_for_request",
+    "installed_source": "/vllm-workspace/vllm/vllm/v1/engine/core_client.py",
+    "installed_source_sha256_prefix_only": "f9f091f3",
+    "score": "max(client_count * inflight, waiting + running), choose minimum; rotate when idle",
+    "reads_prompt_prefix": false,
+    "cache_reset_routes": {},
+    "interpretation": "Previous full cached-token count is not evidence of prefix-aware internal routing. The sequential benchmark cache contamination remains unresolved."
+  },
+  "native_build": {
+    "reported_artifact": "results/native_build_v3.json",
+    "passed": true,
+    "architecture": "aarch64",
+    "compiler": "GCC 11.4",
+    "python": "3.12.16",
+    "upstream_commit_prefix": "dd2bf77",
+    "verified_upstream_files": 18,
+    "x86_avx_aes_flags": false,
+    "binary": ".build/native/ludo_binding.cpython-312-aarch64-linux-gnu.so",
+    "binary_bytes": 378064,
+    "binary_sha256_prefix_only": "9bb24206",
+    "elapsed_s": 19.6,
+    "additional_dependency": "libssl-dev (CPU compilation headers; openssl/evp.h was missing)"
+  },
+  "native_validation": {
+    "reported_artifact": "results/native_validation_v3.json",
+    "passed": false,
+    "stage": "starting",
+    "worker_exit_code": -11,
+    "signal": "SIGSEGV",
+    "isolated_reproduction": "Import, construction and empty lookup/locate succeed; every insert crashes at any tested capacity.",
+    "gdb": {
+      "stack": ["ControlPlaneLudo::putItem+284", "ControlPlaneLudo::insert", "LudoControlPlane::insert"],
+      "instruction": "str x4, [x3, #8]",
+      "slot": 255,
+      "bucket": "0xFFFFFFFF / invalid bucket base"
+    },
+    "reported_root_cause": "Unsigned plain char converts target_slot=-1 to 255, skips target_slot<0 search, then passes target_slot!=-1 and writes an invalid bucket/slot.",
+    "other_reported_sentinels": ["slotWithNewKey=-1", "firstUnusedNewSlot=-1"]
+  },
+  "development_source_audit": {
+    "scope": "Static inspection of the pinned source, separate from server execution",
+    "additional_signedness_dependencies": [
+      "Both FindFreeSlot return types and BFS free_slot",
+      "Othello negative status codes",
+      "Four Othello signed left expressions for packed bit access"
+    ],
+    "fix_release": "0.3.1",
+    "actual_aarch64_fix_retest": "pending"
+  }
+}

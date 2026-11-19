@@ -1,0 +1,26 @@
+{
+  "provenance": "User-provided design document, read in full; recommendations are not evidence of delivered functionality.",
+  "source_workspace_relative": "KVCompass_vLLM-Ascend_910B4_实施方案.md",
+  "review_release": "0.3.1",
+  "adopted_for_next_iterations": [
+    "Select DP rank inside the existing 2411 API after request rendering; reuse prompt_token_ids",
+    "Explicit off/shadow/active modes, supported text scope and original selector fallback",
+    "Call original selector exactly once; preserve explicit rank, inflight, outputs and abort lifecycle",
+    "Observe actual engine_index separately from recommended rank; no fake shadow reservations",
+    "Add phase-aware reservations and release prefill estimates after first token",
+    "Compare raw, observed, shadow, exact active and native active under verifiable cache initial state",
+    "Measure long-context buckets, mixed traffic and SLO goodput",
+    "Treat DP2xTP4 as a separate layout, namespace and calibration",
+    "Validate CPU tier, replication and WAN independently after the in-process baseline"
+  ],
+  "corrections_or_deferred_assumptions": [
+    "The current package is src/kvcompass_ascend, not the draft kvcompass_vllm file tree",
+    "Local Ascend source directory has no Git metadata to prove the reference commit/tag claim",
+    "Preserve the validated PUB bind / SUB connect direction; an explicit IPv4 publisher URI can change that contract",
+    "Current token digest and vLLM native block hash are distinct identity protocols; no blind replacement",
+    "Installed OpenAPI has no reset route; future reset acceptance needs all-rank acknowledgements and clear events",
+    "In-process integration is planned, not delivered in this bugfix release"
+  ],
+  "ordered_exit_gates": ["native portability oracle", "exact in-process shadow", "supported active lifecycle", "fair A0-A4 measurement", "second topology and CPU extensions"],
+  "detailed_plan": "docs/08_native_portability_and_inprocess_plan.md"
+}

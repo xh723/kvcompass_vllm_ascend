@@ -124,6 +124,8 @@ curl -N http://127.0.0.1:2410/v1/chat/completions \
 
 ## E. 切换作者 Native Ludo
 
+0.3.0 在服务器发现 unsigned-char 首次插入崩溃，必须按 [0.3.1 修复手册](08_native_portability_and_inprocess_plan.md) 重建到新目录并通过 first-insert/validator。以下通用命令仅供已完成新版验收的环境参考。
+
 目标 Linux 需要可用 C++17 编译器、Python 开发头文件、OpenSSL 开发库和 pybind11。0.3.0 已随库附带原生最小源码，默认不需要兄弟目录。最新分步验收与反馈见 [原生与计时手册](07_native_and_measurement_iteration.md)。
 
 ```bash

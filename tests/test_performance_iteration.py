@@ -9,6 +9,7 @@ import httpx
 import pytest
 from test_discovery import metrics
 
+from kvcompass_ascend import __version__
 from kvcompass_ascend.index import NativeIndex
 from kvcompass_ascend.policy import RouterPolicy
 from kvcompass_ascend.service import create_app
@@ -79,7 +80,7 @@ async def test_same_proxy_internal_bypasses_tokenize_lookup_and_rank_pinning(cfg
                 assert response.content == data
                 assert "X-KVCompass-DP-Rank" not in response.headers
                 assert float(response.headers["X-KVCompass-Pre-Dispatch-Ms"]) >= 0
-                assert response.headers["X-KVCompass-Version"] == "0.3.0"
+                assert response.headers["X-KVCompass-Version"] == __version__
                 status = (await client.get("/status")).json()
                 assert status["config_sha256"] == cfg.fingerprint()
         assert not app.state.policy.reservations

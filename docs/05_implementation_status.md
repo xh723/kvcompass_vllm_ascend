@@ -2,7 +2,7 @@
 
 本次在当前目录实际创建了 Python 项目、部署脚本、协议适配和测试。工作空间为 Windows AMD64 / Python 3.12，未连接目标 910B4 服务器。以下区分源代码完成、本地验证与真实设备验收。
 
-0.3.0 根据第二轮服务器反馈继续迭代。CANN 实际为 9.2.1；用户报告 0.2.0 的真实回放已确认固定 cuts 盲区，observed 四 rank 均有 prefix，实时定向命中实际 cached=7680，M2/M3 主闭环通过。beta 已校准，五策略探索性压测存在策略间残留缓存混杂。新代码增加同代理 internal、独立消融、阶段计时、随库 native 源码与增强验收。下一轮操作见 [原生与测量手册](07_native_and_measurement_iteration.md)。
+0.3.1 根据第三轮反馈修复 native 首次 insert 崩溃。CANN 为 9.2.1，M2/M3 HBM 主闭环已通过，beta 已校准；探索性性能表仍有残留缓存混杂。0.3.0 的 aarch64 编译通过，但 char(-1) 使 slot=255 并 SIGSEGV。本版修复整条符号依赖、强制重编译并拒绝旧 binary，增加插入 smoke 与崩溃 journal。后续采用单 API 内 shadow/active 路线，尚未将内嵌适配标为交付。下一轮见 [修复与计划](08_native_portability_and_inprocess_plan.md)。
 
 ## 已实现的主路径
 
@@ -25,7 +25,7 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 
 最终结构化记录：[local_verification.json](../results/local_verification.json)；逐用例记录：[local_pytest.xml](../results/local_pytest.xml)。
 
-- **66 项本地 CPU 测试通过**；服务器报告 0.2.0 的 56 项通过。两类记录分别保存，没有把 CPU 回归算成 NPU 验证。
+- **77 项本地 CPU 测试通过**；服务器报告 0.2.0 的 56 项通过。native 源码准备/旧 binary gate/journal 测试与真正 C++ 执行分开，不将前者当作实机 oracle。
 - Ruff 静态检查和格式检查通过。
 - `serve_backend.sh` 通过 Git Bash 的 `bash -n` 语法检查。
 - 项目 Python 文件完成 AST 语法检查，初始 DP4 配置通过显式验证。
@@ -46,13 +46,13 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 | Qwen3.5 APC | 用户汇总已确认 8 次请求：各 rank cold=0、repeat=7680/8193，M1 通过 |
 | 真实事件 | 用户反馈 observed 每 rank prefixes=4、共同端点 3840/7680、unresolved=0；实时 holder 和实际 APC 已通过，原始 trace 留在服务器 |
 | 性能 | beta 已校准，queue/running 仍占位；200 请求探索性对照已有。缓存初态、公平重复、同代理开销与机制独立贡献仍需验证 |
-| Native Ludo | 0.3.0 提供随库最小源码、源/二进制哈希、独立子进程 oracle/重建/清空验证、nonmember 与暂停/RSS；Linux 编译实测待验收 |
+| Native Ludo | 0.3.0 实机编译通过、insert SIGSEGV；0.3.1 对 Ludo/Othello 作有审计记录的准备副本修复，default unsigned-char 下的编译/first insert/完整 oracle 待服务器复测 |
 | CPU DRAM | host KV 内存、真实 NPU copy 完成事件、所有 hybrid groups、TP2 一致性、gamma 和 graph 组合验收 |
 | 主动副本 | 当前为默认关闭的 streaming prompt-shipping 实验；尚无副本落 DRAM 或 tensor 迁移实现 |
 
-因此，**HBM 发现和联合路由已有用户报告的实机主路径验证，WAN、DRAM 与复制场景尚未完整复现。** 下一轮按 [原生与测量手册](07_native_and_measurement_iteration.md) 推进 M5 和公平对照，M6 单独进行。
+因此，**HBM 发现和联合路由已有用户报告的实机主路径验证，WAN、DRAM 与复制场景尚未完整复现。** 下一轮先按 [0.3.1 修复手册](08_native_portability_and_inprocess_plan.md) 重测 M5；M6 单独进行。
 
-当前顺序为：native 构建/独立验证 → 同代理基线与阶段计时 → 可归因的独立消融/负载 sweep → CPU/offload。0.2.0 的 observed 模式是 hybrid 适配扩展，仍需测量目录大小和每次 lookup 的长度数。native 缺 binding 时启动失败；运行中 CP/DP 应用失败会全局禁用亲和并暴露错误，不切换 exact 冒充 native。
+当前顺序为：native 修复重测 → API 内 exact shadow/active → 原始/观测/shadow/exact/native 的公平主测 → 第二拓扑与独立 CPU/offload。2410 仍可用于开销定位。observed 需要测量目录与查询长度数。native 缺 binding 或旧 revision 时启动失败；运行中 CP/DP 应用失败会禁用亲和并暴露错误，不切换 exact 冒充 native。
 
 ## 实现取舍与研究限制
 

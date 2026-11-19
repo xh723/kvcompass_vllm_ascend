@@ -8,6 +8,8 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from .native_build import binding_portability
+
 NONE, HBM, DRAM = 0, 1, 2
 KEY_MASK = (1 << 63) - 1
 
@@ -94,6 +96,8 @@ class NativeIndex:
             raise RuntimeError(
                 "native Ludo requested but ludo_binding is unavailable; run scripts/build_ludo.py"
             )
+        # Check before CP construction: the previous aarch64 binary can segfault on first insert.
+        self.portability = binding_portability(authority._ext)
         names = [str(i) for i in range(cfg.workers)]
         self.cp = authority.AuthorityLudoTable(names, expected_entries=cfg.index_capacity)
         self.workers = cfg.workers
@@ -164,6 +168,7 @@ class NativeIndex:
         return {
             "backend": self.name,
             "healthy": self.healthy,
+            "portability": self.portability,
             "error": self.error,
             "authority": self.cp.stats(),
             "dataplane": self.dp.stats(),

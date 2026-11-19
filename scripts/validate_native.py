@@ -4,6 +4,7 @@ import argparse
 import json
 import platform
 import random
+import signal
 import subprocess
 import sys
 import time
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from kvcompass_ascend.config import Config
 from kvcompass_ascend.index import ExactIndex, NativeIndex
+from kvcompass_ascend.native_build import save_progress
 
 
 def percentiles(values):
@@ -25,17 +27,26 @@ def percentiles(values):
     )
 
 
-def validate(args, result):
+def validate(args, result, checkpoint=lambda result: None):
     cfg = Config.load(args.config)
     cfg.index_capacity = args.capacity
     result.update(stage="constructing", machine=platform.machine(), capacity=args.capacity, seed=args.seed)
+    checkpoint(result)
     native, exact = NativeIndex(cfg), ExactIndex(cfg.workers)
     result["native_constructed"] = True
     rng = random.Random(args.seed)
     keys = rng.sample(range(1 << 62), args.keys)
+    result["stage"] = "first_insert"
+    checkpoint(result)
+    native.set(keys[0], 0, 1)  # A deterministic nonzero write before the randomized workload.
+    exact.set(keys[0], 0, 1)
+    if native.lookup(keys[0]) != 1:
+        raise RuntimeError("CP/DP mismatch on the first insert")
     update_us = []
     for step in range(args.operations):
         result["stage"] = f"update_{step}"
+        if step % 50 == 0:
+            checkpoint(result)
         key, rank, tier = rng.choice(keys), rng.randrange(cfg.workers), rng.randrange(3)
         started = time.perf_counter_ns()
         native.set(key, rank, tier)
@@ -46,6 +57,8 @@ def validate(args, result):
             if native.lookup(live_key) != value:
                 raise RuntimeError(f"CP/DP live-key mismatch after step {step}")
         if step and step % 500 == 0:
+            result["stage"] = f"forced_rebuild_{step}"
+            checkpoint(result)
             native.rebuild()
             for live_key, value in exact.values.items():
                 if native.lookup(live_key) != value:
@@ -54,6 +67,7 @@ def validate(args, result):
         raise RuntimeError("validation did not retain any live keys")
     live = list(exact.values)
     result["stage"] = "lookup_profile"
+    checkpoint(result)
     lookup_us = []
     for step in range(args.lookup_repeats):
         key = live[step % len(live)]
@@ -77,6 +91,7 @@ def validate(args, result):
         measurement_scope="Python adapter calls including timer overhead; not bare C++ lookup",
     )
     result["stage"] = "remove_all_and_rebuild"
+    checkpoint(result)
     for key in list(exact.values):
         for rank in range(cfg.workers):
             native.set(key, rank, 0)
@@ -113,14 +128,17 @@ def main():
     output.parent.mkdir(parents=True, exist_ok=True)
     result = {"passed": False, "stage": "starting", "native_constructed": None}
     if args.worker:
+        import faulthandler
+
+        faulthandler.enable()
         result["native_constructed"] = False
         try:
-            validate(args, result)
+            validate(args, result, lambda data: save_progress(output, data))
         except Exception as exc:
             result["error"] = type(exc).__name__ + ": " + str(exc)
-        output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        save_progress(output, result)
         raise SystemExit(0 if result["passed"] else 1)
-    output.write_text(json.dumps(result), encoding="utf-8")
+    save_progress(output, result)
     log = output.with_suffix(".console.log")
     try:
         with log.open("w", encoding="utf-8") as stream:
@@ -132,12 +150,15 @@ def main():
             )
         result = json.loads(output.read_text(encoding="utf-8"))
         result["worker_exit_code"] = child.returncode
+        if child.returncode < 0:
+            result["worker_signal"] = signal.Signals(-child.returncode).name
         if child.returncode != 0 or not result.get("passed"):
             result.update(passed=False, error=result.get("error", "native worker exited without success"))
     except subprocess.TimeoutExpired:
+        result = json.loads(output.read_text(encoding="utf-8"))
         result.update(passed=False, error="native worker timeout")
     result["console_log"] = str(log)
-    output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    save_progress(output, result)
     print(json.dumps(result, indent=2))
     if not result["passed"]:
         raise SystemExit(1)

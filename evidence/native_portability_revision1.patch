@@ -1,0 +1,162 @@
+--- a/realmachine/deps/smash/Ludo/ludo_cp_dp.h
++++ b/realmachine/deps/smash/Ludo/ludo_cp_dp.h
+@@ -14,6 +14,8 @@
+  ==============================================================================*/
+ 
+ #pragma once
++
++#include <stdexcept>
+ 
+ #include "../CuckooPresized/cuckoo_ht.h"
+ #include "utils/hash.h"
+@@ -349,7 +351,7 @@
+       }
+     } else {
+       uint32_t target_bucket = -1;
+-      char target_slot = -1;
++      int target_slot = -1;
+       uint32_t buckets[2];
+       fast_map_to_buckets(h(k), buckets, buckets_.size());
+       
+@@ -567,13 +569,13 @@
+     return false;
+   }
+   
+-  inline char FindFreeSlot(uint32_t bucket) const {
++  inline int FindFreeSlot(uint32_t bucket) const {
+     return FindFreeSlot(buckets_[bucket]);
+   }
+   
+   //  returns either -1 or the index of an
+   //  available slot (0 <= slot < kSlotsPerBucket)
+-  inline char FindFreeSlot(const Bucket &bucket) const {
++  inline int FindFreeSlot(const Bucket &bucket) const {
+     for (char i = 0; i < kSlotsPerBucket; i++) {
+       if (!(bucket.occupiedMask & (1U << i))) {
+         return i;
+@@ -615,6 +617,9 @@
+   
+   inline bool putItem(const K &k, const V &v, uint32_t b, uint8_t slot, bool toFirstBucket,
+                       vector<PathEntry> *const path = 0) {
++    if (b >= buckets_.size() || slot >= kSlotsPerBucket) {
++      throw std::out_of_range("Ludo putItem bucket/slot outside table");
++    }
+     OthelloUpdateResult result = registerKey(k, 1 - toFirstBucket, !!path);
+     if (result.status < 0) {  // need rebuild and don't allow rebuild
+       return false;
+@@ -669,7 +674,7 @@
+     }
+   }
+   
+-  uint8_t updateSeed(uint32_t bktIdx, uint8_t *dpSlotMove = 0, char slotWithNewKey = -1) {
++  uint8_t updateSeed(uint32_t bktIdx, uint8_t *dpSlotMove = 0, int slotWithNewKey = -1) {
+     Bucket &bucket = buckets_[bktIdx];
+     FastHasher64<K> h;
+     bool occupied[4];
+@@ -713,7 +718,7 @@
+             }
+           }
+           
+-          char firstUnusedNewSlot = -1;
++          int firstUnusedNewSlot = -1;
+           for (char slot = 0; slot < kSlotsPerBucket; ++slot) {
+             if (!occupied[slot]) {
+               firstUnusedNewSlot = slot;
+@@ -780,7 +785,7 @@
+     while (!cpq_.empty()) {
+       CuckooPathEntry entry = cpq_.pop_front();
+       if(full_debug) Clocker::count("Cuckoo visit bucket");
+-      char free_slot = FindFreeSlot(entry.bucket);
++      int free_slot = FindFreeSlot(entry.bucket);
+       if (free_slot != -1) {
+         if(full_debug) Clocker::count("Cuckoo total depth", entry.depth);
+         if(full_debug) Clocker::countMax("Cuckoo max depth", entry.depth);
+--- a/realmachine/deps/smash/Othello/othello_cp_dp.h
++++ b/realmachine/deps/smash/Othello/othello_cp_dp.h
+@@ -20,7 +20,7 @@
+ // success (0). othello need rebuild, and is done (1)// and is not permitted (-1)
+ // othello need enlarge, and is done (2)// and is not permitted (-2)
+ struct OthelloUpdateResult {
+-  char status = 0; // 0: succ. 1: updated after a rebuild. -1: need rebuild. 2: updated after enlarge. -2: need enlarge
++  signed char status = 0; // 0: succ. 1: updated after a rebuild. -1: need rebuild. 2: updated after enlarge. -2: need enlarge
+   int64_t xorTemplate = 0; // > 0 starting from the A node. < 0 from the B node. == 0 doesn't matter because no update
+   int marks[2] = {-1, -1};
+   vector<uint32_t> cc;
+@@ -79,7 +79,7 @@
+     uint64_t i = (uint64_t) index * VDL;
+     uint32_t start = i / 64;
+     uint8_t offset = uint8_t(i % 64);
+-    char left = char(offset + VDL - 64);
++    int left = int(offset) + int(VDL) - 64;
+     
+     uint64_t mask = ~(VDEMASK << offset); // [offset, offset + VDL) should be 0, and others are 1
+     
+@@ -102,8 +102,8 @@
+     uint32_t start = i / 64;
+     uint8_t offset = uint8_t(i % 64);
+     
+-    char left = char(offset + VDL - 64);
+-    left = char(left < 0 ? 0 : left);
++    int left = int(offset) + int(VDL) - 64;
++    left = left < 0 ? 0 : left;
+     
+     uint64_t mask = ~(uint64_t(-1) << (VDL - left));   // lower VDL-left bits should be 1, and others are 0
+     uint64_t result = (mem[start] >> offset) & mask;
+@@ -124,7 +124,7 @@
+     uint64_t i = (uint64_t) index * VDL + DL;
+     uint32_t start = i / 64;
+     uint8_t offset = uint8_t(i % 64);
+-    char left = char(offset + L - 64);
++    int left = int(offset) + int(L) - 64;
+     
+     uint64_t mask = ~(VMASK << offset); // [offset, offset + L) should be 0, and others are 1
+     
+@@ -144,8 +144,8 @@
+     uint64_t i = (uint64_t) index * VDL + DL;
+     uint32_t start = i / 64;
+     uint8_t offset = uint8_t(i % 64);
+-    char left = char(offset + L - 64);
+-    left = char(left < 0 ? 0 : left);
++    int left = int(offset) + int(L) - 64;
++    left = left < 0 ? 0 : left;
+     
+     uint64_t mask = ~(uint64_t(-1)
+         << (L - left));     // lower L-left bits should be 1, and others are 0
+--- a/realmachine/src/ludo/ludo_binding.cpp
++++ b/realmachine/src/ludo/ludo_binding.cpp
+@@ -36,6 +36,8 @@
+ #include <pybind11/stl.h>
+ 
+ #include <cstring>
++#include <limits>
++#include <utility>
+ #include <optional>
+ #include <sstream>
+ #include <stdexcept>
+@@ -70,6 +72,10 @@
+ 
+ using SmashCP    = ControlPlaneLudo<K, V, VL>;
+ using SmashDP    = DataPlaneLudo<K, V, VL>;
++using SlotIndex = decltype(std::declval<const SmashCP&>().FindFreeSlot(uint32_t{}));
++static_assert(std::numeric_limits<SlotIndex>::is_signed, "slot sentinel must be signed");
++static_assert(std::numeric_limits<decltype(OthelloUpdateResult{}.status)>::is_signed,
++              "Othello negative status must be signed");
+ using PathEntry  = Ludo_PathEntry<K>;
+ using UpdateRes  = LudoUpdateResult<K>;
+ 
+@@ -393,6 +399,15 @@
+ 
+ PYBIND11_MODULE(LUDO_MODULE_NAME, m) {
+     m.doc() = LUDO_MODULE_DOC;
++    m.def("portability_info", []() {
++        py::dict info;
++        info["revision"] = 1;
++        info["plain_char_signed"] = std::numeric_limits<char>::is_signed;
++        info["slot_index_signed"] = std::numeric_limits<SlotIndex>::is_signed;
++        info["othello_status_signed"] =
++            std::numeric_limits<decltype(OthelloUpdateResult{}.status)>::is_signed;
++        return info;
++    });
+ 
+     // module_local: ludo_binding and ludo_binding64 define C++ classes with
+     // identical mangled names; without this tag pybind11's cross-module type

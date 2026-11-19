@@ -206,10 +206,26 @@
     {
       "path": "KVCompass_vllm_ascend/third_party/kvcompass/source_manifest.json",
       "sha256": "2db7281eae6dcf54c80cc3851ceddd4fef63351b43325997b6c68ac440582e3e"
+    },
+    {
+      "path": "KVCompass_vLLM-Ascend_910B4_实施方案.md",
+      "sha256": "de82ee3db255b35c40b964437a9cf3149f1eb51995880e090ac44bd8c216e6bc"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/server_feedback_v3_2026-11-19.json",
+      "sha256": "922d49095daf7e5d9d023f2bf2316bbdfec5269251260bbc1b1c91276fc80f09"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/implementation_plan_review.json",
+      "sha256": "9373709a664a4580d488c61f6acf744f489115488c55383effd3bd8d1a571468"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/native_portability_revision1.patch",
+      "sha256": "d745cd8615edf9255d4c3d00c55e2e6c2e6cd36dcf82d6fa9c1265b1a9cbe7d0"
     }
   ],
   "author_git_head": "dd2bf779b66dc850fb8db65d978e3bf54a81184e",
-  "verified_at_utc": "2026-11-19T12:18:58.483271+00:00",
+  "verified_at_utc": "2026-11-19T12:58:29.936684+00:00",
   "note": "Hashes identify audited source files, not installed NPU runtime versions.",
   "deployment_cann": {
     "version": "9.2.1",

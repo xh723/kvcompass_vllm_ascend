@@ -1,6 +1,6 @@
 {
-  "version": "0.3.0",
-  "verified_at_utc": "2026-11-19T12:18:58.483271+00:00",
+  "version": "0.3.1",
+  "verified_at_utc": "2026-11-19T13:00:15.961923+00:00",
   "environment": {
     "os": "Windows",
     "architecture": "AMD64",
@@ -11,22 +11,22 @@
   },
   "result": "passed_local_cpu_verification",
   "pytest": {
-    "passed": 66,
+    "passed": 77,
     "failed": 0,
     "skipped": 0,
-    "elapsed_s": 1.146,
+    "elapsed_s": 1.303,
     "junit": "results/local_pytest.xml"
   },
   "static": {
     "ruff": "passed",
-    "format": "33 Python files formatted",
+    "format": "36 Python files formatted",
     "bash_syntax": "passed",
-    "ast_python_files": 33,
-    "markdown_links": "passed",
+    "ast_python_files": 36,
+    "markdown_links": "21 local links passed",
     "version_consistent": true
   },
   "sources": {
-    "sha256_records_verified": 46,
+    "sha256_records_verified": 50,
     "bundled_native_upstream_files_verified": 18,
     "author_git_head": "dd2bf779b66dc850fb8db65d978e3bf54a81184e",
     "manifest": "evidence/source_manifest.json",
@@ -36,30 +36,38 @@
     "report": "results/local_native_guards.json",
     "windows_build_expected_exit_code": 1,
     "missing_binding_expected_exit_code": 1,
+    "probe_missing_binding_expected_exit_code": 1,
     "no_native_dictionary_fallback": true,
     "prepare_internal_and_native_configs": "passed"
   },
   "server_feedback": {
-    "source": "user-reported summaries and configuration; not agent-executed tests",
-    "record": "evidence/server_feedback_v2_2026-11-19.json",
+    "source": "user-reported summaries; not agent-executed tests",
+    "record": "evidence/server_feedback_v3_2026-11-19.json",
     "cann": "9.2.1",
-    "tested_version": "0.2.0",
-    "pytest_passed": 56,
-    "M2": "reported real fixed=0 versus observed four prefixes per rank",
-    "M3": "reported rank 2 with actual cached_tokens=7680",
-    "M4": "reported calibration and 200-request exploration; sequential cache contamination confirmed"
+    "tested_version": "0.3.0",
+    "native_build": "passed on aarch64/GCC 11.4/Python 3.12.16",
+    "native_insert": "SIGSEGV (-11) under unsigned plain char",
+    "installed_internal_lb": "load-only, no prompt prefix reads",
+    "cache_reset_http_routes": "none exposed"
   },
   "protocol": {
     "original_msgspec_and_zmq_publisher": true,
     "original_block_pool_event_functions": true,
     "real_zmq_tcp_replay_and_disconnect": true,
-    "native_adapter_regressions": "test doubles, not compiled C++ or Ascend execution"
+    "native_adapter_regressions": "test doubles and source preparation checks, not compiled C++ or Ascend execution"
+  },
+  "native_repairs": {
+    "portability_revision": 1,
+    "preparation_report": "results/local_native_portability_preparation.json",
+    "review_patch": "evidence/native_portability_revision1.patch",
+    "modified_upstream_build_copy_files": 3,
+    "original_source_files_modified": 0,
+    "old_binary_rejected_before_native_construction": true
   },
   "not_executed": [
-    "v0.3.0 on the Ascend server",
-    "actual installed LB source audit and cache-reset route discovery",
-    "native Linux/aarch64 compilation or real CP/DP oracle",
-    "native real-request APC smoke",
+    "v0.3.1 Linux/aarch64 compilation or real CP/DP oracle",
+    "v0.3.1 native real-request APC smoke",
+    "in-process API shadow/active integration (planned)",
     "fair identical-cache performance comparison or causal lambda/belief benefits",
     "CPU KV offload or tensor migration"
   ]

@@ -1,5 +1,7 @@
 # 0.3.0：原生 Ludo、代理计时与可归因的对照
 
+后续服务器已确认原生编译通过，但首次 insert 因 unsigned-char 缺陷 SIGSEGV。当前请先执行 [0.3.1 修复与新计划](08_native_portability_and_inprocess_plan.md)，不要复用旧二进制进入后续验收。
+
 ## 1. 本轮确认的进展与结论边界
 
 用户反馈 0.2.0 在 CANN 9.2.1 / 910B4 DP4×TP2 上 56 项测试通过；真实 trace 中四 rank 均 prefixes=4、共同端点为 3840/7680，fixed 对照均为 0。固定切点盲区已获得真实回放支持。实时 probe 命中 rank 2，backend usage 报告 7680 cached tokens，M2/M3 主功能闭环通过。

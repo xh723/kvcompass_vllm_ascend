@@ -1,21 +1,28 @@
-"""Build the unmodified author's binding in this project's build directory on Linux."""
+"""Build an audited portability copy, then require an isolated first-insert smoke."""
 
 import argparse
 import hashlib
 import json
 import platform
+import subprocess
 import sys
 import sysconfig
 import time
 from pathlib import Path
 
+from kvcompass_ascend.native_build import prepare_sources, save_progress
 
-def compile_flags(machine):
+
+def compile_flags(machine, char_mode="native"):
     flags = ["-std=c++17", "-O3", "-DNDEBUG", "-Wno-unused-result"]
     if machine.lower() in ("x86_64", "amd64"):
         flags += ["-mavx", "-maes"]
     elif machine.lower() not in ("aarch64", "arm64"):
         raise ValueError(f"Unvalidated CPU architecture: {machine}")
+    if char_mode not in ("native", "signed", "unsigned"):
+        raise ValueError("char mode must be native, signed or unsigned")
+    if char_mode != "native":
+        flags.append(f"-f{char_mode}-char")
     return flags
 
 
@@ -37,7 +44,11 @@ def main():
     )
     parser.add_argument("--output", default=".build/native")
     parser.add_argument("--report", default="results/native_build.json")
+    parser.add_argument("--char-mode", choices=("native", "signed", "unsigned"), default="native")
+    parser.add_argument("--smoke-timeout", type=float, default=30)
     args = parser.parse_args()
+    if args.smoke_timeout <= 0:
+        parser.error("smoke-timeout must be positive")
     result = {
         "passed": False,
         "os": platform.system(),
@@ -68,7 +79,9 @@ def build(args, result):
 
     original = Path(args.original_root).resolve()
     result["sources"] = verify_bundle(original)
-    root = original / "realmachine"
+    output = Path(args.output).resolve()
+    result["repairs"] = prepare_sources(original, output / "prepared_source")
+    root = output / "prepared_source/realmachine"
     source = root / "src/ludo"
     smash = root / "deps/smash"
     paths = [
@@ -79,7 +92,7 @@ def build(args, result):
     ]
     if any(not p.exists() for p in paths):
         raise RuntimeError("Author's vendored Smash source is incomplete")
-    flags = compile_flags(platform.machine())
+    flags = compile_flags(platform.machine(), args.char_mode)
     result["compile_flags"] = flags
     extension = Pybind11Extension(
         "ludo_binding",
@@ -92,19 +105,47 @@ def build(args, result):
         {"name": "kvcompass-native-binding", "ext_modules": [extension], "cmdclass": {"build_ext": build_ext}}
     )
     command = distribution.get_command_obj("build_ext")
-    output = Path(args.output).resolve()
     command.build_lib = str(output)
     command.build_temp = str(output / "temp")
     command.ensure_finalized()
+    command.force = True  # Header edits and compiler flags alone may not invalidate setuptools objects.
     command.run()
-    binaries = list(output.glob("ludo_binding*.so"))
-    if not binaries:
+    binary = Path(command.get_ext_fullpath("ludo_binding")).resolve()
+    if not binary.is_file():
         raise RuntimeError("compiler returned without producing ludo_binding*.so")
     result["binaries"] = [
         {"path": str(p), "bytes": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
-        for p in binaries
+        for p in (binary,)
     ]
-    print(f"Built native binding in {output}; original sources were not modified")
+    smoke = output / "first_insert_smoke.json"
+    save_progress(smoke, {"passed": False, "stage": "launching"})
+    try:
+        child = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "kvcompass_ascend.native_probe",
+                "--binding-path",
+                str(binary),
+                "--output",
+                str(smoke),
+            ],
+            timeout=args.smoke_timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        result["first_insert_smoke"] = (
+            json.loads(smoke.read_text(encoding="utf-8")) if smoke.is_file() else {"passed": False}
+        )
+        result["first_insert_smoke"]["timed_out"] = True
+        raise RuntimeError("native first-insert smoke timed out") from None
+    result["first_insert_smoke"] = (
+        json.loads(smoke.read_text(encoding="utf-8")) if smoke.is_file() else {"passed": False}
+    )
+    result["first_insert_smoke"]["worker_exit_code"] = child.returncode
+    if child.returncode or not result["first_insert_smoke"].get("passed"):
+        raise RuntimeError("native first-insert smoke failed; inspect saved stage and worker exit code")
+    print(f"Built and probed native binding in {output}; upstream sources were not modified")
 
 
 if __name__ == "__main__":

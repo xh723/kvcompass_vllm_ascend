@@ -2,3 +2,5 @@
 # Preserve audited upstream bytes and their original whitespace.
 evidence/upstream_vllm_v0_30_0/** -text -whitespace
 third_party/kvcompass/** -text -whitespace
+# Keep original whitespace in the context of the reviewed upstream repair diff.
+evidence/native_portability_revision1.patch -text -whitespace

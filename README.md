@@ -2,9 +2,9 @@
 
 本目录包含论文与源码解读、面向你当前机器的实施计划，以及已经编写并在本地 CPU 环境验证的发现与路由服务。目标保持为：昇腾 910B4 单机 8 卡、4 个 DP 实例、每实例 TP=2、Qwen3.5-9B、vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
-**当前版本 0.3.0。服务器反馈已确认 CANN 9.2.1、DP4×TP2、observed 发现与真实路由 APC 闭环。** 探索性压测已完成，策略间残留缓存使其不能作为严格公平对照。本轮推进 native Ludo、阶段计时与独立消融。开发工作空间是 Windows，没有 NPU 或远程服务器连接；服务器结果来自用户提供的测试汇总。初始配置仍关闭 affinity，由实际 layout 生成配置。
+**当前版本 0.3.1。服务器已确认 HBM 发现和真实路由 APC 闭环；0.3.0 原生编译通过，但首次插入因 unsigned-char 缺陷 SIGSEGV。** 本版修复整条 Ludo/Othello 有符号依赖、拒绝旧 binary、增加构建后插入检查与阶段 journal。探索性性能数据仍有缓存初态混杂。开发工作空间是 Windows，没有 NPU 或远程服务器连接；服务器结果来自用户反馈，本版 native 修复仍需实机重测。
 
-已完成 0.2.0 回放、实时 smoke 和校准的服务器直接阅读 [0.3.0 原生索引与测量手册](docs/07_native_and_measurement_iteration.md)，可复用现有 2411 后端。
+当前服务器先执行 [0.3.1 修复重测与后续方案](docs/08_native_portability_and_inprocess_plan.md)，可复用现有 2411 和 exact 路由。后续主线采用 API 进程内 off/shadow/active 接入，保留原生派发生命周期；该内嵌适配尚未交付。
 
 ## 建议阅读顺序
 
@@ -15,6 +15,7 @@
 5. [实现状态与限制](docs/05_implementation_status.md)：已经验证和仍需实机确认的边界。
 6. [服务器反馈与下一轮操作](docs/06_server_feedback_and_next_steps.md)：CANN 修正、prefixes=0 分析、升级命令与反馈清单。
 7. [原生 Ludo 与性能测量](docs/07_native_and_measurement_iteration.md)：最新验收、构建、同代理基线、独立消融和缓存初态控制。
+8. [原生移植修复与单 API 路线](docs/08_native_portability_and_inprocess_plan.md)：aarch64 崩溃修复、重测命令、参考文档评审及内嵌接入计划。
 
 ## 核心选择
 
@@ -52,7 +53,7 @@ flowchart LR
 | `tests/` | 逻辑、代理、真实上游消息格式和 ZMQ 发布器协议测试 |
 | `evidence/` | 论文全文提取、固定 v0.30.0 上游接口源码及 SHA256 清单 |
 
-本地验证：**66 项 CPU 测试通过**。新增同代理 internal、独立消融、计时、原生失败禁用、源码闭包和冷 warmup 回归。服务器已报告 0.2.0 的 56 项测试通过；0.3.0 的 Linux native 编译和性能验收仍待服务器执行。记录见 `results/local_verification.json` 和 `results/local_pytest.xml`。
+本地验证：**77 项 CPU 测试通过**。包含有符号修复准备、旧 binary 拒绝、first-insert checkpoint、SIGSEGV 阶段保留，以及原有协议/路由回归。它们不替代编译后的 C++ oracle；本版需服务器重建原生扩展。记录见 `results/local_verification.json` 和 `results/local_pytest.xml`。
 
 ## 最短执行路径
 

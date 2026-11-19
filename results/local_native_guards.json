@@ -1,5 +1,6 @@
 {
   "scope": "Windows CPU negative-path checks only; no native compilation or C++ execution",
+  "version": "0.3.1",
   "build_guard": {
     "passed": false,
     "os": "Windows",
@@ -7,7 +8,7 @@
     "python": "3.12.14 (main, Aug 25 2026, 14:01:42) [MSC v.1944 64 bit (AMD64)]",
     "soabi": null,
     "error": "RuntimeError: Build native Ludo on Linux; Windows CPU tests do not compile the extension",
-    "elapsed_s": 0.00020459992811083794
+    "elapsed_s": 0.0001659998670220375
   },
   "missing_binding_guard": {
     "passed": false,
@@ -18,6 +19,12 @@
     "seed": 20261119,
     "error": "RuntimeError: native Ludo requested but ludo_binding is unavailable; run scripts/build_ludo.py",
     "worker_exit_code": 1,
-    "console_log": "tmp\\native_missing_binding_v3.console.log"
-  }
+    "console_log": "tmp\\native_missing_binding_v031.console.log"
+  },
+  "probe_missing_binding_guard": {
+    "passed": false,
+    "stage": "import_binding",
+    "error": "FileNotFoundError: native binding not found: C:\\Users\\Administrator\\Desktop\\\u6211\u7684\u6587\u4ef6\\myproject\\KVCompass\\KVCompass_vllm_ascend\\tmp\\missing_binding_v031.so"
+  },
+  "prepare_internal_and_native_configs": "passed"
 }
