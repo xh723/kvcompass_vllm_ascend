@@ -2,9 +2,9 @@
 
 本目录包含论文与源码解读、面向你当前机器的实施计划，以及已经编写并在本地 CPU 环境验证的发现与路由服务。目标保持为：昇腾 910B4 单机 8 卡、4 个 DP 实例、每实例 TP=2、Qwen3.5-9B、vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
-**当前版本 0.2.0。服务器反馈已确认 CANN 9.2.1、DP4×TP2 和真实 APC；发现索引与联合路由仍需继续验收，尚无性能提升结论。** 开发工作空间是 Windows，没有 NPU 或远程服务器连接；服务器结果来自用户提供的测试汇总。初始配置仍关闭 affinity，由实际 layout 生成配置。
+**当前版本 0.3.0。服务器反馈已确认 CANN 9.2.1、DP4×TP2、observed 发现与真实路由 APC 闭环。** 探索性压测已完成，策略间残留缓存使其不能作为严格公平对照。本轮推进 native Ludo、阶段计时与独立消融。开发工作空间是 Windows，没有 NPU 或远程服务器连接；服务器结果来自用户提供的测试汇总。初始配置仍关闭 affinity，由实际 layout 生成配置。
 
-已经完成 A→C 的服务器直接阅读 [0.2.0 迭代与下一轮操作](docs/06_server_feedback_and_next_steps.md)，可先复用现有 2411 后端，不必为 CPU 路由修复重启模型。
+已完成 0.2.0 回放、实时 smoke 和校准的服务器直接阅读 [0.3.0 原生索引与测量手册](docs/07_native_and_measurement_iteration.md)，可复用现有 2411 后端。
 
 ## 建议阅读顺序
 
@@ -14,6 +14,7 @@
 4. [实验与论文穿刺](docs/04_experiments_and_research.md)：对照实验、消融、统计口径和可研究问题。
 5. [实现状态与限制](docs/05_implementation_status.md)：已经验证和仍需实机确认的边界。
 6. [服务器反馈与下一轮操作](docs/06_server_feedback_and_next_steps.md)：CANN 修正、prefixes=0 分析、升级命令与反馈清单。
+7. [原生 Ludo 与性能测量](docs/07_native_and_measurement_iteration.md)：最新验收、构建、同代理基线、独立消融和缓存初态控制。
 
 ## 核心选择
 
@@ -51,7 +52,7 @@ flowchart LR
 | `tests/` | 逻辑、代理、真实上游消息格式和 ZMQ 发布器协议测试 |
 | `evidence/` | 论文全文提取、固定 v0.30.0 上游接口源码及 SHA256 清单 |
 
-本地验证：**56 项测试通过**。包括原始上游协议和事件函数，以及新增的 640-block/7680-frontier、DP index、原始日志解析和路由探针回归。服务器先前运行的 0.1.0 测试为 45 项通过；56 项是本地 CPU 结果。记录见 `results/local_verification.json` 和 `results/local_pytest.xml`。
+本地验证：**66 项 CPU 测试通过**。新增同代理 internal、独立消融、计时、原生失败禁用、源码闭包和冷 warmup 回归。服务器已报告 0.2.0 的 56 项测试通过；0.3.0 的 Linux native 编译和性能验收仍待服务器执行。记录见 `results/local_verification.json` 和 `results/local_pytest.xml`。
 
 ## 最短执行路径
 

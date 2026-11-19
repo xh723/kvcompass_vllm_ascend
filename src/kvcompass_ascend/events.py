@@ -400,7 +400,7 @@ class EventSubscriber:
                     if sequence > self.sequence + 1:
                         self.discovery.clear_rank(self.rank, "unrecoverable_gap")
                     self._accept(sequence, payload)
-                except (ValueError, KeyError, TypeError, TimeoutError, zmq.ZMQError) as exc:
+                except (ValueError, KeyError, TypeError, RuntimeError, TimeoutError, zmq.ZMQError) as exc:
                     self.discovery.clear_rank(self.rank, "subscriber_error")
                     LOG.warning("KV event rank %s: %s", self.rank, exc)
                     next_replay = time.monotonic() + 1.0

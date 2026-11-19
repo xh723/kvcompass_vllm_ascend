@@ -2,6 +2,8 @@
 
 - 用户提供的论文：工作区根目录中的 `2610.24179v1.pdf`，26 页。全文提取保存在本目录 `paper_fulltext.txt`；来源 SHA256 见 manifest。
 - 用户提供的作者仓库：`../KVCompass`，Git HEAD `dd2bf779b66dc850fb8db65d978e3bf54a81184e`。构建脚本引用其原生 binding 和 vendored Smash；没有复制整个仓库，也没有修改其源文件。作者根目录 MIT license 保存在 `third_party/KVCompass_LICENSE.txt`。
+- 0.3.0 在项目根目录 `third_party/kvcompass/` 附带 18 个原样上游文件（最小 C++ include 闭包、三个 Python adapter 和 MIT license），保留第三方版权头和 Apache license 文本；该目录有独立 SHA256 manifest。默认 native 构建/导入使用此副本，显式 original_root 仍可使用外部源码。
+- 第二轮服务器反馈：`server_feedback_v2_2026-11-19.json`、`server_config_v2_reported.json`。M2/M3 通过、beta 校准和探索性性能表由用户报告；原始样本留在服务器，未将汇总伪造为原始日志。
 - 用户提供的 `../vllm-ascend-0.30.0`，以本地文件内容为准；该目录没有 `.git` 元数据，不能推断它就是官方 tag 的无修改 checkout。
 - 用户提供的 devkit：`C:/Users/Administrator/Downloads/asc-devkit-9.1.0/asc-devkit-9.1.0`，`version.cmake` 为 9.1.0；它不代表 Linux 服务器安装版本。
 - 更新：用户于 2026-11-19 确认 Docker 安装的 CANN 为 **9.2.1**；汇总保存在 `server_feedback_2026-11-19.json`，原始 preflight/事件 trace 尚未收到。上述 9.1.0 devkit 仅为历史参考。

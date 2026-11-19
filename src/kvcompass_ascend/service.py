@@ -11,6 +11,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
+from . import __version__
 from .events import Discovery, EventSubscriber
 from .index import make_index
 from .policy import HotReplicaPlanner, RouterPolicy
@@ -117,6 +118,7 @@ def create_app(cfg, *, start_background: bool = True, http_client=None) -> FastA
     discovery = Discovery(cfg, make_index(cfg))
     policy = RouterPolicy(cfg, discovery)
     planner = HotReplicaPlanner(cfg, policy)
+    config_sha256 = cfg.fingerprint()
     tasks: set[asyncio.Task] = set()
 
     async def scrape_loop(client):
@@ -162,7 +164,21 @@ def create_app(cfg, *, start_background: bool = True, http_client=None) -> FastA
     @app.get("/status")
     async def status():
         return {
+            "version": __version__,
+            "config_sha256": config_sha256,
+            "cost_model": {
+                k: getattr(cfg, k)
+                for k in (
+                    "beta_ms_per_token",
+                    "queue_ms_per_request",
+                    "running_ms_per_request",
+                    "tau_ms",
+                    "lambda_max",
+                    "belief_alpha",
+                )
+            },
             "index_backend": discovery.index.name,
+            "index_stats": discovery.index.stats(),
             "affinity_enabled": cfg.affinity_enabled,
             "group_modes": cfg.group_modes,
             "policy": cfg.policy,
@@ -237,17 +253,20 @@ def create_app(cfg, *, start_background: bool = True, http_client=None) -> FastA
     @app.post("/v1/completions")
     async def generate(request: Request):
         started = time.perf_counter()
+        timing = {}
         try:
             body = await request.json()
         except (ValueError, UnicodeDecodeError) as exc:
             raise HTTPException(400, "request must contain valid JSON") from exc
         if not isinstance(body, dict):
             raise HTTPException(400, "request must be a JSON object")
+        timing["parse_ms"] = (time.perf_counter() - started) * 1000
+        tokenize_started = time.perf_counter()
         tokens, tokenize_ok = [], False
         auth = (
             {"authorization": request.headers["authorization"]} if "authorization" in request.headers else {}
         )
-        supported = affinity_supported(body, cfg.served_model)
+        supported = cfg.policy != "internal" and affinity_supported(body, cfg.served_model)
         if supported:
             if isinstance(body.get("prompt"), list):
                 tokens, tokenize_ok = body["prompt"], True
@@ -267,12 +286,17 @@ def create_app(cfg, *, start_background: bool = True, http_client=None) -> FastA
                     tokens = []
         if any(t < 0 or t >= 2**32 for t in tokens):
             raise HTTPException(400, "token IDs outside uint32 range")
+        timing["tokenize_ms"] = (time.perf_counter() - tokenize_started) * 1000
         request_id = uuid.uuid4().hex
+        decision_started = time.perf_counter()
         decision = policy.decide(tokens, allow_affinity=tokenize_ok)
+        timing["decision_ms"] = (time.perf_counter() - decision_started) * 1000
         output_limit = body.get("max_completion_tokens", body.get("max_tokens", 128))
         output_limit = output_limit if type(output_limit) is int and output_limit > 0 else 128
         policy.reserve(request_id, decision, len(tokens), output_limit)
-        headers = {**auth, "X-data-parallel-rank": str(decision.rank), "X-Request-Id": request_id}
+        headers = {**auth, "X-Request-Id": request_id}
+        if decision.rank is not None:
+            headers["X-data-parallel-rank"] = str(decision.rank)
         observer = ResponseObserver()
         upstream = None
         finished = False
@@ -294,6 +318,14 @@ def create_app(cfg, *, start_background: bool = True, http_client=None) -> FastA
                 json.dumps(
                     {
                         "type": "request",
+                        "version": __version__,
+                        "config_sha256": config_sha256,
+                        "index_backend": discovery.index.name,
+                        "tokenize_path": "token_ids"
+                        if tokenize_ok and isinstance(body.get("prompt"), list)
+                        else "remote"
+                        if supported
+                        else "bypass",
                         "request_id": request_id,
                         "time": time.time(),
                         "decision": decision.to_dict(),
@@ -303,6 +335,14 @@ def create_app(cfg, *, start_background: bool = True, http_client=None) -> FastA
                         "failed": failed,
                         "cancelled": cancelled,
                         "ttft_ms": ttft,
+                        "timing_ms": {
+                            **timing,
+                            "upstream_first_token_ms": (
+                                (observer.first_token_at - dispatch_started) * 1000
+                                if observer.first_token_at is not None and body.get("stream")
+                                else None
+                            ),
+                        },
                         "e2e_ms": (time.perf_counter() - started) * 1000,
                     }
                 )
@@ -312,8 +352,20 @@ def create_app(cfg, *, start_background: bool = True, http_client=None) -> FastA
             upstream_request = app.state.client.build_request(
                 "POST", request.url.path, json=body, headers=headers
             )
+            dispatch_started = time.perf_counter()
+            timing["pre_dispatch_ms"] = (dispatch_started - started) * 1000
             upstream = await app.state.client.send(upstream_request, stream=True)
-            response_headers = {"X-KVCompass-DP-Rank": str(decision.rank), "X-Request-Id": request_id}
+            timing["upstream_headers_ms"] = (time.perf_counter() - dispatch_started) * 1000
+            response_headers = {
+                "X-Request-Id": request_id,
+                "X-KVCompass-Version": __version__,
+                **{
+                    f"X-KVCompass-{name.replace('_', '-')}": f"{timing[name]:.3f}"
+                    for name in ("pre_dispatch_ms", "tokenize_ms", "decision_ms")
+                },
+            }
+            if decision.rank is not None:
+                response_headers["X-KVCompass-DP-Rank"] = str(decision.rank)
             if not body.get("stream") or upstream.status_code != 200:
                 content = await upstream.aread()
                 if upstream.status_code == 200:

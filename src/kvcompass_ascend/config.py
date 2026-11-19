@@ -1,5 +1,6 @@
 """Explicit configuration, independent of Ascend's process environment."""
 
+import hashlib
 import json
 import math
 from dataclasses import asdict, dataclass, field
@@ -71,7 +72,15 @@ class Config:
             raise ValueError("identify every runtime cache group before enabling affinity")
         if self.index_backend not in ("exact", "native"):
             raise ValueError("index_backend must be exact or native")
-        if self.policy not in ("kvcompass", "round_robin", "least_load", "prefix_only"):
+        if self.policy not in (
+            "internal",
+            "kvcompass",
+            "kvcompass_no_price",
+            "kvcompass_no_belief",
+            "round_robin",
+            "least_load",
+            "prefix_only",
+        ):
             raise ValueError("unknown policy")
         for name in ("beta_ms_per_token", "network_ms"):
             values = getattr(self, name)
@@ -102,6 +111,9 @@ class Config:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+    def fingerprint(self) -> str:
+        return hashlib.sha256(json.dumps(self.to_dict(), sort_keys=True).encode()).hexdigest()
 
 
 def latency_cuts(

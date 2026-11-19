@@ -1,0 +1,158 @@
+{
+  "source": "User supplied server summary and follow-up. Raw benchmark, trace and router logs remain on server. Not agent-executed.",
+  "tested_commit": "73fe6f0ea3332aa36a3ed6f871a10d67fb06424c",
+  "tested_version": "0.2.0",
+  "cann": "9.2.1",
+  "server_pytest_passed": 56,
+  "M2": {
+    "reported_passed": true,
+    "prefixes_per_rank": [
+      4,
+      4,
+      4,
+      4
+    ],
+    "published_depths": [
+      3840,
+      7680
+    ],
+    "unknown_groups": [],
+    "unresolved_nodes": 0,
+    "fixed_comparison_prefixes": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "confirmed_cause": "fixed cuts miss hybrid common endpoints"
+  },
+  "M3": {
+    "reported_passed": true,
+    "warm_rank": 2,
+    "matched_tokens": [
+      0,
+      0,
+      7680,
+      0
+    ],
+    "routed_rank": 2,
+    "actual_cached_tokens": 7680,
+    "fresh_per_rank": [
+      true,
+      true,
+      true,
+      true
+    ],
+    "belief": [
+      1,
+      1,
+      1,
+      1
+    ]
+  },
+  "M4_exploratory": {
+    "requests": 200,
+    "rate_per_s": 2,
+    "families": 32,
+    "observed_families": 28,
+    "prefix_tokens": 4096,
+    "output_tokens": 64,
+    "configuration": "calibrated_v2",
+    "queue_ms_per_request": 10,
+    "running_ms_per_request": 1,
+    "results": {
+      "internal": {
+        "ttft_p50_ms": 157,
+        "ttft_p95_ms": 203,
+        "ttft_p99_ms": 214,
+        "e2e_p99_ms": 1368,
+        "cached_tokens": 768000,
+        "completed_req_s": 1.88,
+        "failures": 0
+      },
+      "round_robin": {
+        "ttft_p50_ms": 241,
+        "ttft_p95_ms": 477,
+        "ttft_p99_ms": 523,
+        "e2e_p99_ms": 1671,
+        "cached_tokens": 583680,
+        "completed_req_s": 1.88,
+        "failures": 0
+      },
+      "least_load": {
+        "ttft_p50_ms": 223,
+        "ttft_p95_ms": 331,
+        "ttft_p99_ms": 517,
+        "e2e_p99_ms": 1630,
+        "cached_tokens": 733440,
+        "completed_req_s": 1.88,
+        "failures": 0
+      },
+      "prefix_only": {
+        "ttft_p50_ms": 240,
+        "ttft_p95_ms": 396,
+        "ttft_p99_ms": 482,
+        "e2e_p99_ms": 2693,
+        "cached_tokens": 768000,
+        "completed_req_s": 1.87,
+        "failures": 0
+      },
+      "kvcompass": {
+        "ttft_p50_ms": 224,
+        "ttft_p95_ms": 309,
+        "ttft_p99_ms": 420,
+        "e2e_p99_ms": 1707,
+        "cached_tokens": 760320,
+        "completed_req_s": 1.87,
+        "failures": 0
+      }
+    },
+    "rank_distribution": {
+      "round_robin": [
+        50,
+        50,
+        50,
+        50
+      ],
+      "least_load": [
+        46,
+        49,
+        47,
+        58
+      ],
+      "prefix_only": {
+        "rank_3": 184,
+        "remaining_counts": [
+          3,
+          13
+        ]
+      },
+      "kvcompass": [
+        38,
+        47,
+        54,
+        61
+      ]
+    },
+    "strategy_order": [
+      "kvcompass",
+      "round_robin",
+      "least_load",
+      "prefix_only",
+      "internal"
+    ],
+    "warmup": "28 observed families pinned by family % 4; cache not cleared between strategies",
+    "confound": "Later strategies inherit earlier admitted replicas; initial cache state is not strictly identical",
+    "internal_has_observation_instrumentation": true,
+    "internal_prefix_awareness": "User interpretation; supplied DPLBAsyncMPClient does not inspect prompt prefixes. Installed method audit pending.",
+    "proxy_gap_attribution": "P50 difference is not a stage measurement; generated token-ID workload bypasses tokenize.",
+    "ablation_limit": "prefix_only removes both queue and price; belief=1 snapshot does not establish belief contribution."
+  },
+  "next": [
+    "native build/live-key oracle/rebuild/nonmember profile",
+    "same-proxy internal baseline and timings",
+    "independent price and belief ablations",
+    "fair initial states and multiple seeds/rates",
+    "CPU offload remains a separate unfinished milestone"
+  ]
+}

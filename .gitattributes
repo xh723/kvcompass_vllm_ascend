@@ -1,3 +1,4 @@
 * text=auto eol=lf
 # Preserve audited upstream bytes and their original whitespace.
 evidence/upstream_vllm_v0_30_0/** -text -whitespace
+third_party/kvcompass/** -text -whitespace

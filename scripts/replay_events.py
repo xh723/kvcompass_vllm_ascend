@@ -29,6 +29,8 @@ def replay_trace(cfg, rows):
             discovery.apply(rank, event)
         sequences[rank], timestamps[rank] = seq, timestamp
     result = discovery.snapshot()
+    result["index_backend"] = discovery.index.name
+    result["index_stats"] = discovery.index.stats()
     result["source"] = "offline_replay"
     result["live_heartbeat_verified"] = False
     result["rows"] = len(rows)

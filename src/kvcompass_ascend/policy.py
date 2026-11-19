@@ -10,13 +10,14 @@ from .index import DRAM, NONE, prefix_keys
 
 @dataclass
 class Decision:
-    rank: int
+    rank: int | None
     matches: list[int]
     tiers: list[int]
     queue_ms: list[float]
     scores_ms: list[float]
     capacity_price: float
     reason: str
+    effective_belief: list[float]
 
     def to_dict(self):
         return asdict(self)
@@ -98,6 +99,11 @@ class RouterPolicy:
         return matches, tiers
 
     def decide(self, tokens: list[int], allow_affinity: bool = True) -> Decision:
+        if self.cfg.policy == "internal":
+            zero = [0] * self.cfg.workers
+            return Decision(
+                None, zero[:], zero[:], zero[:], zero[:], 0.0, "internal", [1.0] * self.cfg.workers
+            )
         q = self.queues()
         matches, tiers = (
             self.lookup(tokens) if allow_affinity else ([0] * self.cfg.workers, [NONE] * self.cfg.workers)
@@ -108,12 +114,17 @@ class RouterPolicy:
         lam = min(self.cfg.lambda_max, min(q[r] for r in available) / self.cfg.tau_ms)
         mode = self.cfg.policy
         reason = mode
-        if not self.metrics_fresh() and mode == "kvcompass":
+        if mode == "kvcompass_no_price":
+            lam = 0.0
+        beliefs = [1.0] * self.cfg.workers if mode == "kvcompass_no_belief" else self.belief[:]
+        if not self.metrics_fresh() and mode.startswith("kvcompass"):
             # Stale load estimates are not evidence of an idle holder.
             mode, reason = "least_load", "stale_metrics_fallback"
+        if not mode.startswith("kvcompass"):
+            lam = 0.0  # These policies do not apply a capacity multiplier.
         scores = []
         for r in range(self.cfg.workers):
-            effective = self.belief[r] * matches[r]
+            effective = beliefs[r] * matches[r]
             residual = self.cfg.beta_ms_per_token[r] * max(0, len(tokens) - effective)
             reload_ms = self.cfg.gamma_ms_per_token * effective if tiers[r] == DRAM else 0.0
             score = self.cfg.network_ms[r] + q[r] + (1 + lam) * residual + reload_ms
@@ -127,11 +138,13 @@ class RouterPolicy:
         start = self.rotation % self.cfg.workers
         self.rotation += 1
         rank = min(available, key=lambda r: (scores[r], (r - start) % self.cfg.workers))
-        return Decision(rank, matches, tiers, q, scores, lam, reason)
+        return Decision(rank, matches, tiers, q, scores, lam, reason, beliefs)
 
     def reserve(self, request_id: str, decision: Decision, prompt_len: int, output_len: int) -> None:
         r = decision.rank
-        residual = max(0, prompt_len - self.belief[r] * decision.matches[r])
+        if r is None:
+            return
+        residual = max(0, prompt_len - decision.effective_belief[r] * decision.matches[r])
         cost = self.cfg.beta_ms_per_token[r] * residual + max(1, output_len) * self.cfg.running_ms_per_request
         self.reservations[request_id] = (r, max(1.0, cost))
         self.idle_since[r] = time.monotonic()
@@ -141,6 +154,8 @@ class RouterPolicy:
     ) -> None:
         self.reservations.pop(request_id, None)
         rank = decision.rank
+        if rank is None:
+            return
         self.idle_since[rank] = time.monotonic()
         if failed:
             self.unhealthy_until[rank] = time.monotonic() + self.cfg.metrics_ttl_s
@@ -162,7 +177,12 @@ class HotReplicaPlanner:
 
     def consider(self, tokens: list[int], decision: Decision) -> int | None:
         cfg, now = self.cfg, time.monotonic()
-        if not cfg.migration_enabled or not self.policy.metrics_fresh() or len(tokens) <= cfg.cuts[0]:
+        if (
+            decision.rank is None
+            or not cfg.migration_enabled
+            or not self.policy.metrics_fresh()
+            or len(tokens) <= cfg.cuts[0]
+        ):
             return None
         if max(decision.matches) <= decision.matches[decision.rank]:
             return None

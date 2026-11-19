@@ -1,0 +1,24 @@
+{
+  "upstream_commit": "dd2bf779b66dc850fb8db65d978e3bf54a81184e",
+  "unmodified": true,
+  "files": {
+    "LICENSE": "457c7938243706f2fb8705569c0339092328c60fe90e297e8516aa4df3ad22b3",
+    "realmachine/deps/smash/common.h": "68d62fb0f46dcb65946b8b6fea0f63624d9737de1153d2ece9e37c15fb1903db",
+    "realmachine/deps/smash/CuckooPresized/cuckoo_ht.h": "6a17c46fdaa7f0816c9736c6e42c903fa29c1f17538c26c59a4ee8ce2603c13e",
+    "realmachine/deps/smash/Ludo/ludo_cp_dp.h": "6a13bbba6934b6e54fdec96b74dc209f6d9bb3f5325c275923ad76d08f5aac65",
+    "realmachine/deps/smash/Othello/othello_cp_dp.h": "5f71666a30acb22463040949a7accc2aa7d83690477d0a5f2ba1da8cf3bed037",
+    "realmachine/deps/smash/utils/debugbreak.h": "a4edc766cd89dbfc2efce42539bd04ac26d388458ad7c51edd60f6e4c3e504bf",
+    "realmachine/deps/smash/utils/disjointset.h": "9663f452e2c11d9b5910bb92bf499da70a74f5d56dd492b463b154601a24d9b4",
+    "realmachine/deps/smash/utils/farmhash/farmhash.cc": "6bf112ff137958cc082421a94b34d9811fe11a9dd7e1d8ba2c80e066d02f60c7",
+    "realmachine/deps/smash/utils/farmhash/farmhash.h": "e3770dc25d30f1bc681a32200da296450e5f5ee0d06b215a314da4592d6783ec",
+    "realmachine/deps/smash/utils/hash.h": "3848da2cd5204a0d5161b97ebd8ebe1022eb54e6a9c01ea2860fa053b1b8b4f3",
+    "realmachine/deps/smash/utils/hashutil.cc": "93d9fd8d6dc035db835b34803e0971c8d983aece8c5a1939f67da5c1663b6d1f",
+    "realmachine/deps/smash/utils/hashutil.h": "00931b430550f00ea1356bfafd4ad888bd09653733ab6702a81af8b6a6869791",
+    "realmachine/deps/smash/utils/lfsr64.h": "a1acade21a2e36fca3b39add2ee5e282674ebe1d3f525b2b1e795e2e589eeefd",
+    "realmachine/src/ludo/authority_table.py": "fbe45fa8f9cb0278540f07df0cc3e7dacdcc7315abccadb32752afa857d84ce8",
+    "realmachine/src/ludo/dataplane_table.py": "1267218d9f65de11c1f6e4f970f89965d2256dbfe5e3d95d3a5e34f282fe1816",
+    "realmachine/src/ludo/ludo_binding.cpp": "83b1b854c9bd52fce623d7c4b149d075cb3da9238f7165769209fd10e06ea671",
+    "realmachine/src/ludo/ludo_table.py": "d0b8a41cab5ccce7d03e23a1447aa7c3282f0c449b6cbb40e63e048dbe3438cd",
+    "realmachine/src/ludo/smash_runtime_stubs.cpp": "60968aa30d759e04252d70c4af68f72955cbc02a5430bcf5e68350bc599de30d"
+  }
+}

@@ -124,11 +124,11 @@ curl -N http://127.0.0.1:2410/v1/chat/completions \
 
 ## E. 切换作者 Native Ludo
 
-目标 Linux 需要可用 C++17 编译器、OpenSSL 开发库和 pybind11。兄弟目录 `../KVCompass/realmachine/deps/smash` 必须完整；如源码上传路径不同，显式指定。
+目标 Linux 需要可用 C++17 编译器、Python 开发头文件、OpenSSL 开发库和 pybind11。0.3.0 已随库附带原生最小源码，默认不需要兄弟目录。最新分步验收与反馈见 [原生与计时手册](07_native_and_measurement_iteration.md)。
 
 ```bash
 python -m pip install -e '.[native]'
-python scripts/build_ludo.py --original-root ../KVCompass --output .build/native
+python scripts/build_ludo.py --output .build/native
 ```
 
 复制 calibrated 配置为 `configs/dp4_tp2_native.json`，设置：
@@ -136,12 +136,12 @@ python scripts/build_ludo.py --original-root ../KVCompass --output .build/native
 ```json
 {
   "index_backend": "native",
-  "original_root": "../KVCompass",
+  "original_root": null,
   "native_build_dir": ".build/native"
 }
 ```
 
-这是要合并修改的三个字段，不是完整配置文件。相对路径按启动时当前目录解析。原始 Python wrapper 仍来自 original_root，编译产物来自本目录。Linux aarch64 不添加 x86 的 `-mavx/-maes`。
+这是要合并修改的三个字段，不是完整配置文件；也可用 `prepare_experiment.py` 生成完整配置。original_root=null 使用随库原样 Python wrapper，外部来源仍可显式指定。编译产物来自本目录。Linux aarch64 不添加 x86 的 `-mavx/-maes`。
 
 ```bash
 python scripts/validate_native.py --config configs/dp4_tp2_native.json

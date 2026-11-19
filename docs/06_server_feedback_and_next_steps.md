@@ -1,5 +1,7 @@
 # 0.2.0 服务器反馈、修复与下一轮操作
 
+本文保留第一轮诊断背景。随后服务器已确认 observed 回放与实时路由通过；当前状态及操作以 [0.3.0 手册](07_native_and_measurement_iteration.md) 为准。
+
 依据：用户于 2026-11-19 提供的服务器测试汇总。开发端没有连接服务器，也未收到原始 events_smoke.jsonl/preflight.json。已报告的结果记入 `evidence/server_feedback_2026-11-19.json`，与本地回归分开。
 
 ## 1. 当前能得出的结论

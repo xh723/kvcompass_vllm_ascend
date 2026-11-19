@@ -57,7 +57,7 @@ namespace 包含模型权重版本、TP、KV 配置和输入类别。对 token I
 
 因此 hybrid 配置生成器默认使用 `cut_mode=observed`：为全部 required groups 有同一 prefix 内容证据的端点发布 holder，维护已发布长度的引用计数，查询这些已观察长度。删除/驱逐/clear 会撤回相应长度，重复事件不会增加引用。仍要求完整 attention 链和所有 checkpoint 组；不会为了命中补写 holder。`--cut-mode fixed` 可保留旧行为做消融。
 
-这扩展了论文固定 levels 的选择，可能增加条目数和查询成本；需要分别测量。长度目录只有长度和引用计数，native 查询仍经作者 keyless DP，不用一个完整 key 集合过滤 nonmember。真实服务器 prefixes=0 的具体根因仍需原始 trace 回放确认，当前汇总不能证明只有 cuts 一项原因。
+这扩展了论文固定 levels 的选择，可能增加条目数和查询成本；需要分别测量。长度目录只有长度和引用计数，native 查询仍经作者 keyless DP，不用一个完整 key 集合过滤 nonmember。后续服务器反馈已用同一真实 trace 确认 fixed=0、observed 每 rank=4，共同端点为 3840/7680，固定切点盲区得到验证。
 
 ## 4. 负载路径
 
@@ -79,10 +79,10 @@ beta 校准脚本用空闲时冷请求的 TTFT 对长度做线性拟合。queue/
 | --- | --- | --- | --- |
 | M0 文献与版本 | 26 页解读、源码映射、固定上游源码、环境采集脚本 | 服务器实际栈与 preflight 源码 markers 对照 | 用户反馈 CANN 9.2.1 和源码 markers 通过 |
 | M1 原服务/APC | 保留 DP4×TP2 的部署脚本、layout 诊断、定向 smoke | 四 rank 真实复用、异 rank 冷缓存区别、cached-token usage 可见 | 用户反馈通过：四 rank repeat=7680、cold=0 |
-| M2 发现闭环 | sparse 事件、observed 端点、group 交集、驱逐、断线、回放诊断 | 所有 rank prefixes>0，无 schema/adapter error，驱逐后撤回 | 事件接收通过；旧视图 prefixes=0，0.2.0 修复待实机回放 |
-| M3 联合路由 | score/lambda/belief、metrics、SSE、取消/错误清理 | 忙 holder 能输给空闲非 holder，rank 投递和反馈正确 | 本地测试通过，实机待验收 |
-| M4 性能对照 | trace 生成、beta 校准、Poisson 压测、四种 policy | 相同 workload/参数/热身，TTFT P50/P95/P99、吞吐与失败率 | 工具完成，实测待生成 |
-| M5 Native Ludo | binding 构建、CP/DP adapter、重建和 nonmember 验证脚本 | live-key oracle 一致，重建与 false-hit 数据可复查 | 代码完成，Linux 编译待验收 |
+| M2 发现闭环 | sparse 事件、observed 端点、group 交集、驱逐、断线、回放诊断 | 所有 rank prefixes>0，无 schema/adapter error，驱逐后撤回 | 用户反馈主闭环通过：4/4/4/4，真实端点 3840/7680 |
+| M3 联合路由 | score/lambda/belief、metrics、SSE、取消/错误清理 | 忙 holder 能输给空闲非 holder，rank 投递和反馈正确 | 用户反馈 rank 2 holder 被选中，真实 cached=7680；故障验收仍独立 |
+| M4 性能对照 | trace、校准、Poisson、同代理基线与独立消融 | 可核验初态、多个重复，TTFT/吞吐/失败率 | beta 已校准；200 请求探索性结果已有，残留缓存混杂待控制 |
+| M5 Native Ludo | 随库源码、aarch64 构建、CP/DP oracle、计时与失败禁用 | live-key 一致，重建与 false-hit/进程内存可复查 | 0.3.0 工具已迭代，Linux 编译待验收 |
 | M6 CPU 与副本 | tier 事件状态机、关闭状态的 prompt-shipping 扩展 | 实际 NPU↔CPU 完成事件、gamma、HBM 容量影响、TP2 一致性 | 非默认实验功能；真实 offload/迁移未完成 |
 | M7 研究扩展 | 实验设计和创新假设 | 实验支持假设、区分 paper 原有机制与新增机制 | 方案完成，结果待证据 |
 

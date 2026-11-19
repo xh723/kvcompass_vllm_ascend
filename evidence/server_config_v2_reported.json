@@ -1,0 +1,63 @@
+{
+  "upstream": "http://127.0.0.1:2411",
+  "served_model": "qwen3.8",
+  "namespace": "qwen3.5-9b:weights-v1:tp2:default-kv:text",
+  "workers": 4,
+  "event_base_port": 5557,
+  "replay_base_port": 6557,
+  "event_host": "127.0.0.1",
+  "topic": "kvcompass",
+  "group_modes": {
+    "0": "full",
+    "1": "checkpoint",
+    "2": "checkpoint",
+    "3": "checkpoint"
+  },
+  "cuts": [
+    640,
+    1280,
+    2560,
+    4480,
+    8320,
+    16640,
+    33280
+  ],
+  "cut_mode": "observed",
+  "affinity_enabled": true,
+  "cpu_enabled": false,
+  "index_backend": "exact",
+  "original_root": null,
+  "native_build_dir": null,
+  "index_capacity": 65536,
+  "max_nodes_per_rank": 131072,
+  "metadata_ttl_s": 120.0,
+  "event_ttl_s": 5.0,
+  "metrics_period_s": 0.1,
+  "metrics_ttl_s": 2.0,
+  "beta_ms_per_token": [
+    0.07066427457097214,
+    0.0701854217598055,
+    0.06959844822582668,
+    0.06907618665057377
+  ],
+  "gamma_ms_per_token": 0.0,
+  "network_ms": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "queue_ms_per_request": 10.0,
+  "running_ms_per_request": 1.0,
+  "lambda_max": 8.0,
+  "tau_ms": 100.0,
+  "belief_alpha": 0.2,
+  "policy": "kvcompass",
+  "request_timeout_s": 1800.0,
+  "migration_enabled": false,
+  "migration_hot_k": 3,
+  "migration_window_s": 1.0,
+  "migration_cooldown_s": 30.0,
+  "migration_idle_s": 2.0,
+  "migration_max_tokens": 8192
+}

@@ -48,6 +48,10 @@ python scripts/benchmark.py --url http://127.0.0.1:2411 \
 
 各策略使用相同 trace、Poisson 到达 seed、采样参数、model revision、TP/DP、prefix cache、Mamba align、graph 配置和精度。分别报告冷启动与统一热身后的稳态。不要让前一个策略预热的缓存直接成为下一个策略的起点。
 
+0.2.0 服务器反馈已确认每轮统一定向 warmup，但没有清除前轮副本，internal 最后运行。因此其全命中不能证明前缀感知，当前延迟百分比归档为探索性结果。固定的 vLLM 0.30.0 内部 DP 方法仅按负载/KV usage/inflight 评分，安装源码以 `inspect_internal_lb.py` 的报告为准。新 token-ID trace 原本就跳过代理 tokenize，约 65ms 的 P50 差不能直接归因于分词。
+
+0.3.0 增加同代理 internal（无定向/分词/lookup）、`kvcompass_no_price` 和 `kvcompass_no_belief`；prefix_only 不能充当单独去 λ 的消融。配置指纹、阶段计时、机制激活统计及 cohort/warmup 工具见 [最新手册](07_native_and_measurement_iteration.md)。fresh cohort 减少内容复用，但不恢复相同的 HBM 占用，不能冒充严格 cache reset。
+
 清空 prefix cache 或重启模型会影响现有业务，因此压测在专用实验窗口进行，由部署流程安排一致初态；工具不会自动调用全局 reset。每组至少多个独立 seed/重复运行，交换策略顺序，给出原始样本及置信区间。
 
 ## 5. 指标定义
@@ -55,6 +59,8 @@ python scripts/benchmark.py --url http://127.0.0.1:2411 \
 客户端 TTFT 从实际发送请求到首个非空生成文本/推理内容；忽略单纯 role SSE。基准同时输出从计划到达时刻算起的 TTFT/E2E 和客户端排队时间，以暴露 semaphore/连接池导致的负载发生器瓶颈。TTFT 包括 tokenize/路由等代理开销。
 
 E2E 到 stream 结束；仅完成的成功请求参与服务延迟分位数，同时独立报告失败/超时比例，防止靠丢弃慢请求美化 P99。完成吞吐是完成请求数 / 总经过时间，token/s 来自 usage，而非 SSE chunk 数。不要拿 offered rate 当 achieved throughput。
+
+benchmark schema=2 将 `e2e_p99_ms` 定义为实际发送→结束，计划到达→结束另记 `arrival_e2e_p99_ms`；旧版 `e2e_p99_ms` 使用后一定义。跨版本分析要先统一字段含义。
 
 记录 P50/P95/P99 TTFT、P99 E2E、output tokens/s、失败率、实际 cached tokens、cache feedback coverage、各 rank 请求量、running/waiting、NPU 利用率和 HBM 占用。各 rank 请求量不是 compute-time load factor；如果要声称接近 Oracle，需要额外测量每 rank 实际计算工作和可比 Oracle。
 

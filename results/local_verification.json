@@ -1,6 +1,6 @@
 {
-  "version": "0.2.0",
-  "verified_at_utc": "2026-11-19T11:26:10.723714+00:00",
+  "version": "0.3.0",
+  "verified_at_utc": "2026-11-19T12:18:58.483271+00:00",
   "environment": {
     "os": "Windows",
     "architecture": "AMD64",
@@ -11,66 +11,56 @@
   },
   "result": "passed_local_cpu_verification",
   "pytest": {
-    "passed": 56,
+    "passed": 66,
     "failed": 0,
     "skipped": 0,
-    "elapsed_s": 1.182,
+    "elapsed_s": 1.146,
     "junit": "results/local_pytest.xml"
   },
   "static": {
     "ruff": "passed",
-    "format": "28 Python files formatted",
+    "format": "33 Python files formatted",
     "bash_syntax": "passed",
-    "ast_python_files": 28,
+    "ast_python_files": 33,
     "markdown_links": "passed",
     "version_consistent": true
   },
   "sources": {
-    "sha256_records_verified": 43,
+    "sha256_records_verified": 46,
+    "bundled_native_upstream_files_verified": 18,
     "author_git_head": "dd2bf779b66dc850fb8db65d978e3bf54a81184e",
-    "manifest": "evidence/source_manifest.json"
+    "manifest": "evidence/source_manifest.json",
+    "native_manifest": "third_party/kvcompass/source_manifest.json"
+  },
+  "cli_guards": {
+    "report": "results/local_native_guards.json",
+    "windows_build_expected_exit_code": 1,
+    "missing_binding_expected_exit_code": 1,
+    "no_native_dictionary_fallback": true,
+    "prepare_internal_and_native_configs": "passed"
   },
   "server_feedback": {
-    "source": "user-pasted summary, not agent-executed tests",
-    "record": "evidence/server_feedback_2026-11-19.json",
+    "source": "user-reported summaries and configuration; not agent-executed tests",
+    "record": "evidence/server_feedback_v2_2026-11-19.json",
     "cann": "9.2.1",
-    "M1": "reported passed",
-    "M2": "reported zero prefixes; v0.2.0 actual trace replay pending"
-  },
-  "frontier_cli_regression": {
-    "fixture": "synthetic, not server trace",
-    "fixed": {
-      "exit_code": 1,
-      "prefixes_per_rank": [
-        0,
-        0,
-        0,
-        0
-      ]
-    },
-    "observed": {
-      "exit_code": 0,
-      "prefixes_per_rank": [
-        1,
-        1,
-        1,
-        1
-      ]
-    },
-    "report": "results/local_frontier_replay.json"
+    "tested_version": "0.2.0",
+    "pytest_passed": 56,
+    "M2": "reported real fixed=0 versus observed four prefixes per rank",
+    "M3": "reported rank 2 with actual cached_tokens=7680",
+    "M4": "reported calibration and 200-request exploration; sequential cache contamination confirmed"
   },
   "protocol": {
     "original_msgspec_and_zmq_publisher": true,
     "original_block_pool_event_functions": true,
     "real_zmq_tcp_replay_and_disconnect": true,
-    "engine_cache_objects": "lightweight test doubles; no torch/NPU engine executed"
+    "native_adapter_regressions": "test doubles, not compiled C++ or Ascend execution"
   },
   "not_executed": [
-    "v0.2.0 on the actual Ascend server",
-    "actual server trace with observed endpoints",
-    "runtime logger/rank fix on an NPU engine",
-    "latency or throughput benchmarks",
-    "native Ludo Linux compilation",
+    "v0.3.0 on the Ascend server",
+    "actual installed LB source audit and cache-reset route discovery",
+    "native Linux/aarch64 compilation or real CP/DP oracle",
+    "native real-request APC smoke",
+    "fair identical-cache performance comparison or causal lambda/belief benefits",
     "CPU KV offload or tensor migration"
   ]
 }

@@ -1,0 +1,23 @@
+{
+  "scope": "Windows CPU negative-path checks only; no native compilation or C++ execution",
+  "build_guard": {
+    "passed": false,
+    "os": "Windows",
+    "machine": "AMD64",
+    "python": "3.12.14 (main, Aug 25 2026, 14:01:42) [MSC v.1944 64 bit (AMD64)]",
+    "soabi": null,
+    "error": "RuntimeError: Build native Ludo on Linux; Windows CPU tests do not compile the extension",
+    "elapsed_s": 0.00020459992811083794
+  },
+  "missing_binding_guard": {
+    "passed": false,
+    "stage": "constructing",
+    "native_constructed": false,
+    "machine": "AMD64",
+    "capacity": 64,
+    "seed": 20261119,
+    "error": "RuntimeError: native Ludo requested but ludo_binding is unavailable; run scripts/build_ludo.py",
+    "worker_exit_code": 1,
+    "console_log": "tmp\\native_missing_binding_v3.console.log"
+  }
+}
