@@ -1,0 +1,101 @@
+{
+  "date": "2026-11-19",
+  "source": "user-pasted server test summary",
+  "source_sha256": "cc28aeadf7b54ab5c3fc0327b7c6c75d7d81e945ede00369040ab729523285b2",
+  "raw_preflight_and_event_trace_received": false,
+  "developer_connected_to_server": false,
+  "environment": {
+    "platform": "aarch64 / EulerOS 2.11 / Linux 5.10",
+    "python": "3.12.16",
+    "npu": "8x910B4",
+    "npu_available": true,
+    "cann": "9.2.1",
+    "cann_path": "/usr/local/Ascend/cann-9.2.1",
+    "vllm": "0.30.0+empty",
+    "vllm_ascend": "0.30.0",
+    "torch": "2.10.0+cpu",
+    "torch_npu": "2.10.0.post7",
+    "transformers": "5.14.1",
+    "triton_ascend": "3.6.0.post2"
+  },
+  "layout": {
+    "model_type": "qwen3_5_text",
+    "layers": 32,
+    "dtype": "bf16",
+    "mamba_cache_mode": "align",
+    "sparse_event_adapter": true,
+    "groups": [
+      {
+        "group_idx": 0,
+        "kind": "full_attention",
+        "block_size": 640,
+        "layers": 8
+      },
+      {
+        "group_idx": 1,
+        "kind": "mamba",
+        "block_size": 640,
+        "layers": 8
+      },
+      {
+        "group_idx": 2,
+        "kind": "mamba",
+        "block_size": 640,
+        "layers": 8
+      },
+      {
+        "group_idx": 3,
+        "kind": "mamba",
+        "block_size": 640,
+        "layers": 8
+      }
+    ]
+  },
+  "reported_checks": {
+    "pytest": {
+      "passed": 45,
+      "elapsed_s": 1.77
+    },
+    "source_markers": "passed",
+    "dp_rank_telemetry": "present",
+    "cold_cached_tokens_per_rank": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "repeat_cached_tokens_per_rank": [
+      7680,
+      7680,
+      7680,
+      7680
+    ],
+    "prompt_tokens": 8193,
+    "BlockStored_events": 64,
+    "nodes_per_rank": [
+      36,
+      36,
+      36,
+      36
+    ],
+    "prefixes_per_rank": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "schema_errors": 0,
+    "subscriber_errors": 0,
+    "adapter_errors": 0
+  },
+  "workarounds": {
+    "logging": "custom logger configuration",
+    "layout_ranks": "recovered from EngineCore_DPn prefix"
+  },
+  "assessment": {
+    "M1": "passed per user summary",
+    "M2": "incomplete: zero advertised prefixes",
+    "M3_M4": "not yet measured"
+  },
+  "root_cause_status": "fixed cuts omit 7680; blind spot reproduced with synthetic events, actual trace required to confirm"
+}

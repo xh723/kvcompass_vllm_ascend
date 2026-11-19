@@ -49,6 +49,7 @@ class RankEvidence:
         self.children: dict[str, set[tuple[int, str]]] = defaultdict(set)
         self.evidence: dict[tuple[int, int], dict[str, int]] = defaultdict(dict)
         self.published: dict[int, int] = {}
+        self.key_depths: dict[int, int] = {}
         self.last_sync = 0.0
         self.reset_at = time.monotonic()
         self.unknown_groups: set[int] = set()
@@ -61,15 +62,26 @@ class Discovery:
         self.ranks = [RankEvidence() for _ in range(cfg.workers)]
         self.counters = Counter()
         self.observed_groups: dict[int, dict] = {}
+        self.depth_holders: Counter[int] = Counter()
 
     def clear_rank(self, rank: int, reason: str = "clear") -> None:
         for key in self.ranks[rank].published:
             self.index.set(key, rank, NONE)
+            self._remove_depth(self.ranks[rank].key_depths[key])
         self.ranks[rank] = RankEvidence()
         self.counters[reason] += 1
 
     def heartbeat(self, rank: int) -> None:
         self.ranks[rank].last_sync = time.monotonic()
+
+    def _remove_depth(self, depth: int) -> None:
+        self.depth_holders[depth] -= 1
+        if self.depth_holders[depth] <= 0:
+            del self.depth_holders[depth]
+
+    def query_cuts(self, prompt_len: int) -> list[int]:
+        cuts = self.cfg.cuts if self.cfg.cut_mode == "fixed" else self.depth_holders
+        return sorted(c for c in cuts if c < prompt_len)
 
     def fresh(self, rank: int) -> bool:
         state = self.ranks[rank]
@@ -194,8 +206,9 @@ class Discovery:
             changed = node.effective_tier != tier
             if changed:
                 node.effective_tier = tier
-                if depth in self.cfg.cuts:
+                if self.cfg.cut_mode == "observed" or depth in self.cfg.cuts:
                     key = digest_key(digest)
+                    state.key_depths[key] = depth
                     evidence = state.evidence[(group, key)]
                     if tier:
                         evidence[name] = tier
@@ -211,6 +224,7 @@ class Discovery:
 
     def _publish(self, rank: int, key: int) -> None:
         state = self.ranks[rank]
+        previous = state.published.get(key, NONE)
         tiers = []
         for group in self.cfg.group_modes:
             values = state.evidence.get((group, key), {})
@@ -222,12 +236,57 @@ class Discovery:
             tier = max(tiers) if tiers else NONE
         if tier:
             state.published[key] = tier
+            if not previous:
+                self.depth_holders[state.key_depths[key]] += 1
         else:
             state.published.pop(key, None)
-        self.index.set(key, rank, tier)
+            if previous:
+                self._remove_depth(state.key_depths[key])
+        if tier != previous:
+            self.index.set(key, rank, tier)
+
+    def explain_rank(self, rank: int) -> dict:
+        """Evidence diagnostics without exposing hashes or token IDs."""
+        state = self.ranks[rank]
+        groups = {
+            g: {
+                "resident_nodes": 0,
+                "effective_nodes": 0,
+                "unresolved_nodes": 0,
+                "invalid_chain_nodes": 0,
+                "depths": set(),
+            }
+            for g in self.cfg.group_modes
+        }
+        keys = {g: {} for g in groups}
+        for (group, name), node in state.nodes.items():
+            detail = groups[group]
+            detail["resident_nodes"] += bool(node.media)
+            if name not in state.content:
+                detail["unresolved_nodes"] += 1
+                continue
+            digest, depth = state.content[name]
+            if node.effective_tier:
+                detail["effective_nodes"] += 1
+                detail["depths"].add(depth)
+                keys[group][digest_key(digest)] = depth
+            elif node.media:
+                detail["invalid_chain_nodes"] += 1
+        common = set.intersection(*(set(k) for k in keys.values())) if keys else set()
+        common_depths = sorted({next(iter(keys.values()))[key] for key in common})
+        return {
+            "groups": {g: {**value, "depths": sorted(value["depths"])} for g, value in groups.items()},
+            "common_prefixes": len(common),
+            "common_endpoint_depths": common_depths,
+            "common_depths_outside_configured_cuts": [d for d in common_depths if d not in self.cfg.cuts],
+            "published_depths": sorted({state.key_depths[k] for k in state.published}),
+        }
 
     def snapshot(self) -> dict:
         return {
+            "cut_mode": self.cfg.cut_mode,
+            "configured_cuts": self.cfg.cuts,
+            "indexed_depths": sorted(self.depth_holders),
             "counters": dict(self.counters),
             "observed_groups": self.observed_groups,
             "ranks": [
@@ -237,6 +296,7 @@ class Discovery:
                     "nodes": len(s.nodes),
                     "prefixes": len(s.published),
                     "unknown_groups": sorted(s.unknown_groups),
+                    **self.explain_rank(r),
                 }
                 for r, s in enumerate(self.ranks)
             ],

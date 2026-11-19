@@ -2,6 +2,8 @@
 
 命令在目标 Linux 服务器执行，先进入 `KVCompass_vllm_ascend`。本地工具未连接该服务器，以下实机步骤没有在当前 Windows 工作空间执行。
 
+2026-11-19 已收到用户的 A→C 实机汇总，CANN 修正为 9.2.1、M1 已通过。已有该服务的机器先按 [0.2.0 增量操作](06_server_feedback_and_next_steps.md) 继续，无需重复启动一套模型。
+
 ## A. 固定环境、确认原服务
 
 在已经能运行原部署命令的 Python/容器环境安装本项目。它不依赖 pip 安装 torch 或 torch_npu，避免替换已验证的推理栈。
@@ -17,7 +19,7 @@ curl -s http://127.0.0.1:2411/v1/models
 
 torch 显示 `2.10.0+cpu` 不表示这里用 CPU 推理；Ascend 通过 torch_npu 接管 NPU 后端。目标机器应以 `torch.npu.is_available()`、NPU 数量和实际服务为准。
 
-若 CANN 为 9.1.0 而本地发布配置指向 9.2.0，不自动升级。先确认原服务、混合状态 APC、图模式能否工作；若出现动态库符号/算子缺失，按已部署镜像的配套版本定位。路由服务本身只在 CPU 上运行，不能解决底层 ABI 不兼容。
+当前 Docker 环境已确认 CANN 9.2.1；按该容器记录继续，不再保留旧 9.1.0 部署假设。源码包中的组件版本和发布配置作为参考，不能覆盖 installed runtime 的证据。本轮修复不要求更换 CANN、torch 或 vllm-ascend。
 
 ## B. 启动有观测能力的后端
 
@@ -63,6 +65,8 @@ python scripts/configure_from_log.py --log logs/dp4_tp2_events.log \
 
 脚本要求四 rank layout 一致、APC 开启、Mamba=align、`sparse_event_adapter=true`；只接受 full_attention/mamba，按各 group block_size 的 LCM 对齐 cuts。出现 sliding_window/unknown 等类型会明确报错。**生成成功只表示布局可理解，不等于缓存实际能命中。**
 
+0.2.0 可直接读取旧日志中 `(EngineCore_DPn ...)` 前缀来修复错误的 JSON rank=0。新引擎日志使用与 event publisher 相同的 `data_parallel_index`，logger 归属 `vllm.kvcompass_ascend`，无需仅为本包另加 logging 配置。hybrid 默认生成 `cut_mode=observed`，同时覆盖不在固定 cuts 内的真实共同 checkpoint。
+
 在一个终端捕获事件，另一个终端执行 smoke；此时先不要把业务切到 2410。
 
 ```bash
@@ -79,12 +83,15 @@ python scripts/smoke_backend.py --url http://127.0.0.1:2411 \
 
 ```bash
 python scripts/replay_events.py --config configs/dp4_tp2_affinity.json \
-  --events results/events_smoke.jsonl > results/replayed_state.json
+  --events results/events_smoke.jsonl --compare-fixed-cuts --require-prefixes \
+  --output results/replayed_state.json
 ```
 
 验收：完整 prefix 在全部 required groups 上都有真实证据；移除 full group 祖先后不能继续认定后代可复用；`unknown_group` 为 0、没有 schema error，后端日志没有 `KVCOMPASS_EVENT_ADAPTER_ERROR`。真实 Qwen3.5 事件若与固定上游 tag 的字段不一致，应以实机 trace 补充适配和回归样本，不通过 HTTP success 补写 holder。
 
 事件捕获文件含 token IDs，作为研究 trace 存在 `results/`；普通 router 日志只记录长度、score、usage 和 rank。
+
+`--require-prefixes` 要求四 rank 都存在发布证据，不能把“nodes>0、schema 正常”当作发现完成。离线输出 `fresh=false, live_heartbeat_verified=false` 是预期行为：回放只验证结构，不证明现在连着引擎。状态含各组有效节点/未解析父链、共同端点和不在配置 cuts 内的端点。完整的实时验证使用 `scripts/smoke_router.py`，见增量操作文档。
 
 ## D. 校准后启动 CPU 路由器
 

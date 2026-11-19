@@ -1,0 +1,336 @@
+{
+  "cut_mode": "observed",
+  "configured_cuts": [
+    640,
+    1280,
+    2560,
+    4480,
+    8320,
+    16640,
+    33280
+  ],
+  "indexed_depths": [
+    7680
+  ],
+  "counters": {
+    "BlockStored": 16
+  },
+  "observed_groups": {
+    "0": {
+      "kind": null,
+      "block_size": 640,
+      "medium": "GPU",
+      "locality": null
+    },
+    "1": {
+      "kind": null,
+      "block_size": 640,
+      "medium": "GPU",
+      "locality": null
+    },
+    "2": {
+      "kind": null,
+      "block_size": 640,
+      "medium": "GPU",
+      "locality": null
+    },
+    "3": {
+      "kind": null,
+      "block_size": 640,
+      "medium": "GPU",
+      "locality": null
+    }
+  },
+  "ranks": [
+    {
+      "rank": 0,
+      "fresh": false,
+      "nodes": 15,
+      "prefixes": 1,
+      "unknown_groups": [],
+      "groups": {
+        "0": {
+          "resident_nodes": 12,
+          "effective_nodes": 12,
+          "unresolved_nodes": 0,
+          "invalid_chain_nodes": 0,
+          "depths": [
+            640,
+            1280,
+            1920,
+            2560,
+            3200,
+            3840,
+            4480,
+            5120,
+            5760,
+            6400,
+            7040,
+            7680
+          ]
+        },
+        "1": {
+          "resident_nodes": 1,
+          "effective_nodes": 1,
+          "unresolved_nodes": 0,
+          "invalid_chain_nodes": 0,
+          "depths": [
+            7680
+          ]
+        },
+        "2": {
+          "resident_nodes": 1,
+          "effective_nodes": 1,
+          "unresolved_nodes": 0,
+          "invalid_chain_nodes": 0,
+          "depths": [
+            7680
+          ]
+        },
+        "3": {
+          "resident_nodes": 1,
+          "effective_nodes": 1,
+          "unresolved_nodes": 0,
+          "invalid_chain_nodes": 0,
+          "depths": [
+            7680
+          ]
+        }
+      },
+      "common_prefixes": 1,
+      "common_endpoint_depths": [
+        7680
+      ],
+      "common_depths_outside_configured_cuts": [
+        7680
+      ],
+      "published_depths": [
+        7680
+      ]
+    },
+    {
+      "rank": 1,
+      "fresh": false,
+      "nodes": 15,
+      "prefixes": 1,
+      "unknown_groups": [],
+      "groups": {
+        "0": {
+          "resident_nodes": 12,
+          "effective_nodes": 12,
+          "unresolved_nodes": 0,
+          "invalid_chain_nodes": 0,
+          "depths": [
+            640,
+            1280,
+            1920,
+            2560,
+            3200,
+            3840,
+            4480,
+            5120,
+            5760,
+            6400,
+            7040,
+            7680
+          ]
+        },
+        "1": {
+          "resident_nodes": 1,
+          "effective_nodes": 1,
+          "unresolved_nodes": 0,
+          "invalid_chain_nodes": 0,
+          "depths": [
+            7680
+          ]
+        },
+        "2": {
+          "resident_nodes": 1,
+          "effective_nodes": 1,
+          "unresolved_nodes": 0,
+          "invalid_chain_nodes": 0,
+          "depths": [
+            7680
+          ]
+        },
+        "3": {
+          "resident_nodes": 1,
+          "effective_nodes": 1,
+          "unresolved_nodes": 0,
+          "invalid_chain_nodes": 0,
+          "depths": [
+            7680
+          ]
+        }
+      },
+      "common_prefixes": 1,
+      "common_endpoint_depths": [
+        7680
+      ],
+      "common_depths_outside_configured_cuts": [
+        7680
+      ],
+      "published_depths": [
+        7680
+      ]
+    },
+    {
+      "rank": 2,
+      "fresh": false,
+      "nodes": 15,
+      "prefixes": 1,
+      "unknown_groups": [],
+      "groups": {
+        "0": {
+          "resident_nodes": 12,
+          "effective_nodes": 12,
+          "unresolved_nodes": 0,
+          "invalid_chain_nodes": 0,
+          "depths": [
+            640,
+            1280,
+            1920,
+            2560,
+            3200,
+            3840,
+            4480,
+            5120,
+            5760,
+            6400,
+            7040,
+            7680
+          ]
+        },
+        "1": {
+          "resident_nodes": 1,
+          "effective_nodes": 1,
+          "unresolved_nodes": 0,
+          "invalid_chain_nodes": 0,
+          "depths": [
+            7680
+          ]
+        },
+        "2": {
+          "resident_nodes": 1,
+          "effective_nodes": 1,
+          "unresolved_nodes": 0,
+          "invalid_chain_nodes": 0,
+          "depths": [
+            7680
+          ]
+        },
+        "3": {
+          "resident_nodes": 1,
+          "effective_nodes": 1,
+          "unresolved_nodes": 0,
+          "invalid_chain_nodes": 0,
+          "depths": [
+            7680
+          ]
+        }
+      },
+      "common_prefixes": 1,
+      "common_endpoint_depths": [
+        7680
+      ],
+      "common_depths_outside_configured_cuts": [
+        7680
+      ],
+      "published_depths": [
+        7680
+      ]
+    },
+    {
+      "rank": 3,
+      "fresh": false,
+      "nodes": 15,
+      "prefixes": 1,
+      "unknown_groups": [],
+      "groups": {
+        "0": {
+          "resident_nodes": 12,
+          "effective_nodes": 12,
+          "unresolved_nodes": 0,
+          "invalid_chain_nodes": 0,
+          "depths": [
+            640,
+            1280,
+            1920,
+            2560,
+            3200,
+            3840,
+            4480,
+            5120,
+            5760,
+            6400,
+            7040,
+            7680
+          ]
+        },
+        "1": {
+          "resident_nodes": 1,
+          "effective_nodes": 1,
+          "unresolved_nodes": 0,
+          "invalid_chain_nodes": 0,
+          "depths": [
+            7680
+          ]
+        },
+        "2": {
+          "resident_nodes": 1,
+          "effective_nodes": 1,
+          "unresolved_nodes": 0,
+          "invalid_chain_nodes": 0,
+          "depths": [
+            7680
+          ]
+        },
+        "3": {
+          "resident_nodes": 1,
+          "effective_nodes": 1,
+          "unresolved_nodes": 0,
+          "invalid_chain_nodes": 0,
+          "depths": [
+            7680
+          ]
+        }
+      },
+      "common_prefixes": 1,
+      "common_endpoint_depths": [
+        7680
+      ],
+      "common_depths_outside_configured_cuts": [
+        7680
+      ],
+      "published_depths": [
+        7680
+      ]
+    }
+  ],
+  "source": "offline_replay",
+  "live_heartbeat_verified": false,
+  "rows": 4,
+  "fixed_cuts_comparison": {
+    "prefixes_per_rank": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "common_endpoint_depths": [
+      [
+        7680
+      ],
+      [
+        7680
+      ],
+      [
+        7680
+      ],
+      [
+        7680
+      ]
+    ]
+  },
+  "fixture_kind": "synthetic CPU regression, not the server event trace"
+}

@@ -85,7 +85,7 @@ class RouterPolicy:
         if not self.cfg.affinity_enabled:
             return matches, tiers
         # A generation request needs the final prompt position to produce logits.
-        cuts = [c for c in self.cfg.cuts if c < len(tokens)]
+        cuts = self.discovery.query_cuts(len(tokens))
         for cut, key in prefix_keys(tokens, cuts, self.cfg.namespace).items():
             packed = self.discovery.index.lookup(key)
             for r in range(self.cfg.workers):

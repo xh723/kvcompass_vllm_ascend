@@ -1,78 +1,76 @@
 {
-  "verified_at_utc": "2026-11-19 09:05:56 UTC",
+  "version": "0.2.0",
+  "verified_at_utc": "2026-11-19T11:26:10.723714+00:00",
   "environment": {
     "os": "Windows",
     "architecture": "AMD64",
     "python": "3.12.14",
-    "dependencies": "Project-local tmp/python-deps",
+    "dependencies": "project-local tmp/python-deps",
     "npu_available": false,
     "remote_server_connected": false
   },
   "result": "passed_local_cpu_verification",
   "pytest": {
-    "passed": 45,
+    "passed": 56,
     "failed": 0,
     "skipped": 0,
-    "elapsed_s": 1.13,
+    "elapsed_s": 1.182,
     "junit": "results/local_pytest.xml"
   },
   "static": {
     "ruff": "passed",
-    "format": "25 Python files formatted",
+    "format": "28 Python files formatted",
     "bash_syntax": "passed",
-    "ast_python_files": 25
+    "ast_python_files": 28,
+    "markdown_links": "passed",
+    "version_consistent": true
   },
   "sources": {
-    "sha256_records_verified": 38,
+    "sha256_records_verified": 43,
     "author_git_head": "dd2bf779b66dc850fb8db65d978e3bf54a81184e",
-    "author_worktree_clean": true,
     "manifest": "evidence/source_manifest.json"
+  },
+  "server_feedback": {
+    "source": "user-pasted summary, not agent-executed tests",
+    "record": "evidence/server_feedback_2026-11-19.json",
+    "cann": "9.2.1",
+    "M1": "reported passed",
+    "M2": "reported zero prefixes; v0.2.0 actual trace replay pending"
+  },
+  "frontier_cli_regression": {
+    "fixture": "synthetic, not server trace",
+    "fixed": {
+      "exit_code": 1,
+      "prefixes_per_rank": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "observed": {
+      "exit_code": 0,
+      "prefixes_per_rank": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "report": "results/local_frontier_replay.json"
   },
   "protocol": {
     "original_msgspec_and_zmq_publisher": true,
     "original_block_pool_event_functions": true,
     "real_zmq_tcp_replay_and_disconnect": true,
-    "engine_cache_objects": "Lightweight test doubles; no torch/NPU engine executed"
+    "engine_cache_objects": "lightweight test doubles; no torch/NPU engine executed"
   },
   "not_executed": [
-    "Ascend910B4 inference",
-    "Qwen3.5 APC on actual DP4xTP2 engines",
-    "CANN 9.1.0 runtime compatibility",
-    "FULL_DECODE_ONLY ACL Graph",
-    "Native Ludo Linux compilation and live-key validation",
-    "Actual throughput and latency benchmarks",
+    "v0.2.0 on the actual Ascend server",
+    "actual server trace with observed endpoints",
+    "runtime logger/rank fix on an NPU engine",
+    "latency or throughput benchmarks",
+    "native Ludo Linux compilation",
     "CPU KV offload or tensor migration"
-  ],
-  "checks": [
-    {
-      "name": "pytest",
-      "exit_code": 0,
-      "output": ".............................................                            [100%]\r\n45 passed in 1.13s"
-    },
-    {
-      "name": "ruff",
-      "exit_code": 0,
-      "output": "All checks passed!\n25 files already formatted"
-    },
-    {
-      "name": "bash_syntax",
-      "exit_code": 0,
-      "output": ""
-    },
-    {
-      "name": "ast_sources_config",
-      "exit_code": 0,
-      "output": "{\"python_files_parsed\": 25, \"source_hashes_verified\": 38, \"initial_config_valid\": true, \"torch_imported\": false}"
-    },
-    {
-      "name": "local_environment",
-      "exit_code": 0,
-      "output": "results/local_environment.json"
-    },
-    {
-      "name": "original_repo_clean",
-      "exit_code": 0,
-      "output": ""
-    }
   ]
 }

@@ -93,6 +93,28 @@ def test_sse_fragmented_utf8_and_usage():
         assert observer.cached is None
 
 
+@pytest.mark.asyncio
+async def test_debug_lookup_is_read_only_and_validates_tokens(cfg):
+    def upstream(request):
+        raise AssertionError("debug lookup must not dispatch an upstream request")
+
+    async with httpx.AsyncClient(base_url=cfg.upstream, transport=httpx.MockTransport(upstream)) as backend:
+        app = create_app(cfg, start_background=False, http_client=backend)
+        for group in (0, 1):
+            app.state.discovery.apply(0, store(group=group))
+        app.state.discovery.heartbeat(0)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://router"
+            ) as client:
+                response = await client.post("/debug/lookup", json={"prompt": [1, 2, 3, 4, 9]})
+                assert response.json()["matched_tokens"] == [4, 0]
+                for tokens in ([], [True], [-1], [2**32]):
+                    assert (await client.post("/debug/lookup", json={"prompt": tokens})).status_code == 400
+                assert app.state.policy.rotation == 0
+                assert not app.state.policy.reservations
+
+
 def test_unsupported_prompt_shapes_bypass_affinity(cfg):
     assert not affinity_supported({"model": cfg.served_model, "prompt": ["a", "b"]}, cfg.served_model)
     assert not affinity_supported(

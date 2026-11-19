@@ -107,7 +107,8 @@ def main():
             result["npu_smi"] = {"error": repr(exc)}
     result["notes"] = [
         "devkit source version is not proof of installed CANN runtime version",
-        "local supplied mkdocs.yml declares CANN 9.2.0; preserve 9.1.0 and validate actual runtime",
+        "target Docker CANN was confirmed as 9.2.1 by server feedback; record the actual installed runtime",
+        "source directory names and component version.cmake do not prove the complete installed CANN version",
         "cache group IDs/modes and block sizes must come from runtime KVCacheConfig/startup logs",
         "torch +cpu is expected with torch_npu; it does not imply CPU inference",
     ]

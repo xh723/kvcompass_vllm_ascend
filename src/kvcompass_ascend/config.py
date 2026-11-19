@@ -19,6 +19,8 @@ class Config:
     # Empty until actual engine cache groups have been identified on the server.
     group_modes: dict[int, str] = field(default_factory=dict)
     cuts: list[int] = field(default_factory=lambda: [256, 512, 1024, 2048, 4096, 8192, 16384, 32768])
+    # fixed reproduces paper levels; observed also indexes verified checkpoint endpoints.
+    cut_mode: str = "fixed"
     affinity_enabled: bool = False
     cpu_enabled: bool = False
     index_backend: str = "exact"
@@ -61,6 +63,8 @@ class Config:
             raise ValueError("this per-region 32-bit implementation supports 1..16 DP workers")
         if self.cuts != sorted(set(self.cuts)) or not self.cuts or self.cuts[0] <= 0:
             raise ValueError("cuts must be positive, sorted, unique token lengths")
+        if self.cut_mode not in ("fixed", "observed"):
+            raise ValueError("cut_mode must be fixed or observed")
         if any(g < 0 or m not in ("full", "checkpoint") for g, m in self.group_modes.items()):
             raise ValueError("group_modes must map group IDs to full or checkpoint")
         if self.affinity_enabled and not self.group_modes:

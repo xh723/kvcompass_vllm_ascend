@@ -174,9 +174,34 @@
       "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/LICENSE",
       "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
       "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/LICENSE"
+    },
+    {
+      "path": "runtime-v9.2.1/runtime-9.2.0/version.cmake",
+      "sha256": "976ffe5515d39793210b9efb59a840ccce75110b4d6c88801fc5bbf54b7135f1"
+    },
+    {
+      "path": "runtime-v9.2.1/runtime-9.2.0/include/external/acl/acl_rt.h",
+      "sha256": "fc88d1a672f9d4ea060404398f23d8a331614c2420b04ccdc197eceddd89fa78"
+    },
+    {
+      "path": "runtime-v9.2.1/runtime-9.2.0/docs/zh/FAQ/mismatch_version_between_Runtime_and_CANN.md",
+      "sha256": "440e45586be747658ac6305422ab8518c10e54e47c6edae5b8a24d5cb343a062"
+    },
+    {
+      "path": "vllm-ascend-0.30.0/vllm_ascend/distributed/parallel_state.py",
+      "sha256": "b7ea7d6fb74530c50aec718d34266bae952ed96cc5a85766d7e208b952b10445"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/server_feedback_2026-11-19.json",
+      "sha256": "992e939591bbc78d6de260ff8f1dc732e0b789f0805cccdc9c0dba71d561807a"
     }
   ],
   "author_git_head": "dd2bf779b66dc850fb8db65d978e3bf54a81184e",
-  "verified_at_utc": "2026-11-19T09:03:23.223627+00:00",
-  "note": "Hashes identify audited source files, not installed NPU runtime versions."
+  "verified_at_utc": "2026-11-19T11:26:10.723714+00:00",
+  "note": "Hashes identify audited source files, not installed NPU runtime versions.",
+  "deployment_cann": {
+    "version": "9.2.1",
+    "evidence": "user-reported Docker preflight",
+    "reference_runtime_source_component": "9.2.0"
+  }
 }

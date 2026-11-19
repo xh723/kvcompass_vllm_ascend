@@ -5,12 +5,15 @@ This module is imported only by the vLLM engine, never by the CPU router.
 """
 
 import json
+import multiprocessing
+import os
 
 from vllm.logger import init_logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.kv_cache_interface import get_kv_cache_spec_kind
 
 from .engine_events import install_pool_event_adapter
+from .layout import resolve_dp_rank
 
 
 class InspectAsyncScheduler(AsyncScheduler):
@@ -29,8 +32,14 @@ class InspectAsyncScheduler(AsyncScheduler):
                     "layers": len(group.layer_names),
                 }
             )
+        process_name = multiprocessing.current_process().name
+        rank, rank_source = resolve_dp_rank(self.parallel_config, process_name)
         record = {
-            "rank": self.parallel_config.data_parallel_rank,
+            "rank": rank,
+            "rank_source": rank_source,
+            "configured_rank": self.parallel_config.data_parallel_rank,
+            "process_name": process_name,
+            "pid": os.getpid(),
             "groups": groups,
             "mamba_cache_mode": self.cache_config.mamba_cache_mode,
             "enable_prefix_caching": self.cache_config.enable_prefix_caching,
@@ -41,4 +50,4 @@ class InspectAsyncScheduler(AsyncScheduler):
         checkpoint_groups = [group["group_idx"] for group in groups if group["kind"] == "mamba"]
         for pool in pools:
             install_pool_event_adapter(pool, checkpoint_groups)
-        init_logger(__name__).info("KVCOMPASS_LAYOUT %s", json.dumps(record))
+        init_logger("vllm.kvcompass_ascend.diagnostics").info("KVCOMPASS_LAYOUT %s", json.dumps(record))

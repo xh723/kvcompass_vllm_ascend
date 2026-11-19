@@ -2,6 +2,8 @@
 
 本次在当前目录实际创建了 Python 项目、部署脚本、协议适配和测试。工作空间为 Windows AMD64 / Python 3.12，未连接目标 910B4 服务器。以下区分源代码完成、本地验证与真实设备验收。
 
+0.2.0 已根据用户 2026-11-19 的服务器汇总迭代。CANN 实际为 9.2.1，M1 的四 rank APC 已通过；M2 事件接收正常但旧视图 prefixes=0，不能认定缓存发现已验收。原始 trace 尚未提供，新增回放诊断用于确认具体原因。下一轮操作见 [增量手册](06_server_feedback_and_next_steps.md)。
+
 ## 已实现的主路径
 
 | 功能 | 当前实现与验证 |
@@ -23,7 +25,7 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 
 最终结构化记录：[local_verification.json](../results/local_verification.json)；逐用例记录：[local_pytest.xml](../results/local_pytest.xml)。
 
-- **45 项测试通过**，没有将 NPU 用例标记为跳过后计作硬件验证。
+- **56 项本地测试通过**；服务器反馈的旧版为 45 项通过。两类记录分别保存，没有把 CPU 回归算成 NPU 验证。
 - Ruff 静态检查和格式检查通过。
 - `serve_backend.sh` 通过 Git Bash 的 `bash -n` 语法检查。
 - 项目 Python 文件完成 AST 语法检查，初始 DP4 配置通过显式验证。
@@ -39,16 +41,18 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 
 | 项目 | 实机产物 / 通过条件 |
 | --- | --- |
-| 真实版本与 ABI | `results/preflight.json`、驱动/固件/runtime 信息；核对 CANN 9.1.0 与该 serving 栈的实际兼容性 |
-| 引擎启动 | 四 rank `KVCOMPASS_LAYOUT`，adapter 已安装，TP2/8 卡、async、eager 与 FULL_DECODE_ONLY 均正常 |
-| Qwen3.5 APC | `backend_smoke.json` 的 8 次请求；每 rank repeat 比 cold 有更多实际 cached_tokens，异 rank 冷缓存区别成立 |
-| 真实事件 | `events_smoke.jsonl`、回放状态；无 unknown group、schema error 或 adapter error，group 语义与真实命中一致 |
+| 真实版本与 ABI | 用户汇总已确认 CANN 9.2.1、aarch64、8 张 NPU 和关键包/source markers；完整原始 preflight 未附 |
+| 引擎启动 | 用户汇总已确认四 rank/TP2/8 卡启动；当前执行模式的原始命令未附，不扩展为 eager/graph 均已验证 |
+| Qwen3.5 APC | 用户汇总已确认 8 次请求：各 rank cold=0、repeat=7680/8193，M1 通过 |
+| 真实事件 | 用户汇总显示 64 条 BlockStored、每 rank 36 nodes、无 schema/adapter 错误，但 prefixes=0；新版 observed 模式待 trace 回放和实时 probe |
 | 性能 | 校准 beta、queue/running 系数，按同 trace/seed/初态对照，报告 TTFT、失败率和实际吞吐 |
 | Native Ludo | Linux x86_64/aarch64 编译；随机 live-key oracle、rebuild、nonmember false-hit、event-loop 暂停实测 |
 | CPU DRAM | host KV 内存、真实 NPU copy 完成事件、所有 hybrid groups、TP2 一致性、gamma 和 graph 组合验收 |
 | 主动副本 | 当前为默认关闭的 streaming prompt-shipping 实验；尚无副本落 DRAM 或 tensor 迁移实现 |
 
 因此，**当前完成的是 HBM 发现与联合路由首版及其本地验证，并非原论文所有 WAN、DRAM 与复制场景已完整复现。** 下一轮实际操作按 [运行手册](03_runbook.md) 的 A→E 执行，M6 单独进行。
+
+当前继续顺序已调整为：原 trace 用 fixed/observed 比较 → 真实实时 holder 与 APC probe → beta 校准 → 对照压测 → native Ludo → CPU/offload。0.2.0 新增的 observed 模式是 hybrid 适配扩展，需要测量目录大小和每次 lookup 的长度数。
 
 ## 实现取舍与研究限制
 

@@ -1,8 +1,10 @@
-# KVCompass on vLLM Ascend：DP4 × TP2 首版
+# KVCompass on vLLM Ascend：DP4 × TP2
 
 本目录包含论文与源码解读、面向你当前机器的实施计划，以及已经编写并在本地 CPU 环境验证的发现与路由服务。目标保持为：昇腾 910B4 单机 8 卡、4 个 DP 实例、每实例 TP=2、Qwen3.5-9B、vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
-**当前交付是可进入实机联调的首版，尚无 910B 推理、ACL Graph 或性能提升的实测结论。** 当前工作空间是 Windows，未提供远程服务器连接；本地没有 torch_npu/NPU。默认配置关闭缓存亲和，直到启动日志确认真实 cache groups，再由脚本生成开启亲和的配置。这一默认值避免把 full-attention 的局部命中误认为整个 Qwen3.5 模型可复用。
+**当前版本 0.2.0。服务器反馈已确认 CANN 9.2.1、DP4×TP2 和真实 APC；发现索引与联合路由仍需继续验收，尚无性能提升结论。** 开发工作空间是 Windows，没有 NPU 或远程服务器连接；服务器结果来自用户提供的测试汇总。初始配置仍关闭 affinity，由实际 layout 生成配置。
+
+已经完成 A→C 的服务器直接阅读 [0.2.0 迭代与下一轮操作](docs/06_server_feedback_and_next_steps.md)，可先复用现有 2411 后端，不必为 CPU 路由修复重启模型。
 
 ## 建议阅读顺序
 
@@ -11,6 +13,7 @@
 3. [服务器操作手册](docs/03_runbook.md)：从版本采集到启动、校准、故障排查的完整命令。
 4. [实验与论文穿刺](docs/04_experiments_and_research.md)：对照实验、消融、统计口径和可研究问题。
 5. [实现状态与限制](docs/05_implementation_status.md)：已经验证和仍需实机确认的边界。
+6. [服务器反馈与下一轮操作](docs/06_server_feedback_and_next_steps.md)：CANN 修正、prefixes=0 分析、升级命令与反馈清单。
 
 ## 核心选择
 
@@ -48,7 +51,7 @@ flowchart LR
 | `tests/` | 逻辑、代理、真实上游消息格式和 ZMQ 发布器协议测试 |
 | `evidence/` | 论文全文提取、固定 v0.30.0 上游接口源码及 SHA256 清单 |
 
-本地验证：**45 项测试通过**，包含原始上游 msgspec/ZMQ 发布器，以及原始 BlockPool 事件生成函数的协议回归；后者使用轻量 cache 对象，不代表已经运行 NPU 推理。完整记录见 `results/local_verification.json` 和 `results/local_pytest.xml`。
+本地验证：**56 项测试通过**。包括原始上游协议和事件函数，以及新增的 640-block/7680-frontier、DP index、原始日志解析和路由探针回归。服务器先前运行的 0.1.0 测试为 45 项通过；56 项是本地 CPU 结果。记录见 `results/local_verification.json` 和 `results/local_pytest.xml`。
 
 ## 最短执行路径
 
@@ -69,16 +72,17 @@ echo $! > logs/dp4_tp2_events.pid
 
 python scripts/configure_from_log.py --log logs/dp4_tp2_events.log
 python scripts/smoke_backend.py
+# 按手册 C 捕获事件并通过 --require-prefixes 回放验收，再继续 D。
 python scripts/calibrate_prefill.py
 kvcompass-ascend --config configs/dp4_tp2_calibrated.json --port 2410 --log-file logs/router.jsonl
 ```
 
 初次联调可用 `EXECUTION_MODE=eager bash scripts/serve_backend.sh` 验证，之后回到默认 `graph`，与原部署的 `FULL_DECODE_ONLY` 比较。实际实机验收顺序、事件捕获命令及 native Ludo 切换见运行手册。
 
-## 三项必须明确的版本事实
+## 已确认的版本与布局
 
-- 你提供的 devkit 源码 `version.cmake` 写的是 **9.1.0**。它是开发套件源码，不能代表服务器上完整 CANN toolkit/runtime/driver 的安装版本。
-- 本地 `vllm-ascend-0.30.0/mkdocs.yml` 的发布配置写的是 **CANN 9.2.0**，requirements 明确包含 torch 2.10.0、torch-npu 2.10.0.post7。官方发布反馈页还出现 9.2.1，说明不能把不同时间的发布说明混为同一个固定环境。
-- 因此保留你的 9.1.0 环境约束，先采集实际版本并验证现有 serving/APC。此处没有自动升级、替换或重编译你的 CANN、torch 和 vllm-ascend。
+- 用户修正及服务器 preflight 汇总：**CANN 9.2.1**，路径 `/usr/local/Ascend/cann-9.2.1`，aarch64 / EulerOS 2.11 / Python 3.12.16；vLLM 0.30.0+empty、vllm-ascend 0.30.0、torch 2.10.0+cpu、torch-npu 2.10.0.post7。
+- 实际 cache groups：group 0 为 8 层 full attention，group 1/2/3 各为 8 层 Mamba；四组 block_size 均为 **640**。各 rank 的 cold=0、repeat=7680/8193，DP 定向和 APC 已获实机反馈支持。
+- 新提供的 `runtime-v9.2.1` 目录内实际为 `runtime-9.2.0`，组件 `version.cmake` 写 9.2.0。它用于 Runtime 接口参考，不覆盖容器已确认的 9.2.1。旧 devkit 9.1.0 留作历史证据，不再作为部署约束。
 
 `qwen3.8` 在当前命令中是 API 模型别名；这里的模型架构与缓存语义仍依据磁盘上的 **Qwen3.5-9B**。

@@ -185,6 +185,30 @@ def create_app(cfg, *, start_background: bool = True, http_client=None) -> FastA
         except httpx.HTTPError as exc:
             raise HTTPException(502, "upstream unavailable") from exc
 
+    @app.post("/debug/lookup")
+    async def debug_lookup(request: Request):
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HTTPException(400, "request must contain valid JSON") from exc
+        tokens = body.get("prompt") if isinstance(body, dict) else None
+        if (
+            not isinstance(tokens, list)
+            or not tokens
+            or any(type(t) is not int or not 0 <= t < 2**32 for t in tokens)
+        ):
+            raise HTTPException(400, "prompt must be a nonempty list of uint32 token IDs")
+        matches, tiers = policy.lookup(tokens)
+        return {
+            "affinity_enabled": cfg.affinity_enabled,
+            "cut_mode": cfg.cut_mode,
+            "matched_tokens": matches,
+            "tiers": tiers,
+            "fresh": [discovery.fresh(r) for r in range(cfg.workers)],
+            "metrics_fresh": policy.metrics_fresh(),
+            "queue_ms": policy.queues(),
+        }
+
     async def migrate(tokens, rank, client, auth):
         # Persistent idleness was checked by the planner; recheck after task scheduling.
         request_id = "migration-" + uuid.uuid4().hex

@@ -7,7 +7,7 @@ The adapter wraps two event-producing BlockPool calls on one pool instance.
 import logging
 from functools import wraps
 
-LOG = logging.getLogger(__name__)
+LOG = logging.getLogger("vllm.kvcompass_ascend.engine_events")
 
 
 def split_stored_event(event, block_ends, chain_hashes, tokens, hash_unit, checkpoint):

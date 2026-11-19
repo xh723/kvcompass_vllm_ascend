@@ -12,6 +12,7 @@
   "cpu_enabled": false,
   "index_backend": "exact",
   "cuts": [256, 512, 1024, 2048, 4096, 8192, 16384, 32768],
+  "cut_mode": "fixed",
   "beta_ms_per_token": [0.1, 0.1, 0.1, 0.1],
   "network_ms": [0, 0, 0, 0],
   "gamma_ms_per_token": 0,
