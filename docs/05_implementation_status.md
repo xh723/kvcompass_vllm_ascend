@@ -1,0 +1,65 @@
+# 实现状态与验收记录
+
+本次在当前目录实际创建了 Python 项目、部署脚本、协议适配和测试。工作空间为 Windows AMD64 / Python 3.12，未连接目标 910B4 服务器。以下区分源代码完成、本地验证与真实设备验收。
+
+## 已实现的主路径
+
+| 功能 | 当前实现与验证 |
+| --- | --- |
+| 原部署映射 | 保留单 API 2411、DP4×TP2；新增 CPU router 2410，通过 header 定向到四个逻辑 worker |
+| 真实缓存发现 | 消费 BlockStored/BlockRemoved/AllBlocksCleared；HTTP 成功不产生 holder |
+| Qwen hybrid | 全部 required groups 取共同边界；full attention 验证驻留祖先链，Mamba 验证端点 checkpoint |
+| sparse 事件适配 | 包装各 pool 的事件入口，按引擎 hash 序列修正位置；reuse 只发布 hash map 中真实存在的 checkpoint |
+| 索引 | exact 功能基线；作者 native Ludo authority/dataplane adapter 和 Linux 构建入口 |
+| 路由 | 所有 rank 的 queue+residual-prefill+capacity price+reload 联合评分、belief EWMA、tie rotation |
+| 负载与过期 | 逐 rank metrics、在途工作预留、缺失 metrics 退化、缓存 freshness、元数据上限与 TTL |
+| 可靠性 | seq 去重、gap 重放、buffer 不足清空、断线重连清空、idle replay 心跳 |
+| OpenAI 代理 | text/chat/token IDs、tokenize、SSE 原字节转发、usage 观察、错误/取消释放预留 |
+| 实验工具 | 四 rank APC smoke、事件捕获/回放、冷 prefill 校准、合成 trace、Poisson 压测与分位数 |
+
+Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机制。它保留原 cache admission 调用，改变其输出到发现面的观察事件；需要在实机比较 instrumentation 开销。对精确源码的依赖已记录在 evidence 中。
+
+## 本地实际执行结果
+
+最终结构化记录：[local_verification.json](../results/local_verification.json)；逐用例记录：[local_pytest.xml](../results/local_pytest.xml)。
+
+- **45 项测试通过**，没有将 NPU 用例标记为跳过后计作硬件验证。
+- Ruff 静态检查和格式检查通过。
+- `serve_backend.sh` 通过 Git Bash 的 `bash -n` 语法检查。
+- 项目 Python 文件完成 AST 语法检查，初始 DP4 配置通过显式验证。
+- 固定来源文件的 SHA256 与 manifest 一致；原作者 Git checkout 无本次修改，提供的 Ascend/CANN 源文件没有被编辑。
+
+协议验证不是仅手写相似 JSON：测试从固定上游 v0.30.0 源文件执行原始 msgspec 类、原始 ZmqEventPublisher，并用真实 TCP/ZMQ sockets 检查 replay/END/断线行为。引擎适配测试还执行原始 `BlockPool.cache_full_blocks()`、`_build_block_stored_event()`、`emit_cached_block_events()` 的函数体；cache 对象、hash 工具和模型 request 使用轻量替身，因此仍然属于 CPU 协议回归。
+
+用例覆盖了：多组证据交集、checkpoint 不连续、缺父事件乱序、祖先驱逐与恢复、多 holder、CPU/HBM 多份证据、随机驱逐 oracle、命名空间隔离、busy holder 让位、metrics 缺 rank、belief、定向代理、fragmented UTF-8 SSE、连接失败、取消发生在 headers 前与 streaming 中、SSE error、null/masked Mamba 区间、全空事件、reuse 的假浅层 checkpoint、事件描述不兼容时清除视图。
+
+本地测试安装在忽略目录 `tmp/python-deps`，没有向现有 torch/torch_npu 环境安装包。测试结果不能推导 910B 的算子正确性、速度或兼容性。
+
+## 尚未实机完成的验收
+
+| 项目 | 实机产物 / 通过条件 |
+| --- | --- |
+| 真实版本与 ABI | `results/preflight.json`、驱动/固件/runtime 信息；核对 CANN 9.1.0 与该 serving 栈的实际兼容性 |
+| 引擎启动 | 四 rank `KVCOMPASS_LAYOUT`，adapter 已安装，TP2/8 卡、async、eager 与 FULL_DECODE_ONLY 均正常 |
+| Qwen3.5 APC | `backend_smoke.json` 的 8 次请求；每 rank repeat 比 cold 有更多实际 cached_tokens，异 rank 冷缓存区别成立 |
+| 真实事件 | `events_smoke.jsonl`、回放状态；无 unknown group、schema error 或 adapter error，group 语义与真实命中一致 |
+| 性能 | 校准 beta、queue/running 系数，按同 trace/seed/初态对照，报告 TTFT、失败率和实际吞吐 |
+| Native Ludo | Linux x86_64/aarch64 编译；随机 live-key oracle、rebuild、nonmember false-hit、event-loop 暂停实测 |
+| CPU DRAM | host KV 内存、真实 NPU copy 完成事件、所有 hybrid groups、TP2 一致性、gamma 和 graph 组合验收 |
+| 主动副本 | 当前为默认关闭的 streaming prompt-shipping 实验；尚无副本落 DRAM 或 tensor 迁移实现 |
+
+因此，**当前完成的是 HBM 发现与联合路由首版及其本地验证，并非原论文所有 WAN、DRAM 与复制场景已完整复现。** 下一轮实际操作按 [运行手册](03_runbook.md) 的 A→E 执行，M6 单独进行。
+
+## 实现取舍与研究限制
+
+1. 默认 affinity=false，需要实机 layout 生成配置并校准；默认 beta=0.1、queue=10、running=1 仅占位。默认 exact 索引不能用来证明 Ludo 的压缩或 lookup 性能。
+2. 所有 rank 同属单机 region，network_ms=0。未实现跨地区 plane 同步、WAN gossip、多 edge 复制、持久化 authority 或源协议 epoch。
+3. 本地 holder 身份使用 namespace+uint32 token digest，与作者 tuple 字符串 hash 不互通。模型权重、TP、KV 精度或模板约束改变后需要更换 namespace，重建视图。
+4. 标准 text/chat 才做 affinity；tools、MM、LoRA、salt、batch prompt 等直接按负载路由并交给原后端处理。客户端未请求 streaming usage 时，belief 不凭空更新。
+5. 一个 CPU 进程保存状态；原生 rebuild 同步执行。元数据 TTL/容量清除会牺牲命中换取有限内存，需要记录清除频率。对 262144 长上下文的生产内存开销尚无测量。
+6. 不自动重试生成请求；引擎故障由原始 HTTP/SSE 显示并暂时降低该 rank 优先级，避免重复生成。
+7. 已给出三类研究假设和公平对照方法，但没有捏造实验结果，也未将平台移植直接称为论文创新。
+
+## 后续修改应遵守的证据原则
+
+新增 NPU 适配先保留真实 trace，再增加针对具体问题的回归。不可通过降低 smoke 命中阈值到 0、删掉未知 group、把 HTTP 200 当缓存存在、或手动写固定 holder 来让检查通过。native/CPU/migration 均应保留独立开关和可复查结果。

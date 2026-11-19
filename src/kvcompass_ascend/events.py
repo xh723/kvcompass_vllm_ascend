@@ -1,0 +1,353 @@
+"""Adapt real block events to complete, group-aware prefix evidence.
+
+No request completion is treated as a cache admission. Removed attention ancestors
+invalidate descendants; a Mamba checkpoint needs only its endpoint state, plus
+the independently validated full-attention groups at that exact prefix length.
+"""
+
+import asyncio
+import logging
+import time
+from collections import Counter, defaultdict, deque
+from dataclasses import dataclass, field
+from typing import Any
+
+import msgpack
+import zmq
+import zmq.asyncio
+from zmq.utils.monitor import recv_monitor_message
+
+from .index import DRAM, HBM, NONE, digest_key, new_digest, token_bytes
+
+LOG = logging.getLogger(__name__)
+END_SEQ = b"\xff" * 8
+
+
+def hash_id(value) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        return "b:" + value.hex()
+    if type(value) is int:
+        return "i:" + str(value)
+    raise ValueError("unsupported external block hash")
+
+
+@dataclass
+class Node:
+    parent: str | None
+    tokens: tuple[int, ...]
+    media: set[str] = field(default_factory=set)
+    effective_tier: int = NONE
+
+
+class RankEvidence:
+    def __init__(self):
+        self.nodes: dict[tuple[int, str], Node] = {}
+        # SHA state and depth identify content, even after its tensor was evicted.
+        self.content: dict[str, tuple[Any, int]] = {}
+        self.children: dict[str, set[tuple[int, str]]] = defaultdict(set)
+        self.evidence: dict[tuple[int, int], dict[str, int]] = defaultdict(dict)
+        self.published: dict[int, int] = {}
+        self.last_sync = 0.0
+        self.reset_at = time.monotonic()
+        self.unknown_groups: set[int] = set()
+
+
+class Discovery:
+    def __init__(self, cfg, index):
+        self.cfg = cfg
+        self.index = index
+        self.ranks = [RankEvidence() for _ in range(cfg.workers)]
+        self.counters = Counter()
+        self.observed_groups: dict[int, dict] = {}
+
+    def clear_rank(self, rank: int, reason: str = "clear") -> None:
+        for key in self.ranks[rank].published:
+            self.index.set(key, rank, NONE)
+        self.ranks[rank] = RankEvidence()
+        self.counters[reason] += 1
+
+    def heartbeat(self, rank: int) -> None:
+        self.ranks[rank].last_sync = time.monotonic()
+
+    def fresh(self, rank: int) -> bool:
+        state = self.ranks[rank]
+        return not state.unknown_groups and time.monotonic() - state.last_sync <= self.cfg.event_ttl_s
+
+    def expire(self) -> None:
+        now = time.monotonic()
+        for rank, state in enumerate(self.ranks):
+            if now - state.reset_at > self.cfg.metadata_ttl_s:
+                self.clear_rank(rank, "metadata_ttl_clear")
+
+    def apply(self, rank: int, event: dict) -> None:
+        if not 0 <= rank < self.cfg.workers:
+            raise ValueError("DP rank outside configured pool")
+        kind = event.get("type")
+        self.counters[str(kind)] += 1
+        if kind == "AllBlocksCleared":
+            self.clear_rank(rank)
+            return
+        if kind not in ("BlockStored", "BlockRemoved"):
+            raise ValueError(f"unsupported event {kind!r}")
+        group = event.get("group_idx")
+        if type(group) is not int:
+            raise ValueError("event lacks group_idx; do not merge hybrid cache groups")
+        if kind == "BlockStored":
+            self.observed_groups[group] = {
+                "kind": event.get("kv_cache_spec_kind"),
+                "block_size": event.get("block_size"),
+                "medium": event.get("medium"),
+                "locality": event.get("locality"),
+            }
+        state = self.ranks[rank]
+        if group not in self.cfg.group_modes:
+            state.unknown_groups.add(group)
+            self.counters["unknown_group"] += 1
+            return
+        medium = event.get("medium")
+        if (
+            medium not in ("GPU", "CPU")
+            or event.get("locality") == "REMOTE"
+            or event.get("ownership")
+            or (medium == "CPU" and not self.cfg.cpu_enabled)
+        ):
+            self.counters["unsupported_medium"] += 1
+            return
+        if kind == "BlockRemoved":
+            for raw_hash in event["block_hashes"]:
+                ident = (group, hash_id(raw_hash))
+                if ident in state.nodes:
+                    state.nodes[ident].media.discard(medium)
+                    self._propagate(rank, [ident])
+            return
+        # This implementation intentionally indexes only unsalted, plain text base-model KV.
+        if (
+            event.get("lora_id") not in (None, 0)
+            or event.get("lora_name")
+            or any(event.get("extra_keys") or [])
+        ):
+            self.counters["non_text_namespace"] += 1
+            return
+        hashes = event["block_hashes"]
+        tokens = event["token_ids"]
+        size = event["block_size"]
+        if type(size) is not int or size <= 0 or len(tokens) != len(hashes) * size:
+            raise ValueError("BlockStored token count does not match its blocks")
+        token_bytes(tokens)  # Validate before mutating any evidence.
+        parent = hash_id(event.get("parent_block_hash"))
+        for i, raw_hash in enumerate(hashes):
+            name = hash_id(raw_hash)
+            if name is None or name == parent:
+                raise ValueError("invalid/cyclic block hash")
+            ident = (group, name)
+            chunk = tuple(tokens[i * size : (i + 1) * size])
+            node = state.nodes.get(ident)
+            if node is None:
+                node = Node(parent, chunk)
+                state.nodes[ident] = node
+                if parent is not None:
+                    state.children[parent].add(ident)
+            elif node.parent != parent or node.tokens != chunk:
+                # Cache groups can describe the same endpoint with different intervals.
+                # Within one group an ambiguous description cannot be trusted.
+                raise ValueError("conflicting block descriptor; recapture runtime event schema")
+            node.media.add(medium)
+            self._propagate(rank, [ident])
+            parent = name
+            if len(state.nodes) > self.cfg.max_nodes_per_rank:
+                self.clear_rank(rank, "metadata_capacity_clear")
+                return
+
+    def _propagate(self, rank: int, initial) -> None:
+        state = self.ranks[rank]
+        pending = deque(initial)
+        visited = set()
+        while pending:
+            ident = pending.popleft()
+            if ident in visited:
+                continue
+            visited.add(ident)
+            group, name = ident
+            node = state.nodes[ident]
+            content_added = False
+            if name not in state.content:
+                if node.parent is None:
+                    digest, depth = new_digest(self.cfg.namespace), 0
+                elif node.parent in state.content:
+                    parent_digest, depth = state.content[node.parent]
+                    digest = parent_digest.copy()
+                else:
+                    continue  # Missing root/parent: never invent the preceding tokens.
+                digest.update(token_bytes(node.tokens))
+                state.content[name] = (digest, depth + len(node.tokens))
+                content_added = True
+            digest, depth = state.content[name]
+            tier = HBM if "GPU" in node.media else DRAM if "CPU" in node.media else NONE
+            if tier and self.cfg.group_modes[group] == "full" and node.parent is not None:
+                ancestor = state.nodes.get((group, node.parent))
+                if ancestor is None or not ancestor.effective_tier:
+                    tier = NONE
+                else:
+                    tier = max(tier, ancestor.effective_tier)
+            changed = node.effective_tier != tier
+            if changed:
+                node.effective_tier = tier
+                if depth in self.cfg.cuts:
+                    key = digest_key(digest)
+                    evidence = state.evidence[(group, key)]
+                    if tier:
+                        evidence[name] = tier
+                    else:
+                        evidence.pop(name, None)
+                    self._publish(rank, key)
+            if changed or content_added:
+                pending.extend(state.children.get(name, ()))
+                # Another cache group can already hold the same endpoint.
+                pending.extend(
+                    (g, name) for g in self.cfg.group_modes if (g, name) in state.nodes and (g, name) != ident
+                )
+
+    def _publish(self, rank: int, key: int) -> None:
+        state = self.ranks[rank]
+        tiers = []
+        for group in self.cfg.group_modes:
+            values = state.evidence.get((group, key), {})
+            if not values:
+                tier = NONE
+                break
+            tiers.append(min(values.values()))
+        else:
+            tier = max(tiers) if tiers else NONE
+        if tier:
+            state.published[key] = tier
+        else:
+            state.published.pop(key, None)
+        self.index.set(key, rank, tier)
+
+    def snapshot(self) -> dict:
+        return {
+            "counters": dict(self.counters),
+            "observed_groups": self.observed_groups,
+            "ranks": [
+                {
+                    "rank": r,
+                    "fresh": self.fresh(r),
+                    "nodes": len(s.nodes),
+                    "prefixes": len(s.published),
+                    "unknown_groups": sorted(s.unknown_groups),
+                }
+                for r, s in enumerate(self.ranks)
+            ],
+        }
+
+
+def decode_batch(payload: bytes, expected_rank: int) -> list[dict]:
+    # v0.30.0 EventBatch is array_like, events are tagged maps.
+    batch = msgpack.unpackb(payload, raw=False, strict_map_key=False)
+    if not isinstance(batch, list) or len(batch) < 2:
+        raise ValueError("expected msgspec array-like KVEventBatch")
+    rank = batch[2] if len(batch) > 2 else None
+    if rank != expected_rank:
+        raise ValueError(f"event rank {rank!r} differs from endpoint rank {expected_rank}")
+    if not isinstance(batch[1], list) or any(not isinstance(e, dict) for e in batch[1]):
+        raise ValueError("events must be tagged maps")
+    return batch[1]
+
+
+class EventSubscriber:
+    """One ordered stream per DP rank. Replay also supplies an idle heartbeat."""
+
+    def __init__(self, cfg, discovery: Discovery, rank: int):
+        self.cfg, self.discovery, self.rank = cfg, discovery, rank
+        self.sequence = -1
+        self.last_timestamp = 0.0
+        self.context = zmq.asyncio.Context()
+        self.sub = self.context.socket(zmq.SUB)
+        self.sub.setsockopt(zmq.LINGER, 0)
+        self.sub.setsockopt(zmq.SUBSCRIBE, cfg.topic.encode())
+        self.monitor = self.sub.get_monitor_socket(events=zmq.EVENT_CONNECTED | zmq.EVENT_DISCONNECTED)
+        self.sub.connect(f"tcp://{cfg.event_host}:{cfg.event_base_port + rank}")
+
+    def _accept(self, sequence: int, payload: bytes) -> None:
+        if sequence <= self.sequence:
+            return
+        events = decode_batch(payload, self.rank)
+        for event in events:
+            self.discovery.apply(self.rank, event)
+        self.sequence = sequence
+        self.last_timestamp = float(msgpack.unpackb(payload, raw=False)[0])
+        self.discovery.heartbeat(self.rank)
+
+    async def replay(self) -> None:
+        socket = self.context.socket(zmq.DEALER)
+        socket.setsockopt(zmq.LINGER, 0)
+        socket.connect(f"tcp://{self.cfg.event_host}:{self.cfg.replay_base_port + self.rank}")
+        try:
+            await socket.send_multipart([b"", (self.sequence + 1).to_bytes(8, "big")])
+            while True:
+                frames = await asyncio.wait_for(socket.recv_multipart(), timeout=1.5)
+                if len(frames) != 4 or frames[0] != b"":
+                    raise ValueError("invalid replay envelope")
+                _, topic, seq_bytes, payload = frames
+                if seq_bytes == END_SEQ:
+                    self.discovery.heartbeat(self.rank)
+                    return
+                if topic != self.cfg.topic.encode() or len(seq_bytes) != 8:
+                    raise ValueError("invalid replay topic/sequence")
+                sequence = int.from_bytes(seq_bytes, "big")
+                if sequence > self.sequence + 1:
+                    # Replay buffer no longer contains the gap. Forget old claims,
+                    # then learn only complete chains available in the retained suffix.
+                    self.discovery.clear_rank(self.rank, "unrecoverable_gap")
+                self._accept(sequence, payload)
+        finally:
+            socket.close()
+
+    async def run(self) -> None:
+        next_replay = 0.0
+        try:
+            while True:
+                try:
+                    while await self.monitor.poll(timeout=0):
+                        transition = await recv_monitor_message(self.monitor)
+                        if transition["event"] in (zmq.EVENT_CONNECTED, zmq.EVENT_DISCONNECTED):
+                            # A replay END marker has no publisher epoch. Invalidate on
+                            # transport reconnect as well, including an idle engine restart.
+                            self.discovery.clear_rank(self.rank, "publisher_connection_change")
+                            self.sequence, self.last_timestamp = -1, 0.0
+                            next_replay = 0.0
+                    if time.monotonic() >= next_replay:
+                        await self.replay()
+                        next_replay = time.monotonic() + 1.0
+                    if not await self.sub.poll(timeout=100):
+                        continue
+                    frames = await self.sub.recv_multipart()
+                    if len(frames) != 3 or len(frames[1]) != 8:
+                        raise ValueError("invalid PUB envelope")
+                    topic, seq_bytes, payload = frames
+                    if topic != self.cfg.topic.encode():
+                        continue
+                    sequence = int.from_bytes(seq_bytes, "big")
+                    timestamp = float(msgpack.unpackb(payload, raw=False)[0])
+                    if sequence <= self.sequence and timestamp > self.last_timestamp:
+                        self.discovery.clear_rank(self.rank, "publisher_restart")
+                        self.sequence = -1
+                        self.last_timestamp = 0.0
+                    if sequence > self.sequence + 1:
+                        await self.replay()
+                    if sequence > self.sequence + 1:
+                        self.discovery.clear_rank(self.rank, "unrecoverable_gap")
+                    self._accept(sequence, payload)
+                except (ValueError, KeyError, TypeError, TimeoutError, zmq.ZMQError) as exc:
+                    self.discovery.clear_rank(self.rank, "subscriber_error")
+                    LOG.warning("KV event rank %s: %s", self.rank, exc)
+                    next_replay = time.monotonic() + 1.0
+                    await asyncio.sleep(0.2)
+        finally:
+            self.sub.close()
+            self.monitor.close()
+            # The context is private to this subscriber. Close any async shadow
+            # sockets as well; term() can otherwise wait forever during shutdown.
+            self.context.destroy(linger=0)

@@ -1,0 +1,182 @@
+{
+  "upstream_tag": "v0.30.0",
+  "sources": [
+    {
+      "path": "KVCompass/realmachine/ludo_sglang/router/schemes/ludo.py",
+      "sha256": "571d8e749ea57d4d4432af9cd8cbaae8665ceea02b2f6e9eb47aedcb3c4f32b0"
+    },
+    {
+      "path": "KVCompass/realmachine/ludo_sglang/worker/tier_notifier.py",
+      "sha256": "042b4d6d7bdd1e5f1e4cbc48e40323745e4bcfe8be79e1ded36539073d2f1eb1"
+    },
+    {
+      "path": "KVCompass/realmachine/src/ludo/authority_table.py",
+      "sha256": "fbe45fa8f9cb0278540f07df0cc3e7dacdcc7315abccadb32752afa857d84ce8"
+    },
+    {
+      "path": "KVCompass/realmachine/src/ludo/dataplane_table.py",
+      "sha256": "1267218d9f65de11c1f6e4f970f89965d2256dbfe5e3d95d3a5e34f282fe1816"
+    },
+    {
+      "path": "KVCompass/realmachine/src/ludo/ludo_table.py",
+      "sha256": "d0b8a41cab5ccce7d03e23a1447aa7c3282f0c449b6cbb40e63e048dbe3438cd"
+    },
+    {
+      "path": "vllm-ascend-0.30.0/vllm_ascend/core/kv_cache_interface.py",
+      "sha256": "9eb012b6582654000185467b58221dd2628176dc6661d6af1e6d3070a2bc0d03"
+    },
+    {
+      "path": "vllm-ascend-0.30.0/vllm_ascend/distributed/kv_transfer/kv_p2p/sfa_pd_rd2h/scheduler.py",
+      "sha256": "4c27ea4d61cedaa4b8a3d2fbc5606dc617d520b5457587998b9c17c176536bd6"
+    },
+    {
+      "path": "vllm-ascend-0.30.0/vllm_ascend/quantization/methods/kv_cache/turboquant/cache.py",
+      "sha256": "8a0560662c74e5d78866cf3aac5806e61c8f24172a77fc9bb9e9696a64b4b459"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/config/cache.py",
+      "sha256": "f1c226ba679c884930dbfcaf41a57248b137a9a20d3ed8e3d3b31752bb484c07",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/config/cache.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/config/kv_events.py",
+      "sha256": "b1dbaee3e6830e381e9157fe3bab0d65c357da88ff7cdf8b1e4b3a4e75c82a87",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/config/kv_events.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/config/scheduler.py",
+      "sha256": "822179da62be4bca0619c8590082ae09123f5c4415f9cc2037be673748239edb",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/config/scheduler.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/distributed/kv_events.py",
+      "sha256": "de08f01e8736881560256c350a3b6418999dd4aa30f9c6ec9159527f7ed6899a",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/distributed/kv_events.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/entrypoints/generate/base/serving.py",
+      "sha256": "35ec53f63e86a8c1725728911db0df44eb3101d8cd65e9b2f39d048956977bad",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/entrypoints/generate/base/serving.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/entrypoints/openai/chat_completion/serving.py",
+      "sha256": "ea1f76074a9587c8054f54d30a6ba748b6a5fc4d90dd82c801504505c1da1f92",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/entrypoints/openai/chat_completion/serving.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/entrypoints/openai/completion/serving.py",
+      "sha256": "75d05ddddf303734a078a3e42fcb173fef58ea56da09bc0b5c7525cb9bbbf527",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/entrypoints/openai/completion/serving.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/entrypoints/serve/tokenize/serving.py",
+      "sha256": "fb9fd00cc71df5c052f420a959e39434ce5fd3c84556275eb9dc25d43ff59750",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/entrypoints/serve/tokenize/serving.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/v1/core/block_pool.py",
+      "sha256": "34c2fd67148cecb7763ff49ad694a57073759b0fa67572a4270dc995b4acf8fc",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/v1/core/block_pool.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/v1/core/sched/async_scheduler.py",
+      "sha256": "e586a0ef3c6778be56a93e7f9bb712d4de9de6e7d7fe7e3e1d51dae83ecfc508",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/v1/core/sched/async_scheduler.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/v1/core/sched/scheduler.py",
+      "sha256": "c1db45f3bbad3a875dd8638331b8870c4380ac1ab4734265ba5c863833a82884",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/v1/core/sched/scheduler.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/v1/kv_cache_interface.py",
+      "sha256": "1cf202f1a44d5bc5c3832b70b41507687ecceea3784e67a4f003bc0210d6eecb",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/v1/kv_cache_interface.py"
+    },
+    {
+      "path": "2610.24179v1.pdf",
+      "sha256": "a85c2569f4abfbce04d3b555b0a80e2d99d8731db542e0ce7ac8c6dbebad548a"
+    },
+    {
+      "path": "KVCompass/realmachine/src/ludo/ludo_binding.cpp",
+      "sha256": "83b1b854c9bd52fce623d7c4b149d075cb3da9238f7165769209fd10e06ea671"
+    },
+    {
+      "path": "KVCompass/realmachine/src/ludo/setup.py",
+      "sha256": "aa35a49236d2603090203d7808573e0a61b4d81465ab0f9c36d1752229a5934f"
+    },
+    {
+      "path": "vllm-ascend-0.30.0/requirements.txt",
+      "sha256": "73ba9c2e3ad078346012423823eb53924c17e1659dddc9da2a37efab4bc50c86"
+    },
+    {
+      "path": "vllm-ascend-0.30.0/mkdocs.yml",
+      "sha256": "38184fa23260587cfbd88c45c4d4a6a16d97fd2f968df0c374bb33a68af82ab6"
+    },
+    {
+      "path": "vllm-ascend-0.30.0/vllm_ascend/platform.py",
+      "sha256": "1ffa999960bb178a1d9b95bf3240f8a0a9e3bb08558fe6e5233b10c2a676e476"
+    },
+    {
+      "path": "vllm-ascend-0.30.0/vllm_ascend/distributed/kv_transfer/kv_pool/kv_offload/native/offloading_connector.py",
+      "sha256": "7e095997d34216045b25bf9b7af4fed6ed8360f18fa6108f07ff77504ccc1ae5"
+    },
+    {
+      "path": "C:/Users/Administrator/Downloads/asc-devkit-9.1.0/asc-devkit-9.1.0/version.cmake",
+      "sha256": "b1341e26ef0807be00712937af65fbe329d368eeaa93b42beb904b88ed130471"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/entrypoints/openai/api_server.py",
+      "sha256": "470ff555bdc19f8e17edf4ee7b6ec3f49ff5af0f773e2a7f91bab536e2239109",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/entrypoints/openai/api_server.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/entrypoints/serve/engine/protocol.py",
+      "sha256": "9d865d7006ed6ede3417f75444f8b5dcd82769165e703b140b45ed639d0c16a4",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/entrypoints/serve/engine/protocol.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/entrypoints/serve/tokenize/protocol.py",
+      "sha256": "0bb4ddf2c0b1412e88c9d853e2ef7163f62665df0b8bbef86df5bdbdd9a76e44",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/entrypoints/serve/tokenize/protocol.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/v1/core/kv_cache_coordinator.py",
+      "sha256": "bf342f79f2bc8d6acb69d3becefb334509e84cae888d42bbd421a8dc8ca9eca3",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/v1/core/kv_cache_coordinator.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/v1/core/kv_cache_manager.py",
+      "sha256": "58800535eda854580d84e1025bf32fe01b2a43ce0bba501b4f3d125e4f2c8afa",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/v1/core/kv_cache_manager.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/v1/core/kv_cache_utils.py",
+      "sha256": "2666c9f113584e52e7521058efd2c0d9598544559dc942d3a3da87001a3fedf2",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/v1/core/kv_cache_utils.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/v1/core/single_type_kv_cache_manager.py",
+      "sha256": "0233531d85aeced9e57a38c76d83db970519c92902b7e55484390cb2b64985bf",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/v1/core/single_type_kv_cache_manager.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/v1/engine/core_client.py",
+      "sha256": "fd6ca0cb7499b3086eef2fc57674b7ace56ef1c648f09e92e144b255b79018f8",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/v1/engine/core_client.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/v1/metrics/loggers.py",
+      "sha256": "c12b4fbebfe886b697127f1114eaa0bb83c54a78675919d178b619c3d8d5d655",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/v1/metrics/loggers.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/LICENSE"
+    }
+  ],
+  "author_git_head": "dd2bf779b66dc850fb8db65d978e3bf54a81184e",
+  "verified_at_utc": "2026-11-19T09:03:23.223627+00:00",
+  "note": "Hashes identify audited source files, not installed NPU runtime versions."
+}

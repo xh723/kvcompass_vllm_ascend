@@ -1,0 +1,78 @@
+{
+  "verified_at_utc": "2026-11-19 09:05:56 UTC",
+  "environment": {
+    "os": "Windows",
+    "architecture": "AMD64",
+    "python": "3.12.14",
+    "dependencies": "Project-local tmp/python-deps",
+    "npu_available": false,
+    "remote_server_connected": false
+  },
+  "result": "passed_local_cpu_verification",
+  "pytest": {
+    "passed": 45,
+    "failed": 0,
+    "skipped": 0,
+    "elapsed_s": 1.13,
+    "junit": "results/local_pytest.xml"
+  },
+  "static": {
+    "ruff": "passed",
+    "format": "25 Python files formatted",
+    "bash_syntax": "passed",
+    "ast_python_files": 25
+  },
+  "sources": {
+    "sha256_records_verified": 38,
+    "author_git_head": "dd2bf779b66dc850fb8db65d978e3bf54a81184e",
+    "author_worktree_clean": true,
+    "manifest": "evidence/source_manifest.json"
+  },
+  "protocol": {
+    "original_msgspec_and_zmq_publisher": true,
+    "original_block_pool_event_functions": true,
+    "real_zmq_tcp_replay_and_disconnect": true,
+    "engine_cache_objects": "Lightweight test doubles; no torch/NPU engine executed"
+  },
+  "not_executed": [
+    "Ascend910B4 inference",
+    "Qwen3.5 APC on actual DP4xTP2 engines",
+    "CANN 9.1.0 runtime compatibility",
+    "FULL_DECODE_ONLY ACL Graph",
+    "Native Ludo Linux compilation and live-key validation",
+    "Actual throughput and latency benchmarks",
+    "CPU KV offload or tensor migration"
+  ],
+  "checks": [
+    {
+      "name": "pytest",
+      "exit_code": 0,
+      "output": ".............................................                            [100%]\r\n45 passed in 1.13s"
+    },
+    {
+      "name": "ruff",
+      "exit_code": 0,
+      "output": "All checks passed!\n25 files already formatted"
+    },
+    {
+      "name": "bash_syntax",
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "name": "ast_sources_config",
+      "exit_code": 0,
+      "output": "{\"python_files_parsed\": 25, \"source_hashes_verified\": 38, \"initial_config_valid\": true, \"torch_imported\": false}"
+    },
+    {
+      "name": "local_environment",
+      "exit_code": 0,
+      "output": "results/local_environment.json"
+    },
+    {
+      "name": "original_repo_clean",
+      "exit_code": 0,
+      "output": ""
+    }
+  ]
+}

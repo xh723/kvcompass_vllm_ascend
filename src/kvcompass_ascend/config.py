@@ -1,0 +1,112 @@
+"""Explicit configuration, independent of Ascend's process environment."""
+
+import json
+import math
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+
+@dataclass
+class Config:
+    upstream: str = "http://127.0.0.1:2411"
+    served_model: str = "qwen3.8"
+    namespace: str = "qwen3.5-9b:weights-v1:tp2:default-kv:text"
+    workers: int = 4
+    event_base_port: int = 5557
+    replay_base_port: int = 6557
+    event_host: str = "127.0.0.1"
+    topic: str = "kvcompass"
+    # Empty until actual engine cache groups have been identified on the server.
+    group_modes: dict[int, str] = field(default_factory=dict)
+    cuts: list[int] = field(default_factory=lambda: [256, 512, 1024, 2048, 4096, 8192, 16384, 32768])
+    affinity_enabled: bool = False
+    cpu_enabled: bool = False
+    index_backend: str = "exact"
+    original_root: str | None = None
+    native_build_dir: str | None = None
+    index_capacity: int = 65536
+    max_nodes_per_rank: int = 131072
+    metadata_ttl_s: float = 120.0
+    event_ttl_s: float = 5.0
+    metrics_period_s: float = 0.1
+    metrics_ttl_s: float = 2.0
+    beta_ms_per_token: list[float] = field(default_factory=lambda: [0.1] * 4)
+    gamma_ms_per_token: float = 0.0
+    network_ms: list[float] = field(default_factory=lambda: [0.0] * 4)
+    queue_ms_per_request: float = 10.0
+    running_ms_per_request: float = 1.0
+    lambda_max: float = 8.0
+    tau_ms: float = 100.0
+    belief_alpha: float = 0.2
+    policy: str = "kvcompass"
+    request_timeout_s: float = 1800.0
+    # Prompt shipping is an optional HBM extension; disabled in the baseline.
+    migration_enabled: bool = False
+    migration_hot_k: int = 3
+    migration_window_s: float = 1.0
+    migration_cooldown_s: float = 30.0
+    migration_idle_s: float = 2.0
+    migration_max_tokens: int = 8192
+
+    @classmethod
+    def load(cls, path: str | Path) -> "Config":
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        raw["group_modes"] = {int(k): v for k, v in raw.get("group_modes", {}).items()}
+        obj = cls(**raw)
+        obj.validate()
+        return obj
+
+    def validate(self) -> None:
+        if not 1 <= self.workers <= 16:
+            raise ValueError("this per-region 32-bit implementation supports 1..16 DP workers")
+        if self.cuts != sorted(set(self.cuts)) or not self.cuts or self.cuts[0] <= 0:
+            raise ValueError("cuts must be positive, sorted, unique token lengths")
+        if any(g < 0 or m not in ("full", "checkpoint") for g, m in self.group_modes.items()):
+            raise ValueError("group_modes must map group IDs to full or checkpoint")
+        if self.affinity_enabled and not self.group_modes:
+            raise ValueError("identify every runtime cache group before enabling affinity")
+        if self.index_backend not in ("exact", "native"):
+            raise ValueError("index_backend must be exact or native")
+        if self.policy not in ("kvcompass", "round_robin", "least_load", "prefix_only"):
+            raise ValueError("unknown policy")
+        for name in ("beta_ms_per_token", "network_ms"):
+            values = getattr(self, name)
+            if len(values) != self.workers or any(not math.isfinite(x) or x < 0 for x in values):
+                raise ValueError(f"{name} needs one nonnegative finite value per worker")
+        if min(self.beta_ms_per_token) <= 0 or self.tau_ms <= 0:
+            raise ValueError("beta and tau must be positive")
+        for name in (
+            "event_ttl_s",
+            "metadata_ttl_s",
+            "metrics_ttl_s",
+            "metrics_period_s",
+            "request_timeout_s",
+            "queue_ms_per_request",
+            "index_capacity",
+            "max_nodes_per_rank",
+        ):
+            if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
+                raise ValueError(f"{name} must be positive and finite")
+        if not 0 < self.belief_alpha <= 1 or self.lambda_max < 0 or self.gamma_ms_per_token < 0:
+            raise ValueError("invalid belief/capacity/reload parameters")
+        if self.cpu_enabled and self.gamma_ms_per_token <= 0:
+            raise ValueError("CPU tier requires a measured positive gamma_ms_per_token")
+        if self.migration_enabled and not self.affinity_enabled:
+            raise ValueError("migration requires verified cache discovery")
+        if not self.upstream.startswith(("http://", "https://")):
+            raise ValueError("upstream must be an HTTP URL")
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def latency_cuts(
+    round_trip_ms: float, beta_ms: float, block_size: int, levels: int = 6, local_minimum: int = 256
+) -> list[int]:
+    """Offline region-pair cut construction; round upward to legal cache boundaries."""
+    if beta_ms <= 0 or block_size <= 0 or levels <= 0 or round_trip_ms < 0:
+        raise ValueError("invalid cut calibration")
+    if round_trip_ms == 0:
+        return sorted({math.ceil(local_minimum * 2**i / block_size) * block_size for i in range(levels)})
+    first = math.ceil(round_trip_ms / beta_ms / block_size) * block_size
+    return sorted({math.ceil(first * (1 + i / 2) / block_size) * block_size for i in range(levels)})

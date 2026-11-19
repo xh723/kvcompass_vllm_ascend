@@ -1,0 +1,10 @@
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+.build/
+tmp/
+logs/
+results/*.jsonl
+results/preflight.json
+*_delivery.zip

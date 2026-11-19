@@ -1,0 +1,39 @@
+{
+  "platform": "Windows-11-10.0.26200-SP0",
+  "machine": "AMD64",
+  "python": "3.12.14",
+  "packages": {
+    "vllm": {
+      "installed": false
+    },
+    "vllm-ascend": {
+      "installed": false
+    },
+    "torch": {
+      "installed": false
+    },
+    "torch-npu": {
+      "installed": false
+    },
+    "transformers": {
+      "installed": false
+    },
+    "triton-ascend": {
+      "installed": false
+    }
+  },
+  "ascend_paths": {
+    "ASCEND_HOME_PATH": null,
+    "ASCEND_TOOLKIT_HOME": null
+  },
+  "cann_version_files": {},
+  "model": {
+    "exists": false
+  },
+  "notes": [
+    "devkit source version is not proof of installed CANN runtime version",
+    "local supplied mkdocs.yml declares CANN 9.2.0; preserve 9.1.0 and validate actual runtime",
+    "cache group IDs/modes and block sizes must come from runtime KVCacheConfig/startup logs",
+    "torch +cpu is expected with torch_npu; it does not imply CPU inference"
+  ]
+}

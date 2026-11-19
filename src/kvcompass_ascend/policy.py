@@ -1,0 +1,195 @@
+"""Paper Section 3.4 score, cache-belief feedback, and conservative load estimates."""
+
+import time
+from dataclasses import asdict, dataclass
+
+from prometheus_client.parser import text_string_to_metric_families
+
+from .index import DRAM, NONE, prefix_keys
+
+
+@dataclass
+class Decision:
+    rank: int
+    matches: list[int]
+    tiers: list[int]
+    queue_ms: list[float]
+    scores_ms: list[float]
+    capacity_price: float
+    reason: str
+
+    def to_dict(self):
+        return asdict(self)
+
+
+def parse_load_metrics(text: str, workers: int) -> tuple[list[float], list[float]]:
+    names = ("vllm:num_requests_running", "vllm:num_requests_waiting")
+    values: dict[str, dict[int, float]] = {name: {} for name in names}
+    for family in text_string_to_metric_families(text):
+        for sample in family.samples:
+            if sample.name not in values:
+                continue
+            # An aggregated metric without engine labels is not per-rank telemetry.
+            rank = int(sample.labels["engine"])
+            if rank in values[sample.name]:
+                raise ValueError("duplicate engine sample; check served model/metrics source")
+            if sample.value < 0 or not sample.value < float("inf"):
+                raise ValueError("invalid load metric")
+            values[sample.name][rank] = sample.value
+    if any(set(v) != set(range(workers)) for v in values.values()):
+        raise ValueError("metrics must expose running and waiting for every DP engine")
+    return tuple([values[name][i] for i in range(workers)] for name in names)
+
+
+class RouterPolicy:
+    def __init__(self, cfg, discovery):
+        self.cfg, self.discovery = cfg, discovery
+        self.running = [0.0] * cfg.workers
+        self.waiting = [0.0] * cfg.workers
+        self.metrics_at = 0.0
+        self.metrics_error: str | None = "not yet scraped"
+        self.belief = [1.0] * cfg.workers
+        self.reservations: dict[str, tuple[int, float]] = {}
+        self.unhealthy_until = [0.0] * cfg.workers
+        self.idle_since = [time.monotonic()] * cfg.workers
+        self.rotation = 0
+
+    def update_metrics(self, text: str) -> None:
+        self.running, self.waiting = parse_load_metrics(text, self.cfg.workers)
+        self.metrics_at = time.monotonic()
+        self.metrics_error = None
+        for r in range(self.cfg.workers):
+            if self.running[r] or self.waiting[r] or any(x[0] == r for x in self.reservations.values()):
+                self.idle_since[r] = self.metrics_at
+
+    def metrics_fresh(self) -> bool:
+        return self.metrics_error is None and time.monotonic() - self.metrics_at < self.cfg.metrics_ttl_s
+
+    def queues(self) -> list[float]:
+        reserved = [0.0] * self.cfg.workers
+        for rank, cost in self.reservations.values():
+            reserved[rank] += cost
+        if not self.metrics_fresh():
+            return reserved
+        return [
+            max(
+                reserved[r],
+                self.waiting[r] * self.cfg.queue_ms_per_request
+                + self.running[r] * self.cfg.running_ms_per_request,
+            )
+            for r in range(self.cfg.workers)
+        ]
+
+    def lookup(self, tokens: list[int]) -> tuple[list[int], list[int]]:
+        matches, tiers = [0] * self.cfg.workers, [NONE] * self.cfg.workers
+        if not self.cfg.affinity_enabled:
+            return matches, tiers
+        # A generation request needs the final prompt position to produce logits.
+        cuts = [c for c in self.cfg.cuts if c < len(tokens)]
+        for cut, key in prefix_keys(tokens, cuts, self.cfg.namespace).items():
+            packed = self.discovery.index.lookup(key)
+            for r in range(self.cfg.workers):
+                tier = (packed >> (2 * r)) & 3
+                if tier in (1, 2) and self.discovery.fresh(r):
+                    # Each published cut already validates its complete attention chain
+                    # and checkpoint endpoint. Sparse Mamba checkpoints need not exist
+                    # at all shallower cuts.
+                    matches[r], tiers[r] = cut, tier
+        return matches, tiers
+
+    def decide(self, tokens: list[int], allow_affinity: bool = True) -> Decision:
+        q = self.queues()
+        matches, tiers = (
+            self.lookup(tokens) if allow_affinity else ([0] * self.cfg.workers, [NONE] * self.cfg.workers)
+        )
+        available = [r for r in range(self.cfg.workers) if time.monotonic() >= self.unhealthy_until[r]]
+        if not available:
+            available = list(range(self.cfg.workers))
+        lam = min(self.cfg.lambda_max, min(q[r] for r in available) / self.cfg.tau_ms)
+        mode = self.cfg.policy
+        reason = mode
+        if not self.metrics_fresh() and mode == "kvcompass":
+            # Stale load estimates are not evidence of an idle holder.
+            mode, reason = "least_load", "stale_metrics_fallback"
+        scores = []
+        for r in range(self.cfg.workers):
+            effective = self.belief[r] * matches[r]
+            residual = self.cfg.beta_ms_per_token[r] * max(0, len(tokens) - effective)
+            reload_ms = self.cfg.gamma_ms_per_token * effective if tiers[r] == DRAM else 0.0
+            score = self.cfg.network_ms[r] + q[r] + (1 + lam) * residual + reload_ms
+            if mode == "least_load":
+                score = q[r]
+            elif mode == "prefix_only":
+                score = self.cfg.network_ms[r] + residual + reload_ms
+            elif mode == "round_robin":
+                score = 0.0
+            scores.append(score)
+        start = self.rotation % self.cfg.workers
+        self.rotation += 1
+        rank = min(available, key=lambda r: (scores[r], (r - start) % self.cfg.workers))
+        return Decision(rank, matches, tiers, q, scores, lam, reason)
+
+    def reserve(self, request_id: str, decision: Decision, prompt_len: int, output_len: int) -> None:
+        r = decision.rank
+        residual = max(0, prompt_len - self.belief[r] * decision.matches[r])
+        cost = self.cfg.beta_ms_per_token[r] * residual + max(1, output_len) * self.cfg.running_ms_per_request
+        self.reservations[request_id] = (r, max(1.0, cost))
+        self.idle_since[r] = time.monotonic()
+
+    def finish(
+        self, request_id: str, decision: Decision, actual_cached: int | None, failed: bool = False
+    ) -> None:
+        self.reservations.pop(request_id, None)
+        rank = decision.rank
+        self.idle_since[rank] = time.monotonic()
+        if failed:
+            self.unhealthy_until[rank] = time.monotonic() + self.cfg.metrics_ttl_s
+        claimed = decision.matches[rank]
+        if actual_cached is not None and claimed > 0 and not failed:
+            ratio = min(1.0, max(0.0, actual_cached / claimed))
+            alpha = self.cfg.belief_alpha
+            self.belief[rank] = (1 - alpha) * self.belief[rank] + alpha * ratio
+
+
+class HotReplicaPlanner:
+    """Optional idle-only prompt shipping; not a tensor-transfer implementation."""
+
+    def __init__(self, cfg, policy):
+        self.cfg, self.policy = cfg, policy
+        self.misses: dict[int, list[float]] = {}
+        self.cooldown: dict[int, float] = {}
+        self.inflight: set[int] = set()
+
+    def consider(self, tokens: list[int], decision: Decision) -> int | None:
+        cfg, now = self.cfg, time.monotonic()
+        if not cfg.migration_enabled or not self.policy.metrics_fresh() or len(tokens) <= cfg.cuts[0]:
+            return None
+        if max(decision.matches) <= decision.matches[decision.rank]:
+            return None
+        family = prefix_keys(tokens, cfg.cuts[:1], cfg.namespace)[cfg.cuts[0]]
+        # Bound family tracking without retaining prompt contents.
+        self.misses = {
+            k: [t for t in v if now - t < cfg.migration_window_s]
+            for k, v in self.misses.items()
+            if v and now - v[-1] < cfg.migration_window_s
+        }
+        self.cooldown = {k: t for k, t in self.cooldown.items() if now - t < cfg.migration_cooldown_s}
+        self.misses.setdefault(family, []).append(now)
+        if len(self.misses[family]) < cfg.migration_hot_k or family in self.cooldown:
+            return None
+        candidates = [
+            r
+            for r in range(cfg.workers)
+            if r not in self.inflight
+            and decision.matches[r] == 0
+            and decision.queue_ms[r] == 0
+            and self.policy.running[r] == self.policy.waiting[r] == 0
+            and now - self.policy.idle_since[r] >= cfg.migration_idle_s
+            and now >= self.policy.unhealthy_until[r]
+        ]
+        if not candidates:
+            return None
+        rank = candidates[0]
+        self.cooldown[family] = now
+        self.inflight.add(rank)
+        return rank
