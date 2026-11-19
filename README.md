@@ -2,9 +2,9 @@
 
 本目录包含论文与源码解读、面向你当前机器的实施计划，以及已经编写并在本地 CPU 环境验证的发现与路由服务。目标保持为：昇腾 910B4 单机 8 卡、4 个 DP 实例、每实例 TP=2、Qwen3.5-9B、vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
-**当前版本 0.3.1。服务器已确认 HBM 发现和真实路由 APC 闭环；0.3.0 原生编译通过，但首次插入因 unsigned-char 缺陷 SIGSEGV。** 本版修复整条 Ludo/Othello 有符号依赖、拒绝旧 binary、增加构建后插入检查与阶段 journal。探索性性能数据仍有缓存初态混杂。开发工作空间是 Windows，没有 NPU 或远程服务器连接；服务器结果来自用户反馈，本版 native 修复仍需实机重测。
+**当前版本 0.4.0。服务器已确认 0.3.1 的 ARM 修复、native CP/DP oracle、回放与真实 APC 闭环通过，R1 完成。** 本版交付 2411 API 内 exact shadow：计算建议、保留原生实际派发和生命周期，active 尚未启用。开发工作空间为 Windows，没有 NPU 或远程服务器连接；本版插件仍需实机验证。探索性性能数据的缓存初态混杂尚未解决。
 
-当前服务器先执行 [0.3.1 修复重测与后续方案](docs/08_native_portability_and_inprocess_plan.md)，可复用现有 2411 和 exact 路由。后续主线采用 API 进程内 off/shadow/active 接入，保留原生派发生命周期；该内嵌适配尚未交付。
+当前服务器执行 [R2 shadow 手册](docs/09_inprocess_shadow_runbook.md)，需要一次后端重启加载插件；无需重建 native binary。插件默认 off，R2 流量直连 2411，先验收后再开发 active。
 
 ## 建议阅读顺序
 
@@ -16,10 +16,11 @@
 6. [服务器反馈与下一轮操作](docs/06_server_feedback_and_next_steps.md)：CANN 修正、prefixes=0 分析、升级命令与反馈清单。
 7. [原生 Ludo 与性能测量](docs/07_native_and_measurement_iteration.md)：最新验收、构建、同代理基线、独立消融和缓存初态控制。
 8. [原生移植修复与单 API 路线](docs/08_native_portability_and_inprocess_plan.md)：aarch64 崩溃修复、重测命令、参考文档评审及内嵌接入计划。
+9. [API 内 shadow 验收](docs/09_inprocess_shadow_runbook.md)：R1 通过记录、0.4.0 插件、启动与 R2 自动验证。
 
 ## 核心选择
 
-保留 `vllm serve ... --data-parallel-size 4 --tensor-parallel-size 2 --port 2411`。新增 CPU 路由入口 `2410`，每次请求通过 `X-data-parallel-rank` 指定 0..3 中的一个实例。TP 内部的 2 张卡共同组成一个缓存持有者，8 张卡不能被当成 8 个独立持有者。
+保留 `vllm serve ... --data-parallel-size 4 --tensor-parallel-size 2 --port 2411`。已验证的代理入口 2410 仍用于诊断与对照；0.4.0 新路径直接进入 2411，shadow 读取已渲染 tokens，实际 DP 选择仍由原生完成。TP 内部的 2 张卡共同组成一个缓存持有者，8 张卡不能被当成 8 个独立持有者。下图展示此前已验收的 2410 代理路径。
 
 ```mermaid
 flowchart LR
@@ -46,6 +47,7 @@ flowchart LR
 | `src/kvcompass_ascend/policy.py` | 论文联合评分、容量价格、缓存 belief、负载估计、可选热副本计划 |
 | `src/kvcompass_ascend/index.py` | 2-bit 持有者集合、exact 参考后端、作者原生 Ludo CP/DP 后端 |
 | `src/kvcompass_ascend/service.py` | OpenAI 代理、后端 tokenize、DP 定向、SSE、请求清理 |
+| `src/kvcompass_ascend/vllm_plugin.py`、`inprocess.py` | opt-in API 内 shadow、源码契约、原生生命周期旁路观察、bounded journal |
 | `src/kvcompass_ascend/diagnostics.py` | AsyncScheduler 启动时打印真实 KV cache layout、安装事件适配 |
 | `src/kvcompass_ascend/engine_events.py` | 修正 sparse Mamba hash/token 区间，复用事件只声明真实驻留 checkpoint |
 | `scripts/` | 环境采集、部署、事件捕获/重放、校准、压测和原生索引验证 |
@@ -53,9 +55,11 @@ flowchart LR
 | `tests/` | 逻辑、代理、真实上游消息格式和 ZMQ 发布器协议测试 |
 | `evidence/` | 论文全文提取、固定 v0.30.0 上游接口源码及 SHA256 清单 |
 
-本地验证：**77 项 CPU 测试通过**。包含有符号修复准备、旧 binary 拒绝、first-insert checkpoint、SIGSEGV 阶段保留，以及原有协议/路由回归。它们不替代编译后的 C++ oracle；本版需服务器重建原生扩展。记录见 `results/local_verification.json` 和 `results/local_pytest.xml`。
+本地验证：**100 项 CPU 测试通过**，其中新增 23 项 API 内 shadow 回归。执行了固定上游 selector/completion/abort 函数体，对照选择、计数、显式 rank、取消与错误；其余引擎对象为轻量替身，不能替代真实插件和 NPU 验收。记录见 `results/local_verification.json` 和 `results/local_pytest.xml`。
 
 ## 最短执行路径
+
+已完成 0.3.1 验收的服务器请直接使用 [docs/09](docs/09_inprocess_shadow_runbook.md)。以下是从零开始的历史完整路径。
 
 以下命令在 **910B Linux 服务器的现有 vLLM Python 环境**执行，工作目录是本项目目录。不要用本地 Windows Python 启动 NPU 推理。
 

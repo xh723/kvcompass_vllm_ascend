@@ -75,7 +75,7 @@ beta 校准脚本用空闲时冷请求的 TTFT 对长度做线性拟合。queue/
 
 0.3.0 的服务器编译已经通过，但首次 insert 因 Ludo 的 char(-1) 在 ARM 上变成 255 而 SIGSEGV。0.3.1 在独立准备副本修复 Ludo 槽位哨兵与 Othello 负 status/left 运算，强制重编译并要求 first-insert smoke；完整说明和新命令见 [修复手册](08_native_portability_and_inprocess_plan.md)。
 
-根据用户新增实施方案，生产主路径目标转为 **2411 API 进程内、渲染后、EngineCore 派发前**，先 exact shadow，再 active，最后同路径 native 对照。已有 2410 保留为当前可运行基线和诊断工具。该调整是后续开发计划，未把当前代理实现标为内嵌完成；先保留原 selector 的显式 rank、inflight、输出与 abort 语义。
+根据用户新增实施方案，生产主路径转向 **2411 API 进程内、渲染后、EngineCore 派发前**。0.4.0 已交付 exact shadow 插件及 CPU 回归，实际派发仍原生，实机待验收；active 和同路径 native 对照随后开发。已有 2410 保留为可运行基线和诊断工具。详见 [R2 手册](09_inprocess_shadow_runbook.md)。
 
 ## 6. 阶段与验收
 
@@ -86,8 +86,8 @@ beta 校准脚本用空闲时冷请求的 TTFT 对长度做线性拟合。queue/
 | M2 发现闭环 | sparse 事件、observed 端点、group 交集、驱逐、断线、回放诊断 | 所有 rank prefixes>0，无 schema/adapter error，驱逐后撤回 | 用户反馈主闭环通过：4/4/4/4，真实端点 3840/7680 |
 | M3 联合路由 | score/lambda/belief、metrics、SSE、取消/错误清理 | 忙 holder 能输给空闲非 holder，rank 投递和反馈正确 | 用户反馈 rank 2 holder 被选中，真实 cached=7680；故障验收仍独立 |
 | M4 性能对照 | trace、校准、Poisson、同代理基线与独立消融 | 可核验初态、多个重复，TTFT/吞吐/失败率 | beta 已校准；200 请求探索性结果已有，残留缓存混杂待控制 |
-| M5 Native Ludo | 随库源码、准备副本修复、binary revision、first-insert/CP-DP oracle | aarch64 编译、live-key/rebuild/清空通过，false-hit 与内存可复查 | 0.3.0 编译已通过、insert 崩溃；0.3.1 修复待实机重测 |
+| M5 Native Ludo | 随库源码、准备副本修复、binary revision、first-insert/CP-DP oracle | aarch64 编译、live-key/rebuild/清空通过，false-hit 与内存可复查 | 0.3.1 实机全部通过；nonmember false-hit=5.56%，真实 cached=7680 |
 | M6 CPU 与副本 | tier 事件状态机、关闭状态的 prompt-shipping 扩展 | 实际 NPU↔CPU 完成事件、gamma、HBM 容量影响、TP2 一致性 | 非默认实验功能；真实 offload/迁移未完成 |
 | M7 研究扩展 | 实验设计和创新假设 | 实验支持假设、区分 paper 原有机制与新增机制 | 方案完成，结果待证据 |
 
-已完成 M1–M3 主闭环和 M4 探索性测量；当前顺序是 M5 修复重测→API 内 exact shadow→active→A0–A4 公平主测→第二拓扑/独立 M6。细化退出条件见修复手册。发现 APC 本身不能真实命中时仍应停留在 M1 定位，不能靠路由器“显示命中”绕过此关。
+已完成 M1–M3、M5 主闭环和 M4 探索性测量；当前顺序是 API 内 exact shadow→active→A0–A4 公平主测→第二拓扑/独立 M6。细化退出条件见 R2 手册。发现 APC 本身不能真实命中时仍应停留在 M1 定位，不能靠路由器“显示命中”绕过此关。

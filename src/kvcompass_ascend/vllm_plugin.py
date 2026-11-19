@@ -1,0 +1,143 @@
+"""Opt-in vLLM general plugin. R2 installs observation hooks only; default is off."""
+
+import ast
+import functools
+import hashlib
+import inspect
+import logging
+import os
+import textwrap
+import time
+
+LOG = logging.getLogger(__name__)
+# AST digests from audited, pinned v0.30.0 core_client.py. Comments may differ.
+CONTRACT = {
+    "get_core_engine_for_request": "97506f181edd5077586c678370bd7579f7236528cf0f281bb8818a45379ac7ac",
+    "process_engine_outputs": "30e0db1e8ca8ca8466fe607d00806fdcb019b1f6f141e3bc4d542b76146e9f2a",
+    "abort_requests_async": "5520d631921cd982d4112b5cf942b83b87612ce34abfad28f12ea251afd0ed23",
+}
+
+
+def audit_client(cls):
+    methods = {}
+    for name, expected in CONTRACT.items():
+        method = getattr(cls, name)
+        if hasattr(method, "__wrapped__"):
+            raise RuntimeError(f"installed DP method already wrapped: {name}; retain native dispatch")
+        source = inspect.getsource(method)
+        node = ast.parse(textwrap.dedent(source)).body[0]
+        digest = hashlib.sha256(ast.dump(node, include_attributes=False).encode()).hexdigest()
+        methods[name] = {"ast_sha256": digest, "source_sha256": hashlib.sha256(source.encode()).hexdigest()}
+        if digest != expected:
+            raise RuntimeError(f"unsupported installed DP method: {name}; retain native dispatch")
+    return {"class": cls.__name__, "source_file": inspect.getfile(cls), "methods": methods}
+
+
+def observe(runtime, method, *args):
+    try:
+        return getattr(runtime, method)(*args)
+    except Exception as exc:
+        runtime.error(method, exc)
+        return None
+
+
+def install(cls, factory):
+    """Keep native signatures, registration and exceptions; never retry a selector."""
+    if cls.__dict__.get("_kvcompass_shadow_installed", False):
+        return False
+    audit = audit_client(cls)
+    original_select = cls.get_core_engine_for_request
+    original_outputs = cls.process_engine_outputs
+    original_abort = cls.abort_requests_async
+    original_add = cls.add_request_async
+    original_shutdown = cls.shutdown
+
+    def runtime(client):
+        if not hasattr(client, "_kvcompass_shadow_runtime"):
+            try:
+                client._kvcompass_shadow_runtime = factory(client, audit)
+            except Exception as exc:
+                LOG.exception("KVCOMPASS_SHADOW disabled for this client: %s", exc)
+                client._kvcompass_shadow_runtime = None
+        return client._kvcompass_shadow_runtime
+
+    @functools.wraps(original_select)
+    def select(client, request):
+        state = runtime(client)
+        record = observe(state, "before_select", client, request) if state else None
+        started = time.perf_counter_ns()
+        chosen = original_select(client, request)  # Exactly once, with the original request unchanged.
+        elapsed = (time.perf_counter_ns() - started) / 1000
+        if state:
+            observe(state, "dispatched", client, request, chosen, record, elapsed)
+        return chosen
+
+    @functools.wraps(original_outputs)
+    async def outputs(client, batch):
+        await original_outputs(client, batch)
+        state = getattr(client, "_kvcompass_shadow_runtime", None)
+        if state:
+            observe(state, "outputs", client, batch)
+
+    @functools.wraps(original_abort)
+    async def abort(client, request_ids):
+        try:
+            return await original_abort(client, request_ids)
+        finally:
+            state = getattr(client, "_kvcompass_shadow_runtime", None)
+            if state:
+                observe(state, "abort", request_ids)
+
+    @functools.wraps(original_add)
+    async def add(client, request):
+        try:
+            return await original_add(client, request)
+        except BaseException as exc:
+            state = getattr(client, "_kvcompass_shadow_runtime", None)
+            if state:
+                observe(state, "send_failed", request.request_id, exc)
+            raise
+
+    @functools.wraps(original_shutdown)
+    def shutdown(client, *args, **kwargs):
+        state = getattr(client, "_kvcompass_shadow_runtime", None)
+        if state:
+            observe(state, "close")
+        return original_shutdown(client, *args, **kwargs)
+
+    cls.get_core_engine_for_request = select
+    cls.process_engine_outputs = staticmethod(outputs)
+    cls.abort_requests_async = abort
+    cls.add_request_async = add
+    cls.shutdown = shutdown
+    cls._kvcompass_shadow_installed = True
+    return True
+
+
+def register():
+    mode = os.environ.get("KVCOMPASS_INPROCESS_MODE", "off")
+    if mode == "off":
+        return
+    if mode != "shadow":
+        LOG.error("KVCOMPASS_SHADOW disabled: R2 accepts off/shadow only, received %r", mode)
+        return
+    try:
+        from vllm.v1.engine.core_client import DPLBAsyncMPClient
+
+        def factory(client, audit):
+            from .config import Config
+            from .inprocess import ShadowRuntime
+
+            cfg = Config.load(os.environ["KVCOMPASS_INPROCESS_CONFIG"])
+            state = ShadowRuntime(
+                cfg,
+                os.environ.get("KVCOMPASS_INPROCESS_LOG", "logs/inprocess_shadow.jsonl"),
+                os.environ.get("KVCOMPASS_INPROCESS_STATUS", "logs/inprocess_shadow.status.json"),
+                audit,
+            )
+            state.start()
+            return state
+
+        install(DPLBAsyncMPClient, factory)
+    except Exception:
+        LOG.exception("KVCOMPASS_SHADOW compatibility check failed; native selector retained")

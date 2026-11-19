@@ -2,7 +2,7 @@
 
 本次在当前目录实际创建了 Python 项目、部署脚本、协议适配和测试。工作空间为 Windows AMD64 / Python 3.12，未连接目标 910B4 服务器。以下区分源代码完成、本地验证与真实设备验收。
 
-0.3.1 根据第三轮反馈修复 native 首次 insert 崩溃。CANN 为 9.2.1，M2/M3 HBM 主闭环已通过，beta 已校准；探索性性能表仍有残留缓存混杂。0.3.0 的 aarch64 编译通过，但 char(-1) 使 slot=255 并 SIGSEGV。本版修复整条符号依赖、强制重编译并拒绝旧 binary，增加插入 smoke 与崩溃 journal。后续采用单 API 内 shadow/active 路线，尚未将内嵌适配标为交付。下一轮见 [修复与计划](08_native_portability_and_inprocess_plan.md)。
+服务器已反馈 0.3.1 的 ARM native 修复全部通过，包括完整 CP/DP oracle、真实回放和 cached=7680，R1 结束。0.4.0 交付单 API 内 exact shadow 插件，真实派发保持原生；尚未交付 active。CANN 为 9.2.1，beta 已校准，探索性性能表仍有残留缓存混杂。下一轮见 [R2 手册](09_inprocess_shadow_runbook.md)。
 
 ## 已实现的主路径
 
@@ -17,6 +17,7 @@
 | 负载与过期 | 逐 rank metrics、在途工作预留、缺失 metrics 退化、缓存 freshness、元数据上限与 TTL |
 | 可靠性 | seq 去重、gap 重放、buffer 不足清空、断线重连清空、idle replay 心跳 |
 | OpenAI 代理 | text/chat/token IDs、tokenize、SSE 原字节转发、usage 观察、错误/取消释放预留 |
+| API 内 shadow | 默认 off、opt-in general plugin、installed AST guard、原 selector 一次、输出/abort 观察、无预留；实机待测 |
 | 实验工具 | 四 rank APC smoke、事件捕获/回放、冷 prefill 校准、合成 trace、Poisson 压测与分位数 |
 
 Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机制。它保留原 cache admission 调用，改变其输出到发现面的观察事件；需要在实机比较 instrumentation 开销。对精确源码的依赖已记录在 evidence 中。
@@ -25,9 +26,9 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 
 最终结构化记录：[local_verification.json](../results/local_verification.json)；逐用例记录：[local_pytest.xml](../results/local_pytest.xml)。
 
-- **77 项本地 CPU 测试通过**；服务器报告 0.2.0 的 56 项通过。native 源码准备/旧 binary gate/journal 测试与真正 C++ 执行分开，不将前者当作实机 oracle。
+- **100 项本地 CPU 测试通过**；新增 23 项 shadow 回归。固定上游 selector/completion/abort 函数体参与执行，其余对象为轻量替身。native 实际 C++ 验收来自用户反馈，开发端未代跑。
 - Ruff 静态检查和格式检查通过。
-- `serve_backend.sh` 通过 Git Bash 的 `bash -n` 语法检查。
+- `serve_backend.sh` 与 `serve_shadow.sh` 通过 Git Bash 的 `bash -n` 语法检查。
 - 项目 Python 文件完成 AST 语法检查，初始 DP4 配置通过显式验证。
 - 固定来源文件的 SHA256 与 manifest 一致；原作者 Git checkout 无本次修改，提供的 Ascend/CANN 源文件没有被编辑。
 
@@ -46,13 +47,14 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 | Qwen3.5 APC | 用户汇总已确认 8 次请求：各 rank cold=0、repeat=7680/8193，M1 通过 |
 | 真实事件 | 用户反馈 observed 每 rank prefixes=4、共同端点 3840/7680、unresolved=0；实时 holder 和实际 APC 已通过，原始 trace 留在服务器 |
 | 性能 | beta 已校准，queue/running 仍占位；200 请求探索性对照已有。缓存初态、公平重复、同代理开销与机制独立贡献仍需验证 |
-| Native Ludo | 0.3.0 实机编译通过、insert SIGSEGV；0.3.1 对 Ludo/Othello 作有审计记录的准备副本修复，default unsigned-char 下的编译/first insert/完整 oracle 待服务器复测 |
+| Native Ludo | 0.3.1 default unsigned-char 编译、first insert、2000 更新/rebuild/清空、真实 replay/APC 通过；nonmember false hits=5.56%，原样保留 |
+| API 内 R2 | 0.4.0 shadow 代码及 CPU 回归已完成，插件加载、真实 streaming/abort 和原生 inflight 清理待服务器验收 |
 | CPU DRAM | host KV 内存、真实 NPU copy 完成事件、所有 hybrid groups、TP2 一致性、gamma 和 graph 组合验收 |
 | 主动副本 | 当前为默认关闭的 streaming prompt-shipping 实验；尚无副本落 DRAM 或 tensor 迁移实现 |
 
-因此，**HBM 发现和联合路由已有用户报告的实机主路径验证，WAN、DRAM 与复制场景尚未完整复现。** 下一轮先按 [0.3.1 修复手册](08_native_portability_and_inprocess_plan.md) 重测 M5；M6 单独进行。
+因此，**HBM 发现、代理联合路由和 native 索引已有用户报告的实机主路径验证，WAN、DRAM 与复制场景尚未完整复现。** 下一轮按 [0.4.0 R2 手册](09_inprocess_shadow_runbook.md) 验证内嵌 shadow；M6 单独进行。
 
-当前顺序为：native 修复重测 → API 内 exact shadow/active → 原始/观测/shadow/exact/native 的公平主测 → 第二拓扑与独立 CPU/offload。2410 仍可用于开销定位。observed 需要测量目录与查询长度数。native 缺 binding 或旧 revision 时启动失败；运行中 CP/DP 应用失败会禁用亲和并暴露错误，不切换 exact 冒充 native。
+当前顺序为：API 内 exact shadow → active → 原始/观测/shadow/exact/native 的公平主测 → 第二拓扑与独立 CPU/offload。2410 仍可用于开销定位。observed 需要测量目录与查询长度数。native 缺 binding 或旧 revision 时启动失败；运行中 CP/DP 应用失败会禁用亲和并暴露错误，不切换 exact 冒充 native。
 
 ## 实现取舍与研究限制
 

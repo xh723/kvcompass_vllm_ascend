@@ -1,0 +1,31 @@
+{
+  "version": "0.4.0",
+  "verified_at_utc": "2026-11-19T13:30:38.270122+00:00",
+  "scope": "Windows CPU/static verification of pinned upstream methods and entrypoint target; no installed vLLM or Ascend server execution",
+  "source": "evidence/upstream_vllm_v0_30_0/vllm/v1/engine/core_client.py",
+  "methods": {
+    "get_core_engine_for_request": {
+      "ast_sha256": "97506f181edd5077586c678370bd7579f7236528cf0f281bb8818a45379ac7ac",
+      "source_sha256": "f9f091f3c1ab38c4de60ff58e216379bd6587570ac9bc3862c74ff9134f06255",
+      "contract_matches": true
+    },
+    "process_engine_outputs": {
+      "ast_sha256": "30e0db1e8ca8ca8466fe607d00806fdcb019b1f6f141e3bc4d542b76146e9f2a",
+      "source_sha256": "332aeb5b222ce1b73780f1858a210fc1c70ef0e10237010b28280647ffa9b5f8",
+      "contract_matches": true
+    },
+    "abort_requests_async": {
+      "ast_sha256": "5520d631921cd982d4112b5cf942b83b87612ce34abfad28f12ea251afd0ed23",
+      "source_sha256": "2e9995eeef2cc91a9243876dbd557390a4bce110b9925aa9087898be5554bffe",
+      "contract_matches": true
+    }
+  },
+  "plugin_entrypoint_target": "kvcompass_ascend.vllm_plugin:register",
+  "entrypoint_target_resolved": true,
+  "off_imports_no_vllm": true,
+  "shadow_config_derived": "tmp/dp4_tp2_shadow_v040.json",
+  "shadow_config_sha256": "4b594d71e15c17bc68b23949180d9d934249013864c0b15c5b28fc9906f9b826",
+  "native_dispatch_state_comparison": "executed original selector/completion/abort methods with lightweight client/request fixtures; see tests/test_inprocess.py",
+  "new_r2_test_cases": 23,
+  "server_r2_smoke": "not executed; pending server feedback"
+}

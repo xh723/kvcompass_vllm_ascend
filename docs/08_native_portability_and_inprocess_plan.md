@@ -1,5 +1,7 @@
 # 0.3.1：修复 unsigned-char 崩溃，并调整后续主线
 
+更新：服务器已反馈本篇 R1 的全部验收通过，native 实际 cached=7680。当前不必重做构建，执行 [0.4.0 R2 shadow 手册](09_inprocess_shadow_runbook.md)。以下保留 0.3.1 的修复和验收过程。
+
 ## 1. 本轮服务器反馈
 
 用户报告：aarch64 / GCC 11.4 / Python 3.12.16 下，0.3.0 的 18 文件来源校验和编译通过，耗时 19.6s；旧二进制大小 378064 bytes，SHA256 仅提供前缀 `9bb24206`。但任意第一次插入都会 SIGSEGV，validator worker=-11。gdb 指向 `ControlPlaneLudo::putItem`，slot=255、bucket 无效。

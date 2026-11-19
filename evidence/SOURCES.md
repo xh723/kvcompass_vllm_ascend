@@ -4,7 +4,8 @@
 - 用户提供的作者仓库：`../KVCompass`，Git HEAD `dd2bf779b66dc850fb8db65d978e3bf54a81184e`。构建脚本引用其原生 binding 和 vendored Smash；没有复制整个仓库，也没有修改其源文件。作者根目录 MIT license 保存在 `third_party/KVCompass_LICENSE.txt`。
 - 0.3.0 在项目根目录 `third_party/kvcompass/` 附带 18 个原样上游文件（最小 C++ include 闭包、三个 Python adapter 和 MIT license），保留第三方版权头和 Apache license 文本；该目录有独立 SHA256 manifest。默认 native 构建/导入使用此副本，显式 original_root 仍可使用外部源码。
 - 第二轮服务器反馈：`server_feedback_v2_2026-11-19.json`、`server_config_v2_reported.json`。M2/M3 通过、beta 校准和探索性性能表由用户报告；原始样本留在服务器，未将汇总伪造为原始日志。
-- 第三轮服务器反馈：`server_feedback_v3_2026-11-19.json`。安装版 internal LB 不读取前缀、OpenAPI 无 reset 路由；aarch64 编译通过但首次 insert SIGSEGV。仅收到的 SHA 前缀明确标记为前缀，不补造完整 SHA。0.3.1 修复尚待服务器复测。
+- 第三轮服务器反馈：`server_feedback_v3_2026-11-19.json`。安装版 internal LB 不读取前缀、OpenAPI 无 reset 路由；aarch64 编译通过但首次 insert SIGSEGV。仅收到的 SHA 前缀明确标记为前缀，不补造完整 SHA。当时 0.3.1 修复待测，后续通过结果见下一条。
+- 后续 0.3.1 验收反馈：`server_feedback_v031_2026-11-19.json`。ARM 修复、2000 次 CP/DP oracle、回放和真实 cached=7680 均通过；nonmember false-hit=5.56%，保留该实测。该结果由用户报告，不是开发端执行。
 - 用户新提供的 `../KVCompass_vLLM-Ascend_910B4_实施方案.md` 已完整阅读，摘要取舍见 `implementation_plan_review.json` 和 `docs/08_native_portability_and_inprocess_plan.md`；文件哈希记录在 manifest。它是设计参考，不是已实现代码或实机证据。
 - 0.3.1 的 native 修复在构建输出的独立副本应用；18 份附带上游源文件及其 manifest 保持不变。`native_portability_revision1.patch` 是准备逻辑生成的可审阅差异，不需要服务器手动应用。
 - 用户提供的 `../vllm-ascend-0.30.0`，以本地文件内容为准；该目录没有 `.git` 元数据，不能推断它就是官方 tag 的无修改 checkout。
@@ -12,5 +13,6 @@
 - 更新：用户于 2026-11-19 确认 Docker 安装的 CANN 为 **9.2.1**；汇总保存在 `server_feedback_2026-11-19.json`，原始 preflight/事件 trace 尚未收到。上述 9.1.0 devkit 仅为历史参考。
 - 新 Runtime 参考目录：`../runtime-v9.2.1/runtime-9.2.0`（从项目根目录定位到工作区兄弟目录），组件版本为 9.2.0；核对了 `acl_rt.h` 中异步 copy 和 event 完成接口。它不覆盖容器已确认的完整 CANN 9.2.1。
 - 补充的 upstream vLLM 源码固定到 [v0.30.0](https://github.com/vllm-project/vllm/tree/v0.30.0)。本目录保留必要 Python 文件及 Apache-2.0 LICENSE，文件头原样保留。它们用于接口审计及无 NPU 的原始协议测试，不是完整可安装的 vLLM。
+- 0.4.0 补充固定 `vllm/v1/engine/__init__.py`、`vllm/plugins/__init__.py` 与 `vllm/v1/metrics/stats.py`，审计 general plugin、渲染后请求、engine_index 和 PrefillStats 契约。下载 URL 与 SHA256 见 manifest；R2 的 selector/completion/abort CPU 对照执行此前固定的 core_client.py 原函数体。
 
 `source_manifest.json` 记录路径、SHA256 和补充源码下载 URL。固定上游源码只作为开发证据；目标机器若安装了相同版本号的不同补丁，应以 preflight 的源码记录和真实事件决定适配。

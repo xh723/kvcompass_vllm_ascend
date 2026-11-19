@@ -222,10 +222,29 @@
     {
       "path": "KVCompass_vllm_ascend/evidence/native_portability_revision1.patch",
       "sha256": "d745cd8615edf9255d4c3d00c55e2e6c2e6cd36dcf82d6fa9c1265b1a9cbe7d0"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/v1/engine/__init__.py",
+      "sha256": "4e59828787634123026a6b424f48c21d691913dd338b59dd13f25fa260f2284b",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/v1/engine/__init__.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/plugins/__init__.py",
+      "sha256": "fb6e6ee432c5a4ae207aaffe4b546aca9381f56ee8498b0a3e0d9af2d289d023",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/plugins/__init__.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/upstream_vllm_v0_30_0/vllm/v1/metrics/stats.py",
+      "sha256": "af1983ddc32fa4d3284e72212c6525daf961dd84429023a02d612b68b3112cf3",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/v1/metrics/stats.py"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/server_feedback_v031_2026-11-19.json",
+      "sha256": "f4f04f8e234e65fdb73b4fdcfcde66bcd2df63a02ff858c310c309411a9420c2"
     }
   ],
   "author_git_head": "dd2bf779b66dc850fb8db65d978e3bf54a81184e",
-  "verified_at_utc": "2026-11-19T12:58:29.936684+00:00",
+  "verified_at_utc": "2026-11-19T13:30:38.270122+00:00",
   "note": "Hashes identify audited source files, not installed NPU runtime versions.",
   "deployment_cann": {
     "version": "9.2.1",
