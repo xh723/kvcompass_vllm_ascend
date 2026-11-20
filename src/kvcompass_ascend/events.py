@@ -56,20 +56,36 @@ class RankEvidence:
 
 
 class Discovery:
-    def __init__(self, cfg, index):
+    def __init__(self, cfg, index, *, on_invalidate=None):
         self.cfg = cfg
         self.index = index
         self.ranks = [RankEvidence() for _ in range(cfg.workers)]
         self.counters = Counter()
         self.observed_groups: dict[int, dict] = {}
         self.depth_holders: Counter[int] = Counter()
+        self.on_invalidate = on_invalidate
+        self.invalidations = [Counter() for _ in range(cfg.workers)]
+        self.last_invalidations = [None] * cfg.workers
 
     def clear_rank(self, rank: int, reason: str = "clear") -> None:
-        for key in self.ranks[rank].published:
+        state = self.ranks[rank]
+        detail = {
+            "rank": rank,
+            "reason": reason,
+            "time": time.time(),
+            "forgotten_prefixes": len(state.published),
+            "forgotten_nodes": len(state.nodes),
+            "last_sync_age_s": max(0, time.monotonic() - state.last_sync) if state.last_sync else None,
+        }
+        for key in state.published:
             self.index.set(key, rank, NONE)
-            self._remove_depth(self.ranks[rank].key_depths[key])
+            self._remove_depth(state.key_depths[key])
         self.ranks[rank] = RankEvidence()
         self.counters[reason] += 1
+        self.invalidations[rank][reason] += 1
+        self.last_invalidations[rank] = detail
+        if self.on_invalidate is not None:
+            self.on_invalidate(detail)
 
     def heartbeat(self, rank: int) -> None:
         self.ranks[rank].last_sync = time.monotonic()
@@ -90,7 +106,11 @@ class Discovery:
     def expire(self) -> None:
         now = time.monotonic()
         for rank, state in enumerate(self.ranks):
-            if now - state.reset_at > self.cfg.metadata_ttl_s:
+            # Ordered events/replay END verify that the stream has no unobserved
+            # removals. Age alone is not evidence of tensor eviction. Reclaim an
+            # inactive view, while capacity, disconnect and gap invalidations
+            # continue to bound memory and fail closed independently.
+            if now - max(state.reset_at, state.last_sync) > self.cfg.metadata_ttl_s:
                 self.clear_rank(rank, "metadata_ttl_clear")
 
     def apply(self, rank: int, event: dict) -> None:
@@ -283,7 +303,10 @@ class Discovery:
         }
 
     def snapshot(self) -> dict:
+        now = time.monotonic()
         return {
+            "metadata_expiration": "verified_stream_inactivity",
+            "metadata_ttl_s": self.cfg.metadata_ttl_s,
             "cut_mode": self.cfg.cut_mode,
             "configured_cuts": self.cfg.cuts,
             "indexed_depths": sorted(self.depth_holders),
@@ -296,6 +319,11 @@ class Discovery:
                     "nodes": len(s.nodes),
                     "prefixes": len(s.published),
                     "unknown_groups": sorted(s.unknown_groups),
+                    "last_sync_age_s": max(0, now - s.last_sync) if s.last_sync else None,
+                    "metadata_lease_age_s": max(0, now - max(s.reset_at, s.last_sync)),
+                    "time_since_reset_s": max(0, now - s.reset_at),
+                    "invalidations": dict(self.invalidations[r]),
+                    "last_invalidation": self.last_invalidations[r],
                     **self.explain_rank(r),
                 }
                 for r, s in enumerate(self.ranks)

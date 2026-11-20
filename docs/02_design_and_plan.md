@@ -77,7 +77,7 @@ beta 校准脚本用空闲时冷请求的 TTFT 对长度做线性拟合。queue/
 
 0.3.0 的服务器编译已经通过，但首次 insert 因 Ludo 的 char(-1) 在 ARM 上变成 255 而 SIGSEGV。0.3.1 在独立准备副本修复 Ludo 槽位哨兵与 Othello 负 status/left 运算，强制重编译并要求 first-insert smoke；完整说明和新命令见 [修复手册](08_native_portability_and_inprocess_plan.md)。
 
-根据用户新增实施方案，生产主路径转向 **2411 API 进程内、渲染后、EngineCore 派发前**。R2/R3、native API 和真实观测断流已由服务器报告通过，首轮公平 pilot 无净收益。0.6.1 优先测真实缓存价值和空间差异，并降低 identity 开销；负载估计校准先于 CPU tier / 迁移扩展。已有 2410 保留为可运行基线和诊断工具。详见 [最新手册](12_locality_oracle_and_pilot_analysis.md)。
+根据用户新增实施方案，生产主路径转向 **2411 API 进程内、渲染后、EngineCore 派发前**。R2/R3、native API、真实观测断流和 32K 热冷配对已由服务器报告通过；首轮公平 pilot 无净收益。0.6.2 先修复健康流定时遗忘目录，再校准空间差异和负载估计；CPU tier / 迁移暂不优先扩展。已有 2410 保留为可运行基线和诊断工具。详见 [最新手册](13_visibility_lease_and_investment_plan.md)。
 
 ## 6. 阶段与验收
 

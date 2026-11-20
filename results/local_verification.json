@@ -1,6 +1,6 @@
 {
-  "version": "0.6.1",
-  "verified_at_utc": "2026-11-20T06:30:07.378403+00:00",
+  "version": "0.6.2",
+  "verified_at_utc": "2026-11-20T06:59:36.996567+00:00",
   "environment": {
     "os": "Windows",
     "architecture": "AMD64",
@@ -11,23 +11,23 @@
   },
   "result": "passed_local_cpu_verification",
   "pytest": {
-    "passed": 161,
+    "passed": 179,
     "failed": 0,
     "skipped": 0,
-    "elapsed_s": 2.917,
+    "elapsed_s": 3.457,
     "junit": "results/local_pytest.xml"
   },
   "static": {
     "ruff": "passed",
-    "format": "52 Python files formatted",
-    "ast_python_files": 52,
+    "format": "54 Python files formatted",
+    "ast_python_files": 54,
     "bash_syntax": "serve_backend.sh, serve_shadow.sh and serve_active.sh passed Git Bash -n",
-    "markdown_links": "35 local links passed",
+    "markdown_links": "37 local links passed",
     "version_consistent": true,
     "launch_argument_audit": "A0/A1/A2/A3 mode, event observation flags and DP4/TP2 checked with a fake CLI under Git Bash; no engine execution"
   },
   "sources": {
-    "sha256_records_verified": 57,
+    "sha256_records_verified": 58,
     "bundled_native_upstream_files_verified": 18,
     "author_git_head": "dd2bf779b66dc850fb8db65d978e3bf54a81184e",
     "author_checkout_clean": true,
@@ -39,10 +39,13 @@
     "cann": "9.2.1",
     "R1": "accepted; native nonmember false-hit rate 0.0556 retained",
     "R2": "accepted; 18/18, dispatch/finish 16, real cached=7680 and drain",
-    "latest_record": "evidence/server_feedback_v060_2026-11-20.json",
+    "latest_record": "evidence/server_feedback_v061_2026-11-20.json",
     "R3": "accepted from user report; 23/23, busy holder, first-token release and drain",
     "native_api_and_faults": "v0.6.0 accepted from user report; 23/23 and 9/9",
-    "fair_pilot": "one seed, 1000 requests per arm; no net gain; not capacity or multi-seed efficacy evidence"
+    "fair_pilot": "one seed, 1000 requests per arm; no net gain; not capacity or multi-seed efficacy evidence",
+    "locality_probe": "v0.6.1 tool / v0.6.0 backend; 12/12; actual hot 32640 vs cold 0",
+    "replication_attribution": "not supported by rising zero directory claims; TTL defect confirmed in local source/regression",
+    "metadata_lease_fix_on_server": "pending"
   },
   "protocol": {
     "original_msgspec_and_zmq_publisher": true,
@@ -75,13 +78,19 @@
     "slo_goodput_and_paired_seed_comparison": true,
     "v061_cpu_cases": 15,
     "identity_fast_path": "already-rendered token IDs only; bit-compatible",
-    "cache_locality_probe": "mock HTTP protocol validation locally; NPU timing pending"
+    "cache_locality_probe": "v0.6.1 real server probe accepted from user summary",
+    "v062_cpu_cases": 18,
+    "metadata_expiration": "verified_stream_inactivity",
+    "invalidation_journal": true,
+    "backend_visibility_reconciliation": true,
+    "lease_verification": "virtual-clock and real ZMQ replay locally; not an NPU soak test"
   },
   "not_executed": [
-    "v0.6.1 plugin and identity fast path on Ascend",
-    "Hot/cold paired inference and actual TTFT on the server",
-    "Representative real-traffic exact-shadow locality observation",
-    "Multi-seed capacity-knee performance or causal load-model/lambda/belief benefits",
+    "v0.6.2 metadata lease and retained active cache reuse across TTL on Ascend",
+    "API identity fast path on Ascend (user backend still v0.6.0)",
+    "Old A3 raw-log visibility audit and counter deltas on server",
+    "Representative real-traffic shadow locality after visibility fix",
+    "Multi-seed capacity-knee benefits or causal load-model/lambda/belief gains",
     "CPU KV offload or tensor migration"
   ],
   "local_identity_microbenchmark": "results/local_identity_v061.json; Windows AMD64, not ARM or TTFT"

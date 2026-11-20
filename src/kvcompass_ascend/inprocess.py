@@ -74,7 +74,9 @@ class InProcessRuntime:
         self.disable_file = Path(disable_file).resolve() if disable_file else None
         self.active_disabled_by_file = bool(self.disable_file and self.disable_file.is_file())
         self.cfg = cfg
-        self.discovery = Discovery(cfg, make_index(cfg))
+        self.discovery = Discovery(
+            cfg, make_index(cfg), on_invalidate=lambda detail: self.emit("discovery_invalidation", **detail)
+        )
         self.policy = RouterPolicy(cfg, self.discovery)
         self.policy.profile_enabled = True
         self.policy.trusted_token_ids = True

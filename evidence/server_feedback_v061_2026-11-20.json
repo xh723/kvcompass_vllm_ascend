@@ -1,0 +1,57 @@
+{
+  "source": "User-reported server summaries; raw probe/profile/benchmark artifacts remain on server",
+  "received_date_local": "2026-11-20",
+  "probe_tool_version": "0.6.1",
+  "inference_backend_version": "0.6.0",
+  "backend_state": "2411 A3 exact active; not restarted; API identity optimization not yet measured",
+  "locality_probe": {
+    "path": "results/cache_locality_32k_R2_R0_v061.json",
+    "passed": true,
+    "valid_pairs": 12,
+    "total_pairs": 12,
+    "prefix_tokens": 32768,
+    "hot_rank": 2,
+    "cold_rank": 0,
+    "hot_cached_tokens_all_pairs": 32640,
+    "cold_cached_tokens_all_pairs": 0,
+    "hot_ttft_p50_ms": 332,
+    "hot_ttft_mean_ms": 303,
+    "cold_ttft_p50_ms": 3091,
+    "cold_ttft_mean_ms": 3095,
+    "paired_saved_p50_ms": 2803,
+    "paired_saved_min_ms": 2710,
+    "paired_saved_max_ms": 2885,
+    "reported_hot_cold_ratio": 0.098
+  },
+  "old_a3_directory_profile": {
+    "path": "results/locality_profile_v061.json",
+    "eligible_decisions": 993,
+    "legacy_partial_hot_some_cold": 525,
+    "legacy_all_cold": 468,
+    "max_minus_min_claim_p50_tokens": 7680,
+    "max_minus_min_claim_p95_tokens": 7680,
+    "quarter_partial_fraction_approx": [0.911, 0.754, 0.335, 0.116],
+    "quarter_all_cold_counts": [22, 61, 165, 220],
+    "queue_estimate_p99_ms_per_rank": [38, 576, 573, 570]
+  },
+  "old_pilot_additional_metrics": {
+    "A0": {"completion_tokens_s": 124.5, "client_queue_p99_ms": 2.12, "goodput_req_s": 1.945, "failures": 0},
+    "A3": {"completion_tokens_s": 124.4, "client_queue_p99_ms": 2.13, "goodput_req_s": 1.941, "failures": 0},
+    "A4": {"completion_tokens_s": 124.4, "client_queue_p99_ms": 2.08, "goodput_req_s": 1.941, "failures": 0}
+  },
+  "agent_review": {
+    "verified_from_arithmetic": [
+      "525+468=993; no positive-all-rank category is reported in this population",
+      "0.098 is the mean TTFT ratio; the median ratio is about 0.107",
+      "Approximate mean output per completion is 64 tokens across arms"
+    ],
+    "source_confirmed_defect": "Before 0.6.2 Discovery.expire clears rank metadata at reset_at+metadata_ttl_s regardless of continuous verified stream heartbeats",
+    "not_established": [
+      "Declining partial-hot with rising zero-claim counts does not establish replication to all ranks",
+      "Whether and how much the TTL defect explains this trial requires old summary counter deltas and dispatch/finish reconciliation",
+      "Claimed queue estimates are not measured waiting times and do not uniquely single out rank 3",
+      "Cold cache usage zero does not by itself exclude all kinds of background interference",
+      "The idle hot/cold experiment does not establish net routing benefit under representative load"
+    ]
+  }
+}

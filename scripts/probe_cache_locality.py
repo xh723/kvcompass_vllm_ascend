@@ -31,7 +31,7 @@ def complete(client, args, tokens, rank, name, records):
         with client.stream(
             "POST",
             "/v1/completions",
-            headers={"X-data-parallel-rank": str(rank)},
+            headers={} if rank is None else {"X-data-parallel-rank": str(rank)},
             json={
                 "model": args.model,
                 "prompt": tokens,

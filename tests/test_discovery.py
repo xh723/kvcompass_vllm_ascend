@@ -101,6 +101,7 @@ def test_stale_event_stream_and_ttl(discovery, cfg):
     discovery.ranks[0].last_sync = time.monotonic() - cfg.event_ttl_s - 1
     assert RouterPolicy(cfg, discovery).lookup([1, 2, 3, 4, 9])[0] == [0, 0]
     discovery.ranks[0].reset_at -= cfg.metadata_ttl_s + 1
+    discovery.ranks[0].last_sync = time.monotonic() - cfg.metadata_ttl_s - 1
     discovery.expire()
     assert cached(discovery, cfg) == 0
 

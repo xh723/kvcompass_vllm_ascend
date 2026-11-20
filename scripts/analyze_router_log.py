@@ -111,6 +111,19 @@ def analyze_inprocess(rows):
         "selected_reuse_claims_with_feedback": len(claims),
         "selected_reuse_shortfalls": sum(actual < claim for claim, actual in claims),
         "cache_locality": locality_profile(dispatches),
+        "backend_visibility": reconcile_visibility(dispatches, finished),
+        "discovery_invalidations": {
+            "events": sum(r.get("type") == "discovery_invalidation" for r in rows),
+            "by_reason": dict(
+                Counter(r["reason"] for r in rows if r.get("type") == "discovery_invalidation")
+            ),
+            "forgotten_prefixes": sum(
+                r.get("forgotten_prefixes", 0) for r in rows if r.get("type") == "discovery_invalidation"
+            ),
+            "scope": (
+                "Pre-0.6.2 journals do not emit invalidation events; zero events is not proof of no clears"
+            ),
+        },
         "shortfall_note": (
             "Includes event staleness and backend reuse constraints; "
             "not a structural nonmember false-hit rate"
@@ -154,6 +167,15 @@ def locality_profile(dispatches):
         return {
             "requests": n,
             "categories": dict(counts),
+            "visibility_categories": {
+                name: counts[legacy]
+                for legacy, name in (
+                    ("all_cold", "no_visible_reuse"),
+                    ("partial_hot_some_cold", "partial_visible_reuse_some_zero"),
+                    ("all_positive_equal", "all_visible_equal_positive"),
+                    ("all_positive_unequal", "all_visible_unequal_positive"),
+                )
+            },
             "partial_hot_some_cold_fraction": counts["partial_hot_some_cold"] / n if n else None,
             "unequal_visible_reuse_fraction": sum(v > 0 for v in gaps) / n if n else None,
             "max_minus_min_cached_tokens": distribution(gaps),
@@ -174,7 +196,76 @@ def locality_profile(dispatches):
         "scope": (
             "Request-weighted visible index claims, excluding explicit/bypass/fallback requests; "
             "not verified cached tokens on unchosen ranks. Native claims may include false hits. "
+            "Legacy all_cold means zero index claims, not physical cache absence. Falling partial_hot "
+            "with rising all_cold is not evidence of replication to all ranks. "
             "Use fresh exact shadow on real traffic to estimate opportunity without changing native dispatch."
+        ),
+    }
+
+
+def reconcile_visibility(dispatches, finished):
+    by_id = {}
+    for row in finished:
+        by_id.setdefault((row.get("pid"), row["request_id"]), []).append(row)
+    samples = []
+    eligible = 0
+    for row in dispatches:
+        decision = row.get("decision")
+        if not decision or row.get("fallback_reason") or row.get("bypass"):
+            continue
+        eligible += 1
+        endings = by_id.get((row.get("pid"), row["request_id"]), [])
+        if len(endings) != 1:
+            continue
+        finish = endings[0]
+        rank = row["dispatch_rank"]
+        matches = decision.get("matches", [])
+        if (
+            finish.get("abort_requested")
+            or finish.get("engine_error")
+            or finish.get("engine_index") != rank
+            or not 0 <= rank < len(matches)
+            or type(finish.get("actual_cached_tokens")) is not int
+        ):
+            continue
+        samples.append((matches[rank], finish["actual_cached_tokens"], max(matches) == 0))
+    zero = [(claim, actual, empty) for claim, actual, empty in samples if claim == 0]
+    no_visible = [actual for _, actual, empty in samples if empty]
+    return {
+        "eligible_decisions": eligible,
+        "paired_backend_feedback": len(samples),
+        "unusable_or_missing_feedback": eligible - len(samples),
+        "selected_zero_claim_requests": len(zero),
+        "selected_zero_claim_with_actual_hit": sum(actual > 0 for _, actual, _ in zero),
+        "selected_zero_claim_actual_hit_tokens": sum(actual for _, actual, _ in zero),
+        "no_visible_reuse_requests": len(no_visible),
+        "no_visible_reuse_with_actual_hit": sum(actual > 0 for actual in no_visible),
+        "no_visible_reuse_actual_hit_fraction": (
+            sum(actual > 0 for actual in no_visible) / len(no_visible) if no_visible else None
+        ),
+        "actual_minus_selected_claim_tokens": distribution([actual - claim for claim, actual, _ in samples]),
+        "scope": (
+            "Actual cached tokens verify only the dispatched rank. Zero claims with positive actual cache "
+            "show discovery under-visibility; causes can include forgotten metadata, unobserved endpoints "
+            "or legitimate discovery coverage limits. This alone does not identify the cause."
+        ),
+    }
+
+
+def benchmark_discovery_delta(summary):
+    before, after = (summary.get(k) or {} for k in ("router_status_before", "router_status_after"))
+    if not before or not after or before.get("pid") != after.get("pid"):
+        raise ValueError("benchmark summary needs before/after status from the same API process")
+    a, b = (status.get("discovery", {}).get("counters", {}) for status in (before, after))
+    delta = {name: b.get(name, 0) - a.get(name, 0) for name in sorted(set(a) | set(b))}
+    if any(count < 0 for count in delta.values()):
+        raise ValueError("discovery counters reset within benchmark interval")
+    return {
+        "pid": before.get("pid"),
+        "elapsed_s": summary.get("elapsed_s"),
+        "counter_delta": delta,
+        "scope": (
+            "Before/after cumulative counters, including pre-0.6.2 invalidations; no per-clear timestamps"
         ),
     }
 
@@ -184,6 +275,7 @@ def main():
     parser.add_argument("--log", required=True)
     parser.add_argument("--output", default="results/router_profile.json")
     parser.add_argument("--pid", type=int, help="Limit analysis to one API process")
+    parser.add_argument("--benchmark-summary", help="Read discovery counter deltas from this trial's summary")
     args = parser.parse_args()
     rows = []
     malformed = 0
@@ -198,6 +290,12 @@ def main():
     if args.pid is not None:
         rows = [r for r in rows if r.get("pid") == args.pid]
     result = {**analyze(rows), "non_json_lines": malformed}
+    if args.benchmark_summary:
+        result["benchmark_discovery"] = benchmark_discovery_delta(
+            json.loads(Path(args.benchmark_summary).read_text(encoding="utf-8"))
+        )
+        if result.get("pids") and result["pids"] != [result["benchmark_discovery"]["pid"]]:
+            raise ValueError("select the benchmark's API --pid; journal and summary process differ")
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

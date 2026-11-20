@@ -1,6 +1,6 @@
 {
-  "version": "0.6.1",
-  "verified_at_utc": "2026-11-20T06:30:07.378403+00:00",
+  "version": "0.6.2",
+  "verified_at_utc": "2026-11-20T06:59:36.996567+00:00",
   "scope": "Windows CPU/static verification; pinned native method bodies with lightweight client/request fixtures, no installed vLLM or NPU execution",
   "source": "evidence/upstream_vllm_v0_30_0/vllm/v1/engine/core_client.py",
   "methods": {
@@ -23,7 +23,7 @@
   "plugin_entrypoint_target": "kvcompass_ascend.vllm_plugin:register",
   "entrypoint_target_resolved": true,
   "off_imports_no_vllm": true,
-  "active_config_derived": "tmp/dp4_tp2_active_v061.json",
+  "active_config_derived": "tmp/dp4_tp2_active_v062.json",
   "active_config_sha256": "4b594d71e15c17bc68b23949180d9d934249013864c0b15c5b28fc9906f9b826",
   "derived_config_note": "Derived locally from reported calibrated config; not a digest claim for server files",
   "delivered_modes": [
@@ -64,5 +64,15 @@
     "Fresh-document balanced paired experiment retains cold contamination, failures and missing DONE",
     "Exact opportunity classification, time segments and fallback exclusion"
   ],
-  "server_v061_identity_and_locality_probe": "pending"
+  "server_v061_identity_and_locality_probe": "12/12 locality accepted from user report on v0.6.0 backend; API identity not yet loaded",
+  "v062_cpu_cases": 18,
+  "v062_coverage": [
+    "Virtual monotonic clock across ten metadata TTL intervals with continuous verified heartbeats",
+    "Real pinned ZMQ publisher END-only replay renews an aged view without new admissions",
+    "Inactivity still gates freshness and reclaims claims; no holder invented on recovery",
+    "Capacity and unsupported-group guards retained; per-rank invalidation evidence emitted",
+    "Old dispatch/finish under-visibility reconciliation and benchmark counter deltas",
+    "Full lease smoke HTTP/journal protocol with virtual idle clock and corrupted-evidence rejection"
+  ],
+  "server_v062_lease_and_identity": "pending"
 }

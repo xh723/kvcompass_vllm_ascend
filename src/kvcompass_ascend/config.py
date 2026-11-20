@@ -29,6 +29,7 @@ class Config:
     native_build_dir: str | None = None
     index_capacity: int = 65536
     max_nodes_per_rank: int = 131072
+    # Reclaim metadata after verified stream inactivity, not a periodic directory reset.
     metadata_ttl_s: float = 120.0
     event_ttl_s: float = 5.0
     metrics_period_s: float = 0.1
