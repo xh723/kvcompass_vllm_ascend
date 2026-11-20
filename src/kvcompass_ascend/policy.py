@@ -51,6 +51,7 @@ class RouterPolicy:
         self.metrics_error: str | None = "not yet scraped"
         self.belief = [1.0] * cfg.workers
         self.reservations: dict[str, tuple[int, float]] = {}
+        self.inflight_floor_ms = [0.0] * cfg.workers
         self.unhealthy_until = [0.0] * cfg.workers
         self.idle_since = [time.monotonic()] * cfg.workers
         self.rotation = 0
@@ -70,6 +71,7 @@ class RouterPolicy:
         reserved = [0.0] * self.cfg.workers
         for rank, cost in self.reservations.values():
             reserved[rank] += cost
+        reserved = [max(cost, self.inflight_floor_ms[r]) for r, cost in enumerate(reserved)]
         if not self.metrics_fresh():
             return reserved
         return [

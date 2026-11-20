@@ -1,4 +1,4 @@
-"""R2: observe rendered requests beside the native DP selector; never redirect them."""
+"""API-local shadow/active selection, with native dispatch and lifecycle ownership."""
 
 import asyncio
 import json
@@ -12,6 +12,7 @@ from pathlib import Path
 import httpx
 
 from . import __version__
+from .active import PhaseReservations, active_guard, measured_us, validate_options
 from .events import Discovery, EventSubscriber
 from .index import ExactIndex
 from .native_build import save_progress
@@ -20,8 +21,8 @@ from .policy import RouterPolicy
 LOG = logging.getLogger(__name__)
 
 
-def supported_request(request):
-    if getattr(request, "data_parallel_rank", None) is not None:
+def supported_request(request, *, ignore_explicit=False):
+    if not ignore_explicit and getattr(request, "data_parallel_rank", None) is not None:
         return "explicit_rank"
     for field in ("pooling_params", "lora_request", "cache_salt", "prompt_embeds", "prompt_is_token_ids"):
         if getattr(request, field, None) is not None:
@@ -38,18 +39,44 @@ def supported_request(request):
     return None if isinstance(tokens, list) and tokens else "prompt_token_ids"
 
 
-class ShadowRuntime:
+class InProcessRuntime:
     """All state is API-local. Pending records contain lengths, never token arrays."""
 
-    def __init__(self, cfg, journal, status_path, audit, *, max_pending=8192, journal_capacity=16384):
+    def __init__(
+        self,
+        cfg,
+        journal,
+        status_path,
+        audit,
+        *,
+        mode="shadow",
+        max_pending=8192,
+        journal_capacity=16384,
+        budget_ms=10.0,
+        max_prompt_tokens=262144,
+        max_query_cuts=64,
+        disable_file=None,
+    ):
         cfg.validate()
         if cfg.index_backend != "exact" or cfg.cpu_enabled or cfg.migration_enabled:
-            raise ValueError("R2 requires exact index, cpu_enabled=false and migration_enabled=false")
+            raise ValueError("R2/R3 requires exact index, cpu_enabled=false and migration_enabled=false")
         if cfg.policy != "kvcompass":
-            raise ValueError("R2 uses policy=kvcompass; ablations follow lifecycle acceptance")
+            raise ValueError("R2/R3 uses policy=kvcompass; ablations follow lifecycle acceptance")
+        if mode not in ("shadow", "active"):
+            raise ValueError("runtime mode must be shadow or active")
+        validate_options(budget_ms, max_prompt_tokens, max_query_cuts)
+        self.mode = mode
+        self.budget_ms, self.max_prompt_tokens, self.max_query_cuts = (
+            budget_ms,
+            max_prompt_tokens,
+            max_query_cuts,
+        )
+        self.disable_file = Path(disable_file).resolve() if disable_file else None
+        self.active_disabled_by_file = bool(self.disable_file and self.disable_file.is_file())
         self.cfg = cfg
         self.discovery = Discovery(cfg, ExactIndex(cfg.workers))
         self.policy = RouterPolicy(cfg, self.discovery)
+        self.phases = PhaseReservations(self.policy)
         self.journal, self.status_path = Path(journal), Path(status_path)
         self.audit = audit
         self.max_pending, self.journal_capacity = max_pending, journal_capacity
@@ -68,7 +95,7 @@ class ShadowRuntime:
         if len(self.rows) >= self.journal_capacity:
             self.counters["journal_dropped"] += 1
             return
-        self.rows.append({"type": kind, "mode": "shadow", "pid": os.getpid(), "time": time.time(), **fields})
+        self.rows.append({"type": kind, "mode": self.mode, "pid": os.getpid(), "time": time.time(), **fields})
 
     def start(self):
         loop = asyncio.get_running_loop()
@@ -99,13 +126,17 @@ class ShadowRuntime:
     async def _maintenance(self):
         while True:
             try:
+                self.poll_control()
                 self.discovery.expire()
                 now = time.monotonic()
                 for rid, record in list(self.pending.items()):
                     if now - record["started"] > self.cfg.request_timeout_s + 30:
                         self.pending.pop(rid)
+                        self.release(rid, "tracking_expired")
                         self.counters["tracking_expired"] += 1
                         self.emit("tracking_expired", request_id=rid)
+                        if self.mode == "active":
+                            self.error("tracking", RuntimeError("request tracking expired; active disabled"))
                 self.flush()
             except Exception as exc:
                 self.error("maintenance", exc)
@@ -123,30 +154,56 @@ class ShadowRuntime:
             or client.engine_ranks_managed != list(range(self.cfg.workers))
             or len(client.core_engines) != self.cfg.workers
         ):
-            raise ValueError("R2 supports one API client and fixed internal DP ranks 0..workers-1")
+            raise ValueError("R2/R3 supports one API client and fixed internal DP ranks 0..workers-1")
         start = time.perf_counter_ns()
         bypass = supported_request(request)
+        text_eligible = supported_request(request, ignore_explicit=True) is None
+        if self.mode == "active":
+            self.policy.inflight_floor_ms = [
+                max(0, client.engine_inflight[e]) * max(1.0, self.cfg.running_ms_per_request)
+                for e in client.core_engines
+            ]
         decision = None
-        if bypass is None:
+        gate = active_guard(self, client, request, bypass) if self.mode == "active" else bypass
+        if gate is None:
             decision = self.policy.decide(request.prompt_token_ids)
+        elapsed = measured_us(start)
+        override = None
+        if self.mode == "active" and gate is None:
+            if elapsed > self.budget_ms * 1000:
+                gate = "time_budget"
+            elif decision.reason != "kvcompass":
+                gate = decision.reason
+            elif type(decision.rank) is not int or not 0 <= decision.rank < self.cfg.workers:
+                raise ValueError("invalid active rank")
+            else:
+                override = decision.rank
         return {
             "request_id": request.request_id,
             "external_request_id": getattr(request, "external_req_id", None),
             "prompt_tokens": len(request.prompt_token_ids or []),
             "explicit_rank": request.data_parallel_rank,
             "bypass": bypass,
+            "text_eligible": text_eligible,
+            "fallback_reason": gate if self.mode == "active" else None,
+            "override_rank": override,
             "decision": decision,
-            "shadow_us": (time.perf_counter_ns() - start) / 1000,
+            "shadow_us": elapsed,
             "started": time.monotonic(),
             "actual_cached_tokens": None,
             "actual_local_cached_tokens": None,
             "first_token_seen": False,
             "abort_requested": False,
+            "engine_error": False,
         }
 
     def _native_counts(self, client):
         self.native_pending = len(client.reqs_in_flight)
         self.native_engine_inflight = [client.engine_inflight[e] for e in client.core_engines]
+        if self.mode == "active":
+            self.policy.inflight_floor_ms = [
+                max(0, n) * max(1.0, self.cfg.running_ms_per_request) for n in self.native_engine_inflight
+            ]
 
     def dispatched(self, client, request, chosen, record, native_us):
         self._native_counts(client)
@@ -156,7 +213,19 @@ class ShadowRuntime:
         rank = client.engine_ranks_managed[client.core_engines.index(chosen)]
         record.update(dispatch_rank=rank, native_selector_us=native_us)
         decision = record["decision"]
-        self.counters["bypass_" + record["bypass"] if record["bypass"] else "recommendations"] += 1
+        routing_mode = "active" if record["override_rank"] is not None else "native"
+        if self.mode == "active":
+            self.counters["active_selected" if routing_mode == "active" else "native_fallback"] += 1
+            if record["fallback_reason"]:
+                self.counters["fallback_" + record["fallback_reason"]] += 1
+            if record["override_rank"] is not None and rank != record["override_rank"]:
+                self.error("dispatch", RuntimeError("active rank differs from native registered engine"))
+        if decision is not None:
+            self.counters["recommendations"] += 1
+        elif record["bypass"]:
+            self.counters["bypass_" + record["bypass"]] += 1
+        else:
+            self.counters["no_recommendation"] += 1
         self.emit(
             "dispatch",
             request_id=record["request_id"],
@@ -164,6 +233,10 @@ class ShadowRuntime:
             prompt_tokens=record["prompt_tokens"],
             explicit_rank=record["explicit_rank"],
             bypass=record["bypass"],
+            routing_mode=routing_mode,
+            fallback_reason=record["fallback_reason"],
+            override_rank=record["override_rank"],
+            request_rank_restored=request.data_parallel_rank == record["explicit_rank"],
             dispatch_rank=rank,
             recommended_rank=decision.rank if decision else None,
             decision=decision.to_dict() if decision else None,
@@ -174,7 +247,11 @@ class ShadowRuntime:
             self.counters["tracking_overflow_or_duplicate"] += 1
             return
         self.pending[request.request_id] = record
-        # Shadow never reserves work on the recommended or the actual rank.
+        if self.mode == "active" and record["text_eligible"]:
+            # Fallbacks use cold work when no safe decision exists; explicit text also counts.
+            estimate = self.phases.reserve(request.request_id, rank, record["prompt_tokens"], decision)
+            self.counters["reservation_created"] += 1
+            self.emit("reserve", request_id=request.request_id, **estimate)
 
     def outputs(self, client, outputs):
         self._native_counts(client)  # Native completion handler has already run.
@@ -196,9 +273,15 @@ class ShadowRuntime:
                         record[target] = value
             if output.new_token_ids and not record["first_token_seen"]:
                 record["first_token_seen"] = True
+                phase = self.phases.first_token(output.request_id)
+                if phase:
+                    self.counters["prefill_released_on_first_token"] += 1
+                    self.emit("phase", request_id=output.request_id, **phase)
                 self.counters["first_tokens"] += 1
                 self.emit("first_token", request_id=output.request_id, engine_index=rank)
             if output.finish_reason is not None:
+                # Pinned v0.30.0 FinishReason.ERROR == 3. Aborts/errors are not cache misses.
+                record["engine_error"] = output.finish_reason == 3
                 finished.add(output.request_id)
         for rid in finished:
             record = self.pending.pop(rid, None)
@@ -206,8 +289,14 @@ class ShadowRuntime:
                 continue
             self._verify_rank(record, rank)
             self.counters["finished"] += 1
+            self.release(rid, "finish")
             decision = record["decision"]
-            if decision is not None and rank == record["dispatch_rank"]:
+            if (
+                decision is not None
+                and rank == record["dispatch_rank"]
+                and not record["abort_requested"]
+                and not record["engine_error"]
+            ):
                 actual_decision = replace(decision, rank=record["dispatch_rank"])
                 self.policy.finish(rid, actual_decision, record["actual_cached_tokens"])
             self.emit(
@@ -221,29 +310,34 @@ class ShadowRuntime:
                 actual_local_cached_tokens=record["actual_local_cached_tokens"],
                 first_token_seen=record["first_token_seen"],
                 abort_requested=record["abort_requested"],
+                engine_error=record["engine_error"],
             )
 
     def _verify_rank(self, record, rank):
         if rank != record["dispatch_rank"]:
             self.counters["actual_rank_mismatch"] += 1
+            if self.mode == "active":
+                self.error("output", RuntimeError("actual engine differs from dispatched rank"))
 
     def abort(self, request_ids):
         for rid in request_ids:
             if rid in self.pending:
                 self.pending[rid]["abort_requested"] = True
+                self.release(rid, "abort")
                 self.counters["abort_requests"] += 1
                 self.emit("abort", request_id=rid)
         # Only native finished_requests may decrement native inflight counters.
 
     def send_failed(self, request_id, exc):
         if self.pending.pop(request_id, None) is not None:
+            self.release(request_id, "send_failed")
             self.counters["send_failed"] += 1
             self.emit("send_failed", request_id=request_id, error=type(exc).__name__)
 
     def snapshot(self):
         return {
             "version": __version__,
-            "mode": "shadow",
+            "mode": self.mode,
             "pid": os.getpid(),
             "started_at": self.started_at,
             "updated_at": time.time(),
@@ -255,6 +349,16 @@ class ShadowRuntime:
             "native_pending_last_observed": self.native_pending,
             "native_engine_inflight_last_observed": self.native_engine_inflight,
             "shadow_reservations": len(self.policy.reservations),
+            "reservation_count": len(self.policy.reservations),
+            "phase_reservations": self.phases.snapshot(),
+            "native_inflight_floor_ms": self.policy.inflight_floor_ms,
+            "active_disabled_by_file": self.active_disabled_by_file,
+            "active_options": {
+                "budget_ms": self.budget_ms,
+                "max_prompt_tokens": self.max_prompt_tokens,
+                "max_query_cuts": self.max_query_cuts,
+                "disable_file": str(self.disable_file) if self.disable_file else None,
+            },
             "metrics_fresh": self.policy.metrics_fresh(),
             "metrics_error": self.policy.metrics_error,
             "belief": self.policy.belief,
@@ -273,8 +377,27 @@ class ShadowRuntime:
         save_progress(self.status_path, self.snapshot())
 
     def close(self):
+        if self.closed:
+            return
         self.closed = True
+        for rid in list(self.phases.entries):
+            self.release(rid, "close")
         for task in self.tasks:
             task.cancel()
         self.emit("close", pending_tracking=len(self.pending))
         self.flush()
+
+    def release(self, request_id, reason):
+        if self.phases.release(request_id) is not None:
+            self.counters["reservation_released"] += 1
+            self.emit("release", request_id=request_id, reason=reason)
+
+    def poll_control(self):
+        disabled = bool(self.disable_file and self.disable_file.is_file())
+        if disabled != self.active_disabled_by_file:
+            self.active_disabled_by_file = disabled
+            self.emit("control", active_disabled_by_file=disabled)
+
+
+# Preserve the R2 library import while using the same observer for both modes.
+ShadowRuntime = InProcessRuntime

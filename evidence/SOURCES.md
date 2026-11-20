@@ -14,5 +14,6 @@
 - 新 Runtime 参考目录：`../runtime-v9.2.1/runtime-9.2.0`（从项目根目录定位到工作区兄弟目录），组件版本为 9.2.0；核对了 `acl_rt.h` 中异步 copy 和 event 完成接口。它不覆盖容器已确认的完整 CANN 9.2.1。
 - 补充的 upstream vLLM 源码固定到 [v0.30.0](https://github.com/vllm-project/vllm/tree/v0.30.0)。本目录保留必要 Python 文件及 Apache-2.0 LICENSE，文件头原样保留。它们用于接口审计及无 NPU 的原始协议测试，不是完整可安装的 vLLM。
 - 0.4.0 补充固定 `vllm/v1/engine/__init__.py`、`vllm/plugins/__init__.py` 与 `vllm/v1/metrics/stats.py`，审计 general plugin、渲染后请求、engine_index 和 PrefillStats 契约。下载 URL 与 SHA256 见 manifest；R2 的 selector/completion/abort CPU 对照执行此前固定的 core_client.py 原函数体。
+- R2 服务器验收反馈：`server_feedback_v040_2026-11-20.json`，18/18 checks、真实 cached=7680、abort 与全计数结清由用户报告。仅收到配置/source SHA 前缀，未补造完整 digest。0.5.0 R3 继续使用相同固定三方法契约，没有下载或替换上游源码。
 
 `source_manifest.json` 记录路径、SHA256 和补充源码下载 URL。固定上游源码只作为开发证据；目标机器若安装了相同版本号的不同补丁，应以 preflight 的源码记录和真实事件决定适配。

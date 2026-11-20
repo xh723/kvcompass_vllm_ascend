@@ -1,6 +1,6 @@
 {
-  "version": "0.4.0",
-  "verified_at_utc": "2026-11-19T13:30:38.270122+00:00",
+  "version": "0.5.0",
+  "verified_at_utc": "2026-11-20T01:36:01.312766+00:00",
   "environment": {
     "os": "Windows",
     "architecture": "AMD64",
@@ -11,62 +11,65 @@
   },
   "result": "passed_local_cpu_verification",
   "pytest": {
-    "passed": 100,
+    "passed": 129,
     "failed": 0,
     "skipped": 0,
-    "elapsed_s": 1.569,
+    "elapsed_s": 1.868,
     "junit": "results/local_pytest.xml"
   },
   "static": {
     "ruff": "passed",
-    "format": "40 Python files formatted",
-    "bash_syntax": "serve_backend.sh and serve_shadow.sh passed",
-    "ast_python_files": 40,
-    "markdown_links": "26 local links passed",
+    "format": "43 Python files formatted",
+    "ast_python_files": 43,
+    "bash_syntax": "serve_backend.sh, serve_shadow.sh and serve_active.sh passed Git Bash -n",
+    "markdown_links": "29 local links passed",
     "version_consistent": true
   },
   "sources": {
-    "sha256_records_verified": 54,
+    "sha256_records_verified": 55,
     "bundled_native_upstream_files_verified": 18,
     "author_git_head": "dd2bf779b66dc850fb8db65d978e3bf54a81184e",
+    "author_checkout_clean": true,
     "manifest": "evidence/source_manifest.json",
     "native_manifest": "third_party/kvcompass/source_manifest.json"
   },
   "server_feedback": {
     "source": "user-reported summaries; not agent-executed tests",
-    "record": "evidence/server_feedback_v031_2026-11-19.json",
     "cann": "9.2.1",
-    "tested_version": "0.3.1",
-    "native_build_and_oracle": "passed on aarch64 with unsigned plain char",
-    "nonmember_false_hit_rate": 0.0556,
-    "native_replay_and_actual_apc": "passed; actual_cached_tokens=7680",
-    "R1": "accepted",
-    "R2": "implementation delivered; real server plugin/stream/abort acceptance pending"
+    "R1": "accepted; native nonmember false-hit rate 0.0556 retained",
+    "R2": "accepted; 18/18, dispatch/finish 16, real cached=7680 and drain",
+    "latest_record": "evidence/server_feedback_v040_2026-11-20.json",
+    "R3": "implementation delivered; real server acceptance pending"
   },
   "protocol": {
     "original_msgspec_and_zmq_publisher": true,
     "original_block_pool_event_functions": true,
     "real_zmq_tcp_replay_and_disconnect": true,
     "original_dp_selector_completion_abort_methods": true,
-    "native_adapter_regressions": "test doubles and source preparation only; no compiled C++ execution on development host"
+    "native_adapter_regressions": "test doubles and source preparation only; no compiled C++ execution locally"
   },
   "inprocess": {
     "contract_report": "results/local_inprocess_contract.json",
     "default_mode": "off",
     "delivered_modes": [
       "off",
-      "shadow"
+      "shadow",
+      "active"
     ],
-    "R2_index_backend": "exact",
-    "new_cpu_cases": 23,
+    "index_backend": "exact",
+    "r3_cpu_cases": 30,
     "no_shadow_reservations": true,
-    "active_delivered": false
+    "active_delivered": true,
+    "phase_reservations": true,
+    "native_inflight_floor": true,
+    "manual_disable_without_restart": true
   },
   "not_executed": [
-    "v0.4.0 on the Ascend server or actual vLLM plugin loading",
-    "real R2 HTTP stream cancellation and inflight drain",
-    "in-process active selection or phase-aware reservations (R3 pending)",
-    "fair identical-cache performance comparison or causal lambda/belief benefits",
+    "v0.5.0 on Ascend or installed vLLM plugin loading",
+    "real R3 HTTP active selection, busy holder, phase transitions, stream abort and manual disable",
+    "server event/metrics interruption and recovery",
+    "in-process native active A4",
+    "fair identical-cache performance comparison or causal lambda/belief gains",
     "CPU KV offload or tensor migration"
   ]
 }

@@ -1,4 +1,4 @@
-"""Opt-in vLLM general plugin. R2 installs observation hooks only; default is off."""
+"""Opt-in shadow/active plugin; original selector owns registration and exceptions."""
 
 import ast
 import functools
@@ -65,8 +65,24 @@ def install(cls, factory):
     def select(client, request):
         state = runtime(client)
         record = observe(state, "before_select", client, request) if state else None
+        override = record.get("override_rank") if record else None
+        original_rank = request.data_parallel_rank
+        if override is not None and (
+            original_rank is not None
+            or type(override) is not int
+            or not 0 <= override < len(client.core_engines)
+        ):
+            state.error("override", ValueError("invalid active override; native dispatch retained"))
+            override = None
+            record.update(override_rank=None, fallback_reason="invalid_override")
         started = time.perf_counter_ns()
-        chosen = original_select(client, request)  # Exactly once, with the original request unchanged.
+        try:
+            if override is not None:
+                request.data_parallel_rank = override
+            chosen = original_select(client, request)  # Exactly once, including exceptions.
+        finally:
+            if override is not None:
+                request.data_parallel_rank = original_rank
         elapsed = (time.perf_counter_ns() - started) / 1000
         if state:
             observe(state, "dispatched", client, request, chosen, record, elapsed)
@@ -118,22 +134,27 @@ def register():
     mode = os.environ.get("KVCOMPASS_INPROCESS_MODE", "off")
     if mode == "off":
         return
-    if mode != "shadow":
-        LOG.error("KVCOMPASS_SHADOW disabled: R2 accepts off/shadow only, received %r", mode)
+    if mode not in ("shadow", "active"):
+        LOG.error("KVCOMPASS disabled: accepts off/shadow/active, received %r", mode)
         return
     try:
         from vllm.v1.engine.core_client import DPLBAsyncMPClient
 
         def factory(client, audit):
             from .config import Config
-            from .inprocess import ShadowRuntime
+            from .inprocess import InProcessRuntime
 
             cfg = Config.load(os.environ["KVCOMPASS_INPROCESS_CONFIG"])
-            state = ShadowRuntime(
+            state = InProcessRuntime(
                 cfg,
-                os.environ.get("KVCOMPASS_INPROCESS_LOG", "logs/inprocess_shadow.jsonl"),
-                os.environ.get("KVCOMPASS_INPROCESS_STATUS", "logs/inprocess_shadow.status.json"),
+                os.environ.get("KVCOMPASS_INPROCESS_LOG", f"logs/inprocess_{mode}.jsonl"),
+                os.environ.get("KVCOMPASS_INPROCESS_STATUS", f"logs/inprocess_{mode}.status.json"),
                 audit,
+                mode=mode,
+                budget_ms=float(os.environ.get("KVCOMPASS_SELECTION_BUDGET_MS", "10")),
+                max_prompt_tokens=int(os.environ.get("KVCOMPASS_MAX_PROMPT_TOKENS", "262144")),
+                max_query_cuts=int(os.environ.get("KVCOMPASS_MAX_QUERY_CUTS", "64")),
+                disable_file=os.environ.get("KVCOMPASS_ACTIVE_DISABLE_FILE", "logs/active.disable"),
             )
             state.start()
             return state

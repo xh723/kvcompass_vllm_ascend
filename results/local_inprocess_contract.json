@@ -1,7 +1,7 @@
 {
-  "version": "0.4.0",
-  "verified_at_utc": "2026-11-19T13:30:38.270122+00:00",
-  "scope": "Windows CPU/static verification of pinned upstream methods and entrypoint target; no installed vLLM or Ascend server execution",
+  "version": "0.5.0",
+  "verified_at_utc": "2026-11-20T01:36:01.312766+00:00",
+  "scope": "Windows CPU/static verification; pinned native method bodies with lightweight client/request fixtures, no installed vLLM or NPU execution",
   "source": "evidence/upstream_vllm_v0_30_0/vllm/v1/engine/core_client.py",
   "methods": {
     "get_core_engine_for_request": {
@@ -23,9 +23,25 @@
   "plugin_entrypoint_target": "kvcompass_ascend.vllm_plugin:register",
   "entrypoint_target_resolved": true,
   "off_imports_no_vllm": true,
-  "shadow_config_derived": "tmp/dp4_tp2_shadow_v040.json",
-  "shadow_config_sha256": "4b594d71e15c17bc68b23949180d9d934249013864c0b15c5b28fc9906f9b826",
-  "native_dispatch_state_comparison": "executed original selector/completion/abort methods with lightweight client/request fixtures; see tests/test_inprocess.py",
-  "new_r2_test_cases": 23,
-  "server_r2_smoke": "not executed; pending server feedback"
+  "active_config_derived": "tmp/dp4_tp2_active_v050.json",
+  "active_config_sha256": "4b594d71e15c17bc68b23949180d9d934249013864c0b15c5b28fc9906f9b826",
+  "derived_config_note": "Derived locally from reported calibrated config; not a digest claim for server files",
+  "delivered_modes": [
+    "off",
+    "shadow",
+    "active"
+  ],
+  "active_index": "exact",
+  "r3_test_file": "tests/test_active.py",
+  "r3_cpu_cases": 30,
+  "r3_coverage": [
+    "warm holder and busy holder",
+    "temporary rank restore and native single registration",
+    "first-real-token phase release",
+    "abort/finish/send error/cancellation idempotent cleanup",
+    "freshness, health, index, token/cut/time budget and manual gates",
+    "smoke evidence assessment rejects corrupted results"
+  ],
+  "server_r2_smoke": "accepted from user report; evidence/server_feedback_v040_2026-11-20.json",
+  "server_r3_smoke": "not executed; awaiting server feedback"
 }

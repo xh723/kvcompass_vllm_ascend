@@ -119,7 +119,7 @@ def test_installed_contract_matches_fixed_source():
     )
 
 
-@pytest.mark.parametrize("mode", ["off", "active", "typo"])
+@pytest.mark.parametrize("mode", ["off", "typo"])
 def test_plugin_default_off_and_unsupported_modes_do_not_import_vllm(monkeypatch, mode):
     import builtins
 
@@ -298,7 +298,7 @@ async def test_cancelled_native_send_preserves_cancellation_and_native_finished_
 
 def test_r2_rejects_native_config_and_smoke_does_not_pass_empty_evidence(cfg, tmp_path):
     cfg.index_backend = "native"
-    with pytest.raises(ValueError, match="R2 requires exact"):
+    with pytest.raises(ValueError, match="R2/R3 requires exact"):
         ShadowRuntime(cfg, tmp_path / "log", tmp_path / "status", {})
     spec = importlib.util.spec_from_file_location("smoke_inprocess", ROOT / "scripts/smoke_inprocess.py")
     module = importlib.util.module_from_spec(spec)

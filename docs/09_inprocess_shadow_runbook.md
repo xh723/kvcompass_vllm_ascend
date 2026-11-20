@@ -1,5 +1,7 @@
 # 0.4.0：R1 验收完成，进入 R2 单 API shadow
 
+> 后续状态：用户报告 R2 18/18 检查、16 dispatch/finish、真实 cached=7680、abort 和全部计数归零通过。当前版本 0.5.0 已交付 R3，下一步执行 [active 手册](10_inprocess_active_runbook.md)。以下保留 0.4.0 历史验收步骤与当时边界。
+
 ## 1. 当前决定
 
 0.3.1 的 ARM native 修复、随机 CP/DP oracle、真实事件回放和真实 cached=7680 已由服务器反馈通过，R1 结束；无需重复编译。结果保存为 `evidence/server_feedback_v031_2026-11-19.json`。未注册 key 的 556/10000=5.56% 误报原样保留，这是本次 keyless DP 的结构测量，不等于真实请求误路由率。之后 A3/A4 再比较请求误判、实际重算和总 RSS，不能仅用 DP snapshot bytes 宣称整个服务内存压缩比例。

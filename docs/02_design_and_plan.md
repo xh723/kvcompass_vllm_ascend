@@ -61,6 +61,8 @@ namespace 包含模型权重版本、TP、KV 配置和输入类别。对 token I
 
 ## 4. 负载路径
 
+0.5.0 的 API 内 active 使用阶段预留、原生 inflight 下界与 metrics 的最大值；首 token 后只保留 decode 占位，证据过期回原 selector。完整模型边界见 [R3 手册](10_inprocess_active_runbook.md)。下述 least-load 退化及完整输出预算预留是保留的 2410 代理实现，不应混作 active 的行为。
+
 后台每 100 ms 抓 `/metrics`，只接受有 `engine` label 且完整覆盖 0..3 的 running/waiting。缺 rank、聚合指标、超时、过期均不按 0 处理，KVCompass 退化为依据本路由器在途请求的 least-load。
 
 首版排队代价为 `max(waiting * queue_coeff + running * running_coeff, 本路由器在途预估工作)`。使用 max 降低同一请求被 telemetry 和 reservation 重复计费的程度，但它仍是近似模型；reservation 内含预估 prefill 与 decode 工作，不是精确的 scheduler queue。直接绕过 2410 的请求依靠 metrics 可见，建议实验流量统一经过路由器。
@@ -75,7 +77,7 @@ beta 校准脚本用空闲时冷请求的 TTFT 对长度做线性拟合。queue/
 
 0.3.0 的服务器编译已经通过，但首次 insert 因 Ludo 的 char(-1) 在 ARM 上变成 255 而 SIGSEGV。0.3.1 在独立准备副本修复 Ludo 槽位哨兵与 Othello 负 status/left 运算，强制重编译并要求 first-insert smoke；完整说明和新命令见 [修复手册](08_native_portability_and_inprocess_plan.md)。
 
-根据用户新增实施方案，生产主路径转向 **2411 API 进程内、渲染后、EngineCore 派发前**。0.4.0 已交付 exact shadow 插件及 CPU 回归，实际派发仍原生，实机待验收；active 和同路径 native 对照随后开发。已有 2410 保留为可运行基线和诊断工具。详见 [R2 手册](09_inprocess_shadow_runbook.md)。
+根据用户新增实施方案，生产主路径转向 **2411 API 进程内、渲染后、EngineCore 派发前**。R2 exact shadow 已由服务器报告 18/18 检查通过。0.5.0 交付 exact active、首 token 阶段预留、原生 inflight 负载下界和新鲜度/预算/人工关闭保护；R3 实机验收待执行，同路径 native 后续接入。已有 2410 保留为可运行基线和诊断工具。详见 [R3 手册](10_inprocess_active_runbook.md)。
 
 ## 6. 阶段与验收
 
@@ -90,4 +92,4 @@ beta 校准脚本用空闲时冷请求的 TTFT 对长度做线性拟合。queue/
 | M6 CPU 与副本 | tier 事件状态机、关闭状态的 prompt-shipping 扩展 | 实际 NPU↔CPU 完成事件、gamma、HBM 容量影响、TP2 一致性 | 非默认实验功能；真实 offload/迁移未完成 |
 | M7 研究扩展 | 实验设计和创新假设 | 实验支持假设、区分 paper 原有机制与新增机制 | 方案完成，结果待证据 |
 
-已完成 M1–M3、M5 主闭环和 M4 探索性测量；当前顺序是 API 内 exact shadow→active→A0–A4 公平主测→第二拓扑/独立 M6。细化退出条件见 R2 手册。发现 APC 本身不能真实命中时仍应停留在 M1 定位，不能靠路由器“显示命中”绕过此关。
+已完成 M1–M3、M5 主闭环和 M4 探索性测量；R2 已通过，当前顺序是 R3 exact active 验收→同路径 native→A0–A4 公平主测→第二拓扑/独立 M6。细化退出条件见 R3 手册。发现 APC 本身不能真实命中时仍应停留在 M1 定位，不能靠路由器“显示命中”绕过此关。
