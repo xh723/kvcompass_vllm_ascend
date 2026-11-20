@@ -84,7 +84,8 @@ class NativeIndex:
                 "native Ludo source missing; set original_root or use the bundled source checkout"
             )
         sys.path.insert(0, str(root / "realmachine"))
-        sys.path.insert(0, str(Path(cfg.native_build_dir or ".build/native").resolve()))
+        build_dir = Path(cfg.native_build_dir or ".build/native").resolve()
+        sys.path.insert(0, str(build_dir))
         authority = importlib.import_module("src.ludo.authority_table")
         dataplane = importlib.import_module("src.ludo.dataplane_table")
         if any(
@@ -98,6 +99,13 @@ class NativeIndex:
             )
         # Check before CP construction: the previous aarch64 binary can segfault on first insert.
         self.portability = binding_portability(authority._ext)
+        binding_path = Path(authority._ext.__file__).resolve()
+        if not binding_path.is_relative_to(build_dir):
+            raise RuntimeError("loaded native binding is outside native_build_dir; start a fresh API process")
+        self.binding = {
+            "path": str(binding_path),
+            "sha256": hashlib.sha256(binding_path.read_bytes()).hexdigest(),
+        }
         names = [str(i) for i in range(cfg.workers)]
         self.cp = authority.AuthorityLudoTable(names, expected_entries=cfg.index_capacity)
         self.workers = cfg.workers
@@ -169,6 +177,7 @@ class NativeIndex:
             "backend": self.name,
             "healthy": self.healthy,
             "portability": self.portability,
+            "binding": getattr(self, "binding", None),
             "error": self.error,
             "authority": self.cp.stats(),
             "dataplane": self.dp.stats(),

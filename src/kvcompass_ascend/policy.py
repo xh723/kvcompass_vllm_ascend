@@ -18,6 +18,7 @@ class Decision:
     capacity_price: float
     reason: str
     effective_belief: list[float]
+    timing_us: dict | None = None
 
     def to_dict(self):
         return asdict(self)
@@ -55,6 +56,8 @@ class RouterPolicy:
         self.unhealthy_until = [0.0] * cfg.workers
         self.idle_since = [time.monotonic()] * cfg.workers
         self.rotation = 0
+        self.profile_enabled = False
+        self.lookup_timing_us = {}
 
     def update_metrics(self, text: str) -> None:
         self.running, self.waiting = parse_load_metrics(text, self.cfg.workers)
@@ -84,12 +87,15 @@ class RouterPolicy:
         ]
 
     def lookup(self, tokens: list[int]) -> tuple[list[int], list[int]]:
+        started = time.perf_counter_ns() if self.profile_enabled else 0
         matches, tiers = [0] * self.cfg.workers, [NONE] * self.cfg.workers
         if not self.cfg.affinity_enabled:
             return matches, tiers
         # A generation request needs the final prompt position to produce logits.
         cuts = self.discovery.query_cuts(len(tokens))
-        for cut, key in prefix_keys(tokens, cuts, self.cfg.namespace).items():
+        keys = prefix_keys(tokens, cuts, self.cfg.namespace)
+        hashed = time.perf_counter_ns() if started else 0
+        for cut, key in keys.items():
             packed = self.discovery.index.lookup(key)
             for r in range(self.cfg.workers):
                 tier = (packed >> (2 * r)) & 3
@@ -98,9 +104,17 @@ class RouterPolicy:
                     # and checkpoint endpoint. Sparse Mamba checkpoints need not exist
                     # at all shallower cuts.
                     matches[r], tiers[r] = cut, tier
+        if started:
+            self.lookup_timing_us = {
+                "identity": (hashed - started) / 1000,
+                "index_and_holder_scan": (time.perf_counter_ns() - hashed) / 1000,
+                "query_cuts": len(keys),
+            }
         return matches, tiers
 
     def decide(self, tokens: list[int], allow_affinity: bool = True) -> Decision:
+        started = time.perf_counter_ns() if self.profile_enabled else 0
+        self.lookup_timing_us = {}
         if self.cfg.policy == "internal":
             zero = [0] * self.cfg.workers
             return Decision(
@@ -140,7 +154,20 @@ class RouterPolicy:
         start = self.rotation % self.cfg.workers
         self.rotation += 1
         rank = min(available, key=lambda r: (scores[r], (r - start) % self.cfg.workers))
-        return Decision(rank, matches, tiers, q, scores, lam, reason, beliefs)
+        timing = None
+        if started:
+            total = (time.perf_counter_ns() - started) / 1000
+            timing = {
+                **self.lookup_timing_us,
+                "total": total,
+                "queue_and_score": max(
+                    0,
+                    total
+                    - self.lookup_timing_us.get("identity", 0)
+                    - self.lookup_timing_us.get("index_and_holder_scan", 0),
+                ),
+            }
+        return Decision(rank, matches, tiers, q, scores, lam, reason, beliefs, timing)
 
     def reserve(self, request_id: str, decision: Decision, prompt_len: int, output_len: int) -> None:
         r = decision.rank

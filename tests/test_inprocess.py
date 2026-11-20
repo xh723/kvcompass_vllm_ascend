@@ -296,9 +296,10 @@ async def test_cancelled_native_send_preserves_cancellation_and_native_finished_
     assert not client.reqs_in_flight and not any(client.engine_inflight.values())
 
 
-def test_r2_rejects_native_config_and_smoke_does_not_pass_empty_evidence(cfg, tmp_path):
-    cfg.index_backend = "native"
-    with pytest.raises(ValueError, match="R2/R3 requires exact"):
+def test_runtime_rejects_unverified_tiers_and_smoke_does_not_pass_empty_evidence(cfg, tmp_path):
+    cfg.cpu_enabled = True
+    cfg.gamma_ms_per_token = 1
+    with pytest.raises(ValueError, match="cpu_enabled=false"):
         ShadowRuntime(cfg, tmp_path / "log", tmp_path / "status", {})
     spec = importlib.util.spec_from_file_location("smoke_inprocess", ROOT / "scripts/smoke_inprocess.py")
     module = importlib.util.module_from_spec(spec)

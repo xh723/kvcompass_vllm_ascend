@@ -14,7 +14,7 @@ import httpx
 from . import __version__
 from .active import PhaseReservations, active_guard, measured_us, validate_options
 from .events import Discovery, EventSubscriber
-from .index import ExactIndex
+from .index import make_index
 from .native_build import save_progress
 from .policy import RouterPolicy
 
@@ -58,10 +58,10 @@ class InProcessRuntime:
         disable_file=None,
     ):
         cfg.validate()
-        if cfg.index_backend != "exact" or cfg.cpu_enabled or cfg.migration_enabled:
-            raise ValueError("R2/R3 requires exact index, cpu_enabled=false and migration_enabled=false")
-        if cfg.policy != "kvcompass":
-            raise ValueError("R2/R3 uses policy=kvcompass; ablations follow lifecycle acceptance")
+        if cfg.cpu_enabled or cfg.migration_enabled:
+            raise ValueError("in-process requires cpu_enabled=false and migration_enabled=false")
+        if cfg.policy == "internal":
+            raise ValueError("use off/shadow for the native baseline; active requires a selection policy")
         if mode not in ("shadow", "active"):
             raise ValueError("runtime mode must be shadow or active")
         validate_options(budget_ms, max_prompt_tokens, max_query_cuts)
@@ -74,8 +74,9 @@ class InProcessRuntime:
         self.disable_file = Path(disable_file).resolve() if disable_file else None
         self.active_disabled_by_file = bool(self.disable_file and self.disable_file.is_file())
         self.cfg = cfg
-        self.discovery = Discovery(cfg, ExactIndex(cfg.workers))
+        self.discovery = Discovery(cfg, make_index(cfg))
         self.policy = RouterPolicy(cfg, self.discovery)
+        self.policy.profile_enabled = True
         self.phases = PhaseReservations(self.policy)
         self.journal, self.status_path = Path(journal), Path(status_path)
         self.audit = audit
@@ -172,7 +173,7 @@ class InProcessRuntime:
         if self.mode == "active" and gate is None:
             if elapsed > self.budget_ms * 1000:
                 gate = "time_budget"
-            elif decision.reason != "kvcompass":
+            elif decision.reason != self.cfg.policy:
                 gate = decision.reason
             elif type(decision.rank) is not int or not 0 <= decision.rank < self.cfg.workers:
                 raise ValueError("invalid active rank")
@@ -189,6 +190,12 @@ class InProcessRuntime:
             "override_rank": override,
             "decision": decision,
             "shadow_us": elapsed,
+            "timing_us": {
+                "eligibility_and_guards": max(0, elapsed - (decision.timing_us or {}).get("total", 0))
+                if decision
+                else elapsed,
+                **(decision.timing_us or {} if decision else {}),
+            },
             "started": time.monotonic(),
             "actual_cached_tokens": None,
             "actual_local_cached_tokens": None,
@@ -241,6 +248,7 @@ class InProcessRuntime:
             recommended_rank=decision.rank if decision else None,
             decision=decision.to_dict() if decision else None,
             shadow_us=record["shadow_us"],
+            timing_us=record["timing_us"],
             native_selector_us=native_us,
         )
         if len(self.pending) >= self.max_pending or request.request_id in self.pending:
@@ -344,6 +352,8 @@ class InProcessRuntime:
             "config_sha256": self.cfg.fingerprint(),
             "audit": self.audit,
             "index_backend": self.discovery.index.name,
+            "index": self.discovery.index.stats(),
+            "process": process_sample(),
             "counters": dict(self.counters),
             "pending_tracking": len(self.pending),
             "native_pending_last_observed": self.native_pending,
@@ -358,6 +368,13 @@ class InProcessRuntime:
                 "max_prompt_tokens": self.max_prompt_tokens,
                 "max_query_cuts": self.max_query_cuts,
                 "disable_file": str(self.disable_file) if self.disable_file else None,
+            },
+            "policy": self.cfg.policy,
+            "metrics_upstream": self.cfg.upstream,
+            "event_endpoints": {
+                "host": self.cfg.event_host,
+                "event_base_port": self.cfg.event_base_port,
+                "replay_base_port": self.cfg.replay_base_port,
             },
             "metrics_fresh": self.policy.metrics_fresh(),
             "metrics_error": self.policy.metrics_error,
@@ -401,3 +418,21 @@ class InProcessRuntime:
 
 # Preserve the R2 library import while using the same observer for both modes.
 ShadowRuntime = InProcessRuntime
+
+
+def process_sample():
+    """Background status only; API RSS includes vLLM and excludes its child processes."""
+    rss = peak = None
+    try:
+        import resource
+
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024  # Target Linux, KiB.
+        rss = int(Path("/proc/self/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (ImportError, OSError, ValueError, IndexError, AttributeError):
+        pass
+    return {
+        "cpu_s": time.process_time(),
+        "rss_bytes": rss,
+        "peak_rss_bytes": peak,
+        "scope": "API process, including vLLM; excludes EngineCore/NPU workers",
+    }

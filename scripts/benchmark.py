@@ -7,12 +7,92 @@ import json
 import math
 import random
 import time
+import uuid
 from collections import Counter
 from pathlib import Path
 
 import httpx
 
 from kvcompass_ascend.service import ResponseObserver
+
+
+class TimedObserver(ResponseObserver):
+    """SSE text-event intervals are transport observations, not per-token ITL."""
+
+    def __init__(self):
+        super().__init__()
+        self.text_times = []
+        self.saw_done, self.tail = False, b""
+
+    def feed(self, data):
+        self.saw_done |= b"data: [DONE]" in self.tail + data
+        self.tail = (self.tail + data)[-32:]
+        super().feed(data)
+
+    def object(self, obj):
+        super().object(obj)
+        if not isinstance(obj, dict):
+            return
+        for choice in obj.get("choices") or []:
+            delta = choice.get("delta") or choice.get("message") or {}
+            if choice.get("text") or any(delta.get(k) for k in ("content", "reasoning", "reasoning_content")):
+                self.text_times.append(time.perf_counter())
+                break
+
+
+def local_status(path):
+    try:
+        status = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("cannot read in-process --status-file") from exc
+    if time.time() - status.get("updated_at", 0) > 5 or status.get("closed"):
+        raise RuntimeError("in-process status is stale or closed")
+    return status
+
+
+def correlate(records, journal, pid):
+    import re
+
+    ids = {r["client_request_id"]: r for r in records}
+    seen, finished = Counter(), Counter()
+    for line in Path(journal).read_text(encoding="utf-8").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if event.get("pid") != pid:
+            continue
+        matches = set(re.findall(r"[0-9a-f]{32}", str(event.get("external_request_id")))) | set(
+            re.findall(r"[0-9a-f]{32}", str(event.get("request_id")))
+        )
+        for rid in matches & ids.keys():
+            row = ids[rid]
+            if event["type"] == "dispatch":
+                seen[rid] += 1
+                decision = event.get("decision") or {}
+                row.update(
+                    dp_rank=event["dispatch_rank"],
+                    routing_mode=event.get("routing_mode"),
+                    fallback_reason=event.get("fallback_reason"),
+                    selection_us=event.get("shadow_us"),
+                    selection_stages=event.get("timing_us"),
+                    capacity_price=decision.get("capacity_price"),
+                    effective_belief=decision.get("effective_belief"),
+                    claimed_cached_tokens=(decision.get("matches") or [0] * 16)[event["dispatch_rank"]],
+                )
+            elif event["type"] == "finish":
+                finished[rid] += 1
+                row.update(
+                    engine_index=event["engine_index"], engine_cached_tokens=event.get("actual_cached_tokens")
+                )
+    return {
+        "dispatch_coverage": sum(seen[rid] == 1 for rid in ids) / len(ids),
+        "finish_coverage": sum(finished[rid] == 1 for rid in ids) / len(ids),
+        "duplicates": sum(n > 1 for n in seen.values()) + sum(n > 1 for n in finished.values()),
+        "rank_mismatches": sum(
+            r.get("engine_index") != r.get("dp_rank") for r in records if "engine_index" in r
+        ),
+    }
 
 
 async def router_status(client):
@@ -37,7 +117,17 @@ def percentile(values, p):
 async def run(args):
     if args.rate <= 0 or args.concurrency <= 0:
         raise ValueError("rate/concurrency must be positive")
+    ttft_slo, e2e_slo = getattr(args, "slo_ttft_ms", None), getattr(args, "slo_e2e_ms", None)
+    if (ttft_slo is None) != (e2e_slo is None) or any(
+        not math.isfinite(v) or v <= 0 for v in (ttft_slo, e2e_slo) if v is not None
+    ):
+        raise ValueError("provide both positive finite --slo-ttft-ms and --slo-e2e-ms")
     workload = [json.loads(line) for line in Path(args.workload).read_text(encoding="utf-8").splitlines()]
+    if not workload:
+        raise ValueError("empty workload")
+    status_file, journal = getattr(args, "status_file", None), getattr(args, "journal", None)
+    if journal and not status_file:
+        raise ValueError("--journal requires --status-file for PID correlation")
     rng = random.Random(args.seed)
     semaphore = asyncio.Semaphore(args.concurrency)
     records = []
@@ -49,7 +139,9 @@ async def run(args):
         trust_env=False,
         limits=httpx.Limits(max_connections=args.concurrency),
     ) as client:
-        before = await router_status(client)
+        before = local_status(status_file) if status_file else await router_status(client)
+        if getattr(args, "expect_mode", None) and (not before or before.get("mode") != args.expect_mode):
+            raise RuntimeError("in-process mode does not match --expect-mode")
         if args.expect_policy and (not before or before.get("policy") != args.expect_policy):
             raise RuntimeError("router policy does not match --expect-policy")
         if args.expect_index and (not before or before.get("index_backend") != args.expect_index):
@@ -59,13 +151,24 @@ async def run(args):
 
             async def one(index, body, planned):
                 await asyncio.sleep(max(0, planned - time.perf_counter()))
-                observer = ResponseObserver()
-                row = {"request": index, "failed": True, "dp_rank": None, "ttft_ms": None}
+                observer = TimedObserver()
+                row = {
+                    "request": index,
+                    "failed": True,
+                    "dp_rank": None,
+                    "ttft_ms": None,
+                    "client_request_id": uuid.uuid4().hex,
+                }
                 try:
                     async with semaphore:
                         sent = time.perf_counter()
                         row["client_queue_ms"] = max(0, (sent - planned) * 1000)
-                        body = {**body, "stream": True, "stream_options": {"include_usage": True}}
+                        body = {
+                            **body,
+                            "stream": True,
+                            "stream_options": {"include_usage": True},
+                            "request_id": row["client_request_id"],
+                        }
                         endpoint = "/v1/chat/completions" if "messages" in body else "/v1/completions"
                         async with client.stream("POST", endpoint, json=body) as response:
                             row["status"] = response.status_code
@@ -87,11 +190,16 @@ async def run(args):
                             if observer.first_token_at is not None:
                                 row["ttft_ms"] = (observer.first_token_at - sent) * 1000
                                 row["arrival_ttft_ms"] = (observer.first_token_at - planned) * 1000
-                            row["failed"] = observer.first_token_at is None or observer.error
+                            row["failed"] = (
+                                observer.first_token_at is None or observer.error or not observer.saw_done
+                            )
                             if observer.error:
                                 row["error"] = "upstream_stream_error"
                             row["cached_tokens"] = observer.cached
                             row["usage"] = observer.usage
+                            row["text_event_gaps_ms"] = [
+                                (b - a) * 1000 for a, b in zip(observer.text_times, observer.text_times[1:])
+                            ]
                 except (httpx.HTTPError, ValueError) as exc:
                     row["error"] = type(exc).__name__
                 row["arrival_e2e_ms"] = (time.perf_counter() - planned) * 1000
@@ -109,13 +217,26 @@ async def run(args):
                 jobs.append(asyncio.create_task(one(index, body, planned)))
             await asyncio.gather(*jobs)
         elapsed = time.perf_counter() - start
-        after = await router_status(client)
+        if status_file:
+            ended = time.time()
+            deadline = time.monotonic() + 5
+            after = local_status(status_file)
+            while after["updated_at"] < ended and time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
+                after = local_status(status_file)
+            if after.get("pid") != before.get("pid") or after["updated_at"] < ended:
+                raise RuntimeError("in-process status did not flush or backend restarted during trial")
+        else:
+            after = await router_status(client)
+    correlation = correlate(records, journal, before["pid"]) if journal else None
+    if journal:
+        output.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
     good = [r for r in records if not r["failed"]]
     ttft = [r["ttft_ms"] for r in good if r["ttft_ms"] is not None]
     usage = [r["usage"] for r in good if r.get("usage")]
     cached = [r["cached_tokens"] for r in good if r.get("cached_tokens") is not None]
     summary = {
-        "schema_version": 2,
+        "schema_version": 3,
         "label": args.label,
         "workload_sha256": hashlib.sha256(Path(args.workload).read_bytes()).hexdigest(),
         "workload_prompt_types": dict(
@@ -152,7 +273,39 @@ async def run(args):
         "cache_feedback_coverage": len(cached) / len(good) if good else 0,
         "cached_tokens": sum(cached),
         "routed_requests_per_rank": dict(Counter(r["dp_rank"] for r in good)),
+        "journal_correlation": correlation,
+        "inprocess_routing_modes": dict(
+            Counter(r.get("routing_mode") for r in records if "routing_mode" in r)
+        ),
+        "inprocess_fallback_counts": dict(
+            Counter(r["fallback_reason"] for r in records if r.get("fallback_reason"))
+        ),
+        "rank_coverage": sum(r["dp_rank"] is not None for r in good) / len(good) if good else 0,
+        "text_event_gap_p99_ms": percentile(
+            [gap for r in good for gap in r.get("text_event_gaps_ms", [])], 0.99
+        ),
+        "text_event_gap_scope": "SSE text-event cadence; may contain several tokens, not token ITL",
     }
+    if ttft_slo:
+        arrival_passed = sum(
+            r["arrival_ttft_ms"] <= ttft_slo and r["arrival_e2e_ms"] <= e2e_slo for r in good
+        )
+        service_passed = sum(r["ttft_ms"] <= ttft_slo and r["e2e_ms"] <= e2e_slo for r in good)
+        summary["slo"] = {
+            "ttft_ms": ttft_slo,
+            "e2e_ms": e2e_slo,
+            "arrival_passed": arrival_passed,
+            "service_passed": service_passed,
+            "arrival_goodput_req_s": arrival_passed / elapsed,
+            "service_goodput_req_s": service_passed / elapsed,
+            "arrival_slo_fraction_of_offered": arrival_passed / len(records),
+        }
+    if before and after and before.get("process") and after.get("process"):
+        summary["api_process"] = {
+            "cpu_s_delta": after["process"]["cpu_s"] - before["process"]["cpu_s"],
+            "rss_after_bytes": after["process"]["rss_bytes"],
+            "scope": after["process"]["scope"],
+        }
     output.with_suffix(".summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2))
 
@@ -167,6 +320,13 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=20261119)
     parser.add_argument("--label", default="unspecified")
     parser.add_argument("--expect-policy")
+    parser.add_argument("--status-file", help="Read API-local status instead of the 2410 /status endpoint")
+    parser.add_argument(
+        "--journal", help="Correlate actual DP ranks and cached feedback from the same API PID"
+    )
+    parser.add_argument("--expect-mode", choices=("shadow", "active"))
+    parser.add_argument("--slo-ttft-ms", type=float)
+    parser.add_argument("--slo-e2e-ms", type=float)
     parser.add_argument("--expect-index", choices=("exact-reference", "native-ludo"))
     parser.add_argument("--output", default="results/benchmark.jsonl")
     asyncio.run(run(parser.parse_args()))

@@ -49,7 +49,8 @@ def assess(rows, status, cases, args, since, busy_observed):
     case_map = {c["case"]: c for c in cases}
     checks = {
         "fresh_active_status": status.get("mode") == "active" and status.get("updated_at", 0) >= since,
-        "exact_index": status.get("index_backend") == "exact-reference",
+        "expected_index": status.get("index_backend") == getattr(args, "expect_index", "exact-reference")
+        and status.get("index", {}).get("healthy", True),
         "fresh_evidence": len(ranks) == args.workers
         and all(r.get("fresh") for r in ranks)
         and status.get("metrics_fresh") is True,
@@ -332,6 +333,9 @@ def main():
         help="Only detects a busy test window, never enters router scoring",
     )
     parser.add_argument("--wait", type=float, default=60)
+    parser.add_argument(
+        "--expect-index", choices=("exact-reference", "native-ludo"), default="exact-reference"
+    )
     parser.add_argument("--journal", default="logs/inprocess_active.jsonl")
     parser.add_argument("--status", default="logs/inprocess_active.status.json")
     parser.add_argument("--disable-file", default="logs/active.disable")

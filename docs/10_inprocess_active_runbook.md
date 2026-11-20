@@ -1,5 +1,7 @@
 # 0.5.0：R2 已验收，进入 R3 exact active
 
+> 后续状态：用户报告 R3 23/23、16 dispatch/finish、真实 cached=7680、busy holder 让位和计数结清通过。0.6.0 已交付同路径 native、观测断流和收益工具，下一步执行 [docs/11](11_native_faults_and_benefit_runbook.md)。下文保留 0.5.0 的历史验收步骤与当时边界。
+
 ## 1. 验收结论与范围
 
 用户报告 0.4.0 / `01dd45b` 的 R2 全部 18 项检查通过：16 dispatch / 16 finish、实际 engine 与原生登记一致、真实 cached=7680、显式 rank / salt、stream / abort、所有 tracking / inflight 归零。汇总存入 `evidence/server_feedback_v040_2026-11-20.json`，服务器原始 JSON/日志未复制到开发机。R2 结束，无需重跑 R1 或重建 `.build/native_v031`。

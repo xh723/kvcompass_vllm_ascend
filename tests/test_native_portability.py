@@ -98,6 +98,12 @@ def test_unsafe_binding_is_rejected_before_any_native_constructor(cfg, monkeypat
     )
     with pytest.raises(RuntimeError, match="old native binding"):
         index.NativeIndex(cfg)
+    authority._ext = SimpleNamespace(
+        __file__=str(root / "wrong_directory.so"),
+        portability_info=lambda: {"revision": 1, "slot_index_signed": True, "othello_status_signed": True},
+    )
+    with pytest.raises(RuntimeError, match="outside native_build_dir"):
+        index.NativeIndex(cfg)
 
 
 def test_validation_checkpoints_first_write_before_calling_native(cfg, tmp_path, monkeypatch):

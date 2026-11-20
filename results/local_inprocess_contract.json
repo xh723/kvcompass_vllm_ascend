@@ -1,6 +1,6 @@
 {
-  "version": "0.5.0",
-  "verified_at_utc": "2026-11-20T01:36:01.312766+00:00",
+  "version": "0.6.0",
+  "verified_at_utc": "2026-11-20T02:31:19.269084+00:00",
   "scope": "Windows CPU/static verification; pinned native method bodies with lightweight client/request fixtures, no installed vLLM or NPU execution",
   "source": "evidence/upstream_vllm_v0_30_0/vllm/v1/engine/core_client.py",
   "methods": {
@@ -23,7 +23,7 @@
   "plugin_entrypoint_target": "kvcompass_ascend.vllm_plugin:register",
   "entrypoint_target_resolved": true,
   "off_imports_no_vllm": true,
-  "active_config_derived": "tmp/dp4_tp2_active_v050.json",
+  "active_config_derived": "tmp/dp4_tp2_active_v060.json",
   "active_config_sha256": "4b594d71e15c17bc68b23949180d9d934249013864c0b15c5b28fc9906f9b826",
   "derived_config_note": "Derived locally from reported calibrated config; not a digest claim for server files",
   "delivered_modes": [
@@ -31,9 +31,13 @@
     "shadow",
     "active"
   ],
-  "active_index": "exact",
+  "delivered_indices": [
+    "exact",
+    "native"
+  ],
   "r3_test_file": "tests/test_active.py",
   "r3_cpu_cases": 30,
+  "v060_cpu_cases": 17,
   "r3_coverage": [
     "warm holder and busy holder",
     "temporary rank restore and native single registration",
@@ -42,6 +46,15 @@
     "freshness, health, index, token/cut/time budget and manual gates",
     "smoke evidence assessment rejects corrupted results"
   ],
+  "v060_coverage": [
+    "NativeIndex adapter in the pinned API lifecycle with compiled CP/DP doubles",
+    "Keyless nonmember claims reach the policy; actual cache feedback adjusts belief",
+    "Native load failure does not substitute exact; binding identity is guarded",
+    "Real loopback TCP and pinned upstream ZMQ disconnect/recovery",
+    "Grouped timing, actual dispatch correlation, DONE validation and SLO accounting",
+    "Paired seed bootstrap and rejection of confounded trial metadata"
+  ],
   "server_r2_smoke": "accepted from user report; evidence/server_feedback_v040_2026-11-20.json",
-  "server_r3_smoke": "not executed; awaiting server feedback"
+  "server_r3_smoke": "accepted from user report; 23/23 checks and real cached=7680",
+  "server_native_api_and_faults": "pending"
 }

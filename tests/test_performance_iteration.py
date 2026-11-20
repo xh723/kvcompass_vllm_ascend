@@ -197,7 +197,7 @@ async def test_benchmark_records_actual_config_trace_and_timing(tmp_path, monkey
             )
         return httpx.Response(
             200,
-            content=b'data: {"choices":[{"text":"x"}]}\n\n',
+            content=b'data: {"choices":[{"text":"x"}]}\n\ndata: [DONE]\n\n',
             headers={"X-Request-Id": "example-id", "X-KVCompass-Pre-Dispatch-Ms": "0.12"},
         )
 

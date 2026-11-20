@@ -77,7 +77,7 @@ beta 校准脚本用空闲时冷请求的 TTFT 对长度做线性拟合。queue/
 
 0.3.0 的服务器编译已经通过，但首次 insert 因 Ludo 的 char(-1) 在 ARM 上变成 255 而 SIGSEGV。0.3.1 在独立准备副本修复 Ludo 槽位哨兵与 Othello 负 status/left 运算，强制重编译并要求 first-insert smoke；完整说明和新命令见 [修复手册](08_native_portability_and_inprocess_plan.md)。
 
-根据用户新增实施方案，生产主路径转向 **2411 API 进程内、渲染后、EngineCore 派发前**。R2 exact shadow 已由服务器报告 18/18 检查通过。0.5.0 交付 exact active、首 token 阶段预留、原生 inflight 负载下界和新鲜度/预算/人工关闭保护；R3 实机验收待执行，同路径 native 后续接入。已有 2410 保留为可运行基线和诊断工具。详见 [R3 手册](10_inprocess_active_runbook.md)。
+根据用户新增实施方案，生产主路径转向 **2411 API 进程内、渲染后、EngineCore 派发前**。R2 shadow、R3 exact active 已由服务器报告通过。0.6.0 接入同路径 native、真实观测断流与公平收益工具，实机待验收。已有 2410 保留为可运行基线和诊断工具。详见 [最新手册](11_native_faults_and_benefit_runbook.md)。
 
 ## 6. 阶段与验收
 

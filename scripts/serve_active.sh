@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-: "${KVCOMPASS_INPROCESS_CONFIG:?Set the absolute path of the calibrated exact R3 config}"
+: "${KVCOMPASS_INPROCESS_CONFIG:?Set the absolute path of the calibrated in-process config}"
 [[ -f "$KVCOMPASS_INPROCESS_CONFIG" ]] || { echo "Missing active config" >&2; exit 1; }
 export KVCOMPASS_INPROCESS_MODE=active
 export KVCOMPASS_INPROCESS_LOG="${KVCOMPASS_INPROCESS_LOG:-logs/inprocess_active.jsonl}"
