@@ -1,0 +1,54 @@
+{
+  "source": "User-provided contemporary pair summary and follow-up arrival-window/error details; raw artifacts remain on server",
+  "received_date_local": "2026-11-20",
+  "experiment_version": "0.6.4",
+  "candidate_core": "0.6.3 accepted P1 reused within six hours",
+  "seed": 101,
+  "rate_req_s": 2,
+  "requests_per_arm": 1000,
+  "same_conditions_reported": ["trace", "seed", "rate", "directed cold warmup mapping", "SLO"],
+  "A0": {
+    "api_pid": 107479,
+    "pure_native": true,
+    "full_restart": true,
+    "cold_warmups": "32/32",
+    "success": 999,
+    "failures": 1,
+    "ttft_ms": {"p50": 163.5, "p95": 736.6, "p99": 754.1},
+    "e2e_p99_ms": 1925.0,
+    "cached_tokens_approx": 6980000,
+    "reported_goodput_req_s": 1.9430,
+    "failure": {"type": "ReadError", "status": null, "index_zero_based": 865,
+      "planned_offset_s_approx": 440.2, "e2e_ms_approx": 4, "client_queue_ms_approx": 1.2,
+      "root_cause": "unknown; user reports an isolated SSE read interruption"}
+  },
+  "A3": {
+    "api_pid": 101800,
+    "success": 1000,
+    "failures": 0,
+    "ttft_ms": {"p50": 270.7, "p95": 398.9, "p99": 502.3},
+    "e2e_p99_ms": 2333.6,
+    "cached_tokens_approx": 7660000,
+    "reported_goodput_req_s": 1.9447
+  },
+  "arrival_windows_120s": [
+    {"start_s": 0, "A0_p50_p99_ms": [168, 773], "A3_p50_p99_ms": [274, 541], "cached_approx": [1459000, 1882000]},
+    {"start_s": 120, "A0_p50_p99_ms": [164, 739], "A3_p50_p99_ms": [274, 486], "cached_approx": [1667000, 1836000]},
+    {"start_s": 240, "A0_p50_p99_ms": [163, 736], "A3_p50_p99_ms": [268, 443], "cached_approx": [1659000, 1705000]},
+    {"start_s": 360, "A0_p50_p99_ms": [162, 737], "A3_p50_p99_ms": [275, 492], "cached_approx": [1690000, 1736000]},
+    {"start_s": 480, "A0_p50_p99_ms": [163, 223], "A3_p50_p99_ms": [262, 411], "cached_approx": [507000, 507000], "partial_window": true}
+  ],
+  "review": [
+    "Accept execution evidence as user-reported; raw JSON not independently reread on development host",
+    "Single-seed directional tail TTFT benefit, not a universal latency or capacity gain",
+    "Rounded P50 change is 65.6%; reported 65.5% can differ with raw precision",
+    "The read failure remains in offered denominator; successful latency quantiles are conditional",
+    "Goodput field and SLO thresholds were not provided in the pasted summary",
+    "0.44ms selection cannot explain the 107.2ms P50 difference",
+    "First four full windows improve P99; final partial window reverses the P99 direction",
+    "Window counts are absent and correlated windows are not independent seeds",
+    "A 25% wrong-rank claim is not established; cached delta is about 89 full-prefix equivalents, not 250",
+    "Queue/service/decode interference remain hypotheses; the 173ms forecast error is not pure queue",
+    "Paper throughput in Ktok/s and multi-region simulation speedups are not this native DP baseline"
+  ]
+}

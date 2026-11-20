@@ -1,6 +1,6 @@
 {
-  "version": "0.6.4",
-  "verified_at_utc": "2026-11-20T08:58:45.802484+00:00",
+  "version": "0.7.0",
+  "verified_at_utc": "2026-11-20T10:08:39.918982+00:00",
   "scope": "Windows CPU/static verification; pinned native method bodies with lightweight client/request fixtures, no installed vLLM or NPU execution",
   "source": "evidence/upstream_vllm_v0_30_0/vllm/v1/engine/core_client.py",
   "methods": {
@@ -23,8 +23,8 @@
   "plugin_entrypoint_target": "kvcompass_ascend.vllm_plugin:register",
   "entrypoint_target_resolved": true,
   "off_imports_no_vllm": true,
-  "active_config_derived": "tmp/dp4_tp2_active_v064.json",
-  "active_config_sha256": "4b594d71e15c17bc68b23949180d9d934249013864c0b15c5b28fc9906f9b826",
+  "active_config_derived": "tmp/dp4_tp2_active_v070.json",
+  "active_config_sha256": "59cb4cb053ab99fa0e88edf200772ca30cf7304a842c7988d01718cf6a050b5c",
   "derived_config_note": "Derived locally from reported calibrated config; not a digest claim for server files",
   "delivered_modes": [
     "off",
@@ -90,6 +90,15 @@
     "Time-window, software, SLO, PID, stream and historical-manifest rejection",
     "Request concentration measures and per-metric directional reports"
   ],
-  "inference_core_freeze_sha256": "534ee7b4b031724118e7ecc5ba2996df4e0a2ea71c6331509edf3e0315e31cac",
-  "server_v064_native_benefit": "pending"
+  "inference_core_freeze_sha256": "5e115d5aba694066869620ae8593031e87c028b8ff381326911c167efb009f58",
+  "server_v064_native_benefit": "Accepted from user reports; tail TTFT tradeoff",
+  "v070_cpu_cases": 36,
+  "v070_coverage": [
+    "Measured decode aggregate cost, service/queue separation and interpolation",
+    "Context/capacity/pending-context fallback through pinned original native lifecycle",
+    "Warm cache equality, complete background decode overlap and independent held-out rejection",
+    "Real HTTP clients under MockTransport for stream and native trial workflow",
+    "Capture/core/software/config/PID/time evidence rejection and historical-freeze preservation"
+  ],
+  "server_v070_phase_model": "pending; no NPU execution on development host"
 }

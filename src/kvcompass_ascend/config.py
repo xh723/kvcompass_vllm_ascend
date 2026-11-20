@@ -39,6 +39,8 @@ class Config:
     network_ms: list[float] = field(default_factory=lambda: [0.0] * 4)
     queue_ms_per_request: float = 10.0
     running_ms_per_request: float = 1.0
+    load_model: str = "legacy"
+    phase_load_model: dict | None = None
     lambda_max: float = 8.0
     tau_ms: float = 100.0
     belief_alpha: float = 0.2
@@ -61,6 +63,9 @@ class Config:
         return obj
 
     def validate(self) -> None:
+        from .load_model import validate_model
+
+        validate_model(self)
         if not 1 <= self.workers <= 16:
             raise ValueError("this per-region 32-bit implementation supports 1..16 DP workers")
         if self.cuts != sorted(set(self.cuts)) or not self.cuts or self.cuts[0] <= 0:
@@ -101,6 +106,8 @@ class Config:
         ):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive and finite")
+        if not math.isfinite(self.running_ms_per_request) or self.running_ms_per_request < 0:
+            raise ValueError("running_ms_per_request must be finite and nonnegative")
         if not 0 < self.belief_alpha <= 1 or self.lambda_max < 0 or self.gamma_ms_per_token < 0:
             raise ValueError("invalid belief/capacity/reload parameters")
         if self.cpu_enabled and self.gamma_ms_per_token <= 0:

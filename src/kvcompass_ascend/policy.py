@@ -1,11 +1,13 @@
 """Paper Section 3.4 score, cache-belief feedback, and conservative load estimates."""
 
+import math
 import time
 from dataclasses import asdict, dataclass
 
 from prometheus_client.parser import text_string_to_metric_families
 
 from .index import DRAM, NONE, prefix_keys
+from .load_model import decode_penalty, service_ms
 
 
 @dataclass
@@ -53,6 +55,12 @@ class RouterPolicy:
         self.belief = [1.0] * cfg.workers
         self.reservations: dict[str, tuple[int, float]] = {}
         self.inflight_floor_ms = [0.0] * cfg.workers
+        self.native_inflight = [0] * cfg.workers
+        self.phase_load = {
+            "prefill_counts": [0] * cfg.workers,
+            "decode_counts": [0] * cfg.workers,
+            "out_of_scope": 0,
+        }
         self.unhealthy_until = [0.0] * cfg.workers
         self.idle_since = [time.monotonic()] * cfg.workers
         self.rotation = 0
@@ -75,6 +83,12 @@ class RouterPolicy:
         reserved = [0.0] * self.cfg.workers
         for rank, cost in self.reservations.values():
             reserved[rank] += cost
+        if self.cfg.load_model == "calibrated_phase":
+            occupancy = self.decode_occupancy()
+            return [
+                reserved[r] + decode_penalty(self.cfg.phase_load_model, r, occupancy[r])
+                for r in range(self.cfg.workers)
+            ]
         reserved = [max(cost, self.inflight_floor_ms[r]) for r, cost in enumerate(reserved)]
         if not self.metrics_fresh():
             return reserved
@@ -86,6 +100,17 @@ class RouterPolicy:
             )
             for r in range(self.cfg.workers)
         ]
+
+    def decode_occupancy(self):
+        """Charge untracked/native or lagged metric requests once, as unknown competitors."""
+        result = []
+        for r in range(self.cfg.workers):
+            prefills, decodes = self.phase_load["prefill_counts"][r], self.phase_load["decode_counts"][r]
+            total = self.native_inflight[r]
+            if self.metrics_fresh():
+                total = max(total, math.ceil(self.running[r] + self.waiting[r]))
+            result.append(decodes + max(0, total - prefills - decodes))
+        return result
 
     def lookup(self, tokens: list[int]) -> tuple[list[int], list[int]]:
         started = time.perf_counter_ns() if self.profile_enabled else 0
@@ -144,7 +169,7 @@ class RouterPolicy:
             effective = beliefs[r] * matches[r]
             residual = self.cfg.beta_ms_per_token[r] * max(0, len(tokens) - effective)
             reload_ms = self.cfg.gamma_ms_per_token * effective if tiers[r] == DRAM else 0.0
-            score = self.cfg.network_ms[r] + q[r] + (1 + lam) * residual + reload_ms
+            score = self.cfg.network_ms[r] + q[r] + service_ms(self.cfg, r) + (1 + lam) * residual + reload_ms
             if mode == "least_load":
                 score = q[r]
             elif mode == "prefix_only":

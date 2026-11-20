@@ -23,3 +23,5 @@
 - 启动采集另在线核对官方 v0.30.0 的 [CLI 单 API 分支](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/cli/serve.py#L139)、[API entry](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/launchers/api_server/entry.py) 和 [日志装饰](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/utils/system_utils.py#L218)。这些只作路径设计依据，未替换或新增固定上游源码副本；实际 argv/环境仍由服务器采集验证。
 
 `source_manifest.json` 记录路径、SHA256 和补充源码下载 URL。固定上游源码只作为开发证据；目标机器若安装了相同版本号的不同补丁，应以 preflight 的源码记录和真实事件决定适配。
+
+0.7.0 补充审核：本地 PDF 图11–15（第14–17页）及作者 LoadTracker、路由调用和 SSE 客户端的完成生命周期，新增所读源文件 SHA。0.6.4 同期汇总与窗口/ReadError 补充保存在 `server_feedback_v064_2026-11-20.json`；原始服务器日志未复制到开发端。`paper_implementation_audit_v070.json` 记录口径差异与计算结果，`benefit_core_freeze_v070.json` 固定新模型和 legacy 对照所用 core；旧 v063 freeze 不变。

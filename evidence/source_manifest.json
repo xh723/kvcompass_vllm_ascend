@@ -269,10 +269,30 @@
     {
       "path": "KVCompass_vllm_ascend/evidence/benefit_core_freeze_v063.json",
       "sha256": "33f1558d0b2092d64bd299f445e5ae29f4a527fb15f06b315749d59aaff3bf38"
+    },
+    {
+      "path": "KVCompass/realmachine/ludo_sglang/router/load_tracker.py",
+      "sha256": "20d28f4107f30596d5248408ecd086e337fd0cdebc845477e9eb3fc91840ac11"
+    },
+    {
+      "path": "KVCompass/realmachine/ludo_sglang/router/ludo_router.py",
+      "sha256": "9c26c1a91a20ecb91f17d2a42c39c2076f012c03e70729079b3393abbd84cacb"
+    },
+    {
+      "path": "KVCompass/realmachine/ludo_sglang/client/sglang_client.py",
+      "sha256": "d8de5d25f8a969600ccb3a37d9682366457dbfcdde2612e4de1f2d490356d7e0"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/server_feedback_v064_2026-11-20.json",
+      "sha256": "f647e7e04d4af40f4d96cab588de5cccb6fd46453cf1739389345b2602a862b0"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/benefit_core_freeze_v070.json",
+      "sha256": "8237af7a4d9730e0a88866444c38ed9bc00fad2baefafc0056a52f4f55e789aa"
     }
   ],
   "author_git_head": "dd2bf779b66dc850fb8db65d978e3bf54a81184e",
-  "verified_at_utc": "2026-11-20T08:58:45.802484+00:00",
+  "verified_at_utc": "2026-11-20T10:08:39.918982+00:00",
   "note": "Hashes identify audited source files, not installed NPU runtime versions.",
   "deployment_cann": {
     "version": "9.2.1",

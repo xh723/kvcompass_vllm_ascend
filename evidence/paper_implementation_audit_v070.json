@@ -1,0 +1,21 @@
+{
+  "source": "Local supplied PDF pages 14-17 visually inspected and local author source reviewed; no remote claims",
+  "paper_figures": {
+    "11": "14-worker 3-continent real-machine SGLang, throughput Ktok/s",
+    "12": "64-worker 8-region simulation, 1.3-14x at Mixed 3000 req/s by baseline",
+    "13": "Reuse maximum is not throughput maximum",
+    "14": "Compute-time load factor, not request share"
+  },
+  "author_load_lifecycle": "Residual-prefill reservation until completion; TTFT-minus-queue EMA with sanity clip",
+  "ascend_legacy_load_lifecycle": "Prefill released on first token; decode defaults to one occupancy millisecond",
+  "changes_pct": {
+    "p50": 65.565749235474,
+    "p95": -45.845777898452354,
+    "p99": -33.390796976528314,
+    "e2e_p99": 21.225974025974015
+  },
+  "tail_ttft_speedup": 1.5012940473820426,
+  "paper_level_reproduction": false,
+  "performance_of_v070": "pending; calibration prediction success will not establish routing benefit",
+  "next_gate": "Held-out decode-interference validation, then independent restarted L0/L1/A0 trials"
+}

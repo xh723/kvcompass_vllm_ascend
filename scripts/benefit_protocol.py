@@ -34,13 +34,13 @@ BOOL_FLAGS = (
 )
 
 
-def core_freeze(*, verify_current=True):
-    frozen = json.loads((ROOT / "evidence/benefit_core_freeze_v063.json").read_text())
+def core_freeze(*, verify_current=True, path="evidence/benefit_core_freeze_v063.json"):
+    frozen = json.loads((ROOT / path).read_text())
     if verify_current:
         for name, expected in frozen["files"].items():
             require(
                 hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == expected,
-                "core differs from the accepted 0.6.3 implementation; start a new experiment",
+                "core differs from the selected frozen implementation; start a new experiment",
             )
     return hashlib.sha256(json.dumps(frozen, sort_keys=True).encode()).hexdigest()
 
@@ -137,7 +137,7 @@ def validate_options(options, env, conditions, arm):
         )
 
 
-def capture(pid, arm, conditions, proc_root="/proc"):
+def capture(pid, arm, conditions, proc_root="/proc", *, freeze_path="evidence/benefit_core_freeze_v063.json"):
     original_pid, launch_pid = pid, None
     root = Path(proc_root)
     for _ in range(12):
@@ -175,7 +175,7 @@ def capture(pid, arm, conditions, proc_root="/proc"):
         "options": options,
         "environment": env,
         "installed_versions": versions,
-        "core_freeze_sha256": core_freeze(),
+        "core_freeze_sha256": core_freeze(path=freeze_path),
         "scope": (
             "Same-container /proc evidence; weights revision, CANN and full EngineCore restart "
             "remain operator conditions"

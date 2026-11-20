@@ -3,6 +3,8 @@
 import math
 import time
 
+from .load_model import in_scope, service_ms
+
 
 class PhaseReservations:
     def __init__(self, policy):
@@ -13,10 +15,17 @@ class PhaseReservations:
         if request_id in self.entries:
             raise RuntimeError("duplicate phase reservation")
         reused = 0 if decision is None else decision.matches[rank] * decision.effective_belief[rank]
-        prefill = self.policy.cfg.beta_ms_per_token[rank] * max(0, prompt_tokens - reused)
+        cfg = self.policy.cfg
+        prefill = cfg.beta_ms_per_token[rank] * max(0, prompt_tokens - reused) + service_ms(cfg, rank)
         # One decode occupancy unit, not max_tokens times an uncalibrated coefficient.
-        decode = max(1.0, self.policy.cfg.running_ms_per_request)
-        entry = {"rank": rank, "phase": "prefill", "prefill_ms": prefill, "decode_ms": decode}
+        decode = 0.0 if cfg.load_model == "calibrated_phase" else max(1.0, cfg.running_ms_per_request)
+        entry = {
+            "rank": rank,
+            "phase": "prefill",
+            "prefill_ms": prefill,
+            "decode_ms": decode,
+            "in_scope": in_scope(cfg, prompt_tokens),
+        }
         self.entries[request_id] = entry
         self.policy.reservations[request_id] = (rank, prefill + decode)
         return dict(entry)
@@ -46,6 +55,7 @@ class PhaseReservations:
             "cost_ms": costs,
             "prefill_counts": prefills,
             "decode_counts": decodes,
+            "out_of_scope": sum(not e["in_scope"] for e in self.entries.values()),
         }
 
 
@@ -80,6 +90,13 @@ def active_guard(runtime, client, request, bypass):
         return "stale_events"
     if len(request.prompt_token_ids) > runtime.max_prompt_tokens:
         return "prompt_budget"
+    if runtime.cfg.load_model == "calibrated_phase":
+        if not in_scope(runtime.cfg, len(request.prompt_token_ids)):
+            return "load_model_context"
+        if runtime.policy.phase_load["out_of_scope"]:
+            return "load_model_pending_context"
+        if max(runtime.policy.decode_occupancy()) > runtime.cfg.phase_load_model["decode_counts"][-1]:
+            return "load_model_capacity"
     if len(runtime.discovery.query_cuts(len(request.prompt_token_ids))) > runtime.max_query_cuts:
         return "cut_budget"
     return None

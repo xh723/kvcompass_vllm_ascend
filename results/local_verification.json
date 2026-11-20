@@ -1,6 +1,6 @@
 {
-  "version": "0.6.4",
-  "verified_at_utc": "2026-11-20T08:58:45.802484+00:00",
+  "version": "0.7.0",
+  "verified_at_utc": "2026-11-20T10:08:39.918982+00:00",
   "environment": {
     "os": "Windows",
     "architecture": "AMD64",
@@ -11,23 +11,23 @@
   },
   "result": "passed_local_cpu_verification",
   "pytest": {
-    "passed": 215,
+    "passed": 251,
     "failed": 0,
     "skipped": 0,
-    "elapsed_s": 5.006,
+    "elapsed_s": 5.013,
     "junit": "results/local_pytest.xml"
   },
   "static": {
     "ruff": "passed",
-    "format": "62 Python files formatted",
-    "ast_python_files": 62,
+    "format": "66 Python files formatted",
+    "ast_python_files": 66,
     "bash_syntax": "serve_backend.sh, serve_shadow.sh and serve_active.sh passed Git Bash -n",
-    "markdown_links": "41 local links passed",
+    "markdown_links": "44 local links passed",
     "version_consistent": true,
     "launch_argument_audit": "A0/A1/A2/A3 mode, event observation flags and DP4/TP2 checked with a fake CLI under Git Bash; no engine execution"
   },
   "sources": {
-    "sha256_records_verified": 61,
+    "sha256_records_verified": 66,
     "bundled_native_upstream_files_verified": 18,
     "author_git_head": "dd2bf779b66dc850fb8db65d978e3bf54a81184e",
     "author_checkout_clean": true,
@@ -39,7 +39,7 @@
     "cann": "9.2.1",
     "R1": "accepted; native nonmember false-hit rate 0.0556 retained",
     "R2": "accepted; 18/18, dispatch/finish 16, real cached=7680 and drain",
-    "latest_record": "evidence/server_feedback_v063_2026-11-20.json",
+    "latest_record": "evidence/server_feedback_v064_2026-11-20.json",
     "R3": "accepted from user report; 23/23, busy holder, first-token release and drain",
     "native_api_and_faults": "v0.6.0 accepted from user report; 23/23 and 9/9",
     "fair_pilot": "one seed, 1000 requests per arm; no net gain; not capacity or multi-seed efficacy evidence",
@@ -49,7 +49,9 @@
     "identity_on_arm": "Accepted from user report; identical keys and 5-7x identity microbenchmark speedups",
     "old_A3_under_visibility": "User audit: 16 TTL clears, 423/468 zero-directory requests actually cached",
     "p1_diagnostic": "Accepted; no directory misses; TTFT P99 502ms versus historical A3 843ms",
-    "contemporary_native_net_benefit": "pending; historical A0 is not a current control"
+    "contemporary_native_net_benefit": "Single-seed paired tail TTFT gain; median/E2E regression; goodput unchanged",
+    "failure": "A0 #865 ReadError retained; root cause unknown",
+    "window_analysis": "First four complete windows improve tail TTFT; last partial window reverses direction"
   },
   "protocol": {
     "original_msgspec_and_zmq_publisher": true,
@@ -90,17 +92,22 @@
     "lease_verification": "virtual-clock and real ZMQ replay locally; not an NPU soak test",
     "v063_cpu_cases": 19,
     "p1_runner": "delivered; existing clients tested with MockTransport, no server run locally",
-    "load_model_or_selector_change": false,
+    "load_model_or_selector_change": true,
     "v064_cpu_cases": 17,
-    "inference_core_frozen_files": 15,
-    "inference_core_freeze_sha256": "534ee7b4b031724118e7ecc5ba2996df4e0a2ea71c6331509edf3e0315e31cac",
-    "native_benefit_tools": "delivered; MockTransport/proc fixtures locally, no live target A0"
+    "inference_core_frozen_files": 16,
+    "inference_core_freeze_sha256": "5e115d5aba694066869620ae8593031e87c028b8ff381326911c167efb009f58",
+    "native_benefit_tools": "Historical reports preserved; new phase study captures immutable core/software/model",
+    "v070_cpu_cases": 36,
+    "native_selector_change": false,
+    "load_model_default": "legacy",
+    "experimental_load_model": "calibrated_phase",
+    "phase_calibration": "CPU unit fixtures and MockTransport only; live ARM/NPU measurements pending"
   },
   "not_executed": [
-    "v0.6.4 live process capture and contemporary A0/A3 pair on the server",
-    "Representative real-traffic shadow locality or long-run replication behavior",
-    "Multi-seed counterbalanced capacity-knee benefits or causal load-model/lambda/belief gains",
-    "CPU KV offload or tensor migration"
+    "0.7.0 phase calibration and held-out model validation on Ascend",
+    "Fresh A0/L0/L1 phase-study trials and any performance gain from the new load model",
+    "Representative real-traffic workloads, multi-seed counterbalanced capacity-knee gains",
+    "CPU KV offload, active replica migration, tensor migration or multi-region experiments"
   ],
   "local_identity_microbenchmark": "results/local_identity_v061.json; Windows AMD64, not ARM or TTFT"
 }

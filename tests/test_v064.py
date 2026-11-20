@@ -14,8 +14,19 @@ from kvcompass_ascend.native_build import save_progress
 
 
 @pytest.fixture
-def scripts(monkeypatch):
+def scripts(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import benefit_protocol
+
+    # Exercise integrity checks against an isolated frozen fixture. The real v0.6.3
+    # freeze remains immutable and correctly rejects later inference code.
+    root = tmp_path / "frozen"
+    (root / "evidence").mkdir(parents=True)
+    (root / "fixture.py").write_bytes(b"fixture")
+    (root / "evidence/benefit_core_freeze_v063.json").write_text(
+        json.dumps({"files": {"fixture.py": hashlib.sha256(b"fixture").hexdigest()}})
+    )
+    monkeypatch.setattr(benefit_protocol, "ROOT", root)
 
 
 def conditions():

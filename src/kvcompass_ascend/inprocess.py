@@ -64,6 +64,8 @@ class InProcessRuntime:
             raise ValueError("use off/shadow for the native baseline; active requires a selection policy")
         if mode not in ("shadow", "active"):
             raise ValueError("runtime mode must be shadow or active")
+        if cfg.load_model == "calibrated_phase" and mode != "active":
+            raise ValueError("calibrated phase model requires in-process active lifecycle tracking")
         validate_options(budget_ms, max_prompt_tokens, max_query_cuts)
         self.mode = mode
         self.budget_ms, self.max_prompt_tokens, self.max_query_cuts = (
@@ -99,7 +101,16 @@ class InProcessRuntime:
         if len(self.rows) >= self.journal_capacity:
             self.counters["journal_dropped"] += 1
             return
-        self.rows.append({"type": kind, "mode": self.mode, "pid": os.getpid(), "time": time.time(), **fields})
+        self.rows.append(
+            {
+                "type": kind,
+                "mode": self.mode,
+                "pid": os.getpid(),
+                "time": time.time(),
+                "monotonic_ns": time.monotonic_ns(),
+                **fields,
+            }
+        )
 
     def start(self):
         loop = asyncio.get_running_loop()
@@ -163,6 +174,8 @@ class InProcessRuntime:
         bypass = supported_request(request)
         text_eligible = supported_request(request, ignore_explicit=True) is None
         if self.mode == "active":
+            self.policy.native_inflight = [max(0, client.engine_inflight[e]) for e in client.core_engines]
+            self.policy.phase_load = self.phases.snapshot()
             self.policy.inflight_floor_ms = [
                 max(0, client.engine_inflight[e]) * max(1.0, self.cfg.running_ms_per_request)
                 for e in client.core_engines
@@ -205,11 +218,20 @@ class InProcessRuntime:
             "first_token_seen": False,
             "abort_requested": False,
             "engine_error": False,
+            "load_snapshot": {
+                **self.phases.snapshot(),
+                "native_inflight": list(self.policy.native_inflight),
+                "metrics_running": list(self.policy.running),
+                "metrics_waiting": list(self.policy.waiting),
+                "metrics_fresh": self.policy.metrics_fresh(),
+                "load_model": self.cfg.load_model,
+            },
         }
 
     def _native_counts(self, client):
         self.native_pending = len(client.reqs_in_flight)
         self.native_engine_inflight = [client.engine_inflight[e] for e in client.core_engines]
+        self.policy.native_inflight = list(self.native_engine_inflight)
         if self.mode == "active":
             self.policy.inflight_floor_ms = [
                 max(0, n) * max(1.0, self.cfg.running_ms_per_request) for n in self.native_engine_inflight
@@ -253,6 +275,7 @@ class InProcessRuntime:
             shadow_us=record["shadow_us"],
             timing_us=record["timing_us"],
             native_selector_us=native_us,
+            load_snapshot=record["load_snapshot"],
         )
         if len(self.pending) >= self.max_pending or request.request_id in self.pending:
             self.counters["tracking_overflow_or_duplicate"] += 1
@@ -373,6 +396,8 @@ class InProcessRuntime:
                 "disable_file": str(self.disable_file) if self.disable_file else None,
             },
             "policy": self.cfg.policy,
+            "load_model": self.cfg.load_model,
+            "phase_load_model": self.cfg.phase_load_model,
             "metrics_upstream": self.cfg.upstream,
             "event_endpoints": {
                 "host": self.cfg.event_host,

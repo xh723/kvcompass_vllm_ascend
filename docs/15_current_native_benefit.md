@@ -1,5 +1,7 @@
 # 0.6.4：回答当前 KVCompass 相比原生 DP 是否有收益
 
+**历史实验手册。** 本轮同期 A0/A3 已完成；结果与后续操作见 [0.7.0 收益复核](16_phase_load_and_paper_benefits.md)。本页冻结的 0.6.3 core 保持不变，故 0.7.0 上重新运行本页 live capture/runner 会拒绝新 core；分析已保存的历史报告仍受支持。需要重做旧实验时使用独立的旧版本 checkout。
+
 ## 1. 对 P1 的审核
 
 根据用户汇总，接受 0.6.3 P1：1000/1000、32 个 family 冷预热、完整关联、无 TTL/view clear，目录漏报已消除。记录见 `evidence/server_feedback_v063_2026-11-20.json`。开发端未连接服务器，raw JSON 未复制到本机。

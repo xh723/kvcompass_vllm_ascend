@@ -10,6 +10,36 @@ from pathlib import Path
 from benchmark import percentile
 
 
+def phase_launch_check(entry, summary, root, study):
+    """Read historical captures without requiring today's checkout to match the old core."""
+    captures = [json.loads((root / entry[key]).read_text()) for key in ("launch", "launch_after")]
+    before, after = captures
+    for capture in captures:
+        if not capture.get("passed") or capture["identity"]["epoch"] != entry["backend_epoch"]:
+            raise ValueError("phase launch identity differs from trial")
+        if (
+            capture.get("core_freeze_sha256") != study["core_freeze_sha256"]
+            or capture.get("installed_versions") != study["installed_versions"]
+        ):
+            raise ValueError("phase launch core/software differs from common conditions")
+    if before["options"] != after["options"] or not (
+        before["captured_at_unix"]
+        <= summary["started_at_unix"]
+        <= summary["finished_at_unix"]
+        <= after["captured_at_unix"]
+    ):
+        raise ValueError("phase launch does not enclose the measured trial")
+    if entry["arm"] in ("L0", "L1"):
+        expected = study["legacy_config_sha256" if entry["arm"] == "L0" else "candidate_config_sha256"]
+        for key in ("router_status_before", "router_status_after"):
+            if (
+                summary[key].get("config_sha256") != expected
+                or summary[key].get("pid") != before["identity"]["pid"]
+            ):
+                raise ValueError("phase runtime uses another config or API PID")
+    return before
+
+
 def value(data, key):
     for part in key.split("."):
         if not isinstance(data, dict):
@@ -33,6 +63,8 @@ def compare(manifest, root, baseline="A0", candidate="A3"):
         if entry.get("conditions_sha256") != expected:
             raise ValueError("trial conditions digest differs from the declared common conditions")
         summary = json.loads((root / entry["summary"]).read_text(encoding="utf-8"))
+        if conditions.get("phase_study"):
+            summary["_phase_launch"] = phase_launch_check(entry, summary, root, conditions["phase_study"])
         warmup = json.loads((root / entry["warmup"]).read_text(encoding="utf-8"))
         if not summary["label"].startswith(entry["arm"] + ":"):
             raise ValueError("summary label does not identify the trial arm")
@@ -52,6 +84,8 @@ def compare(manifest, root, baseline="A0", candidate="A3"):
             "A2": ("shadow", "exact-reference"),
             "A3": ("active", "exact-reference"),
             "A4": ("active", "native-ludo"),
+            "L0": ("active", "exact-reference"),
+            "L1": ("active", "exact-reference"),
         }.get(entry["arm"])
         if expected_status:
             for field in ("router_status_before", "router_status_after"):
@@ -68,8 +102,17 @@ def compare(manifest, root, baseline="A0", candidate="A3"):
                     raise ValueError("trial evidence is stale or its index is unhealthy")
             if not correlation:
                 raise ValueError("A2/A3/A4 trials require journal dispatch/finish evidence")
-            if entry["arm"] in ("A3", "A4") and not summary.get("inprocess_routing_modes", {}).get("active"):
+            if entry["arm"] in ("A3", "A4", "L0", "L1") and not summary.get(
+                "inprocess_routing_modes", {}
+            ).get("active"):
                 raise ValueError("active arm contains no actual active selections")
+            if entry["arm"] in ("L0", "L1"):
+                expected_model = "legacy" if entry["arm"] == "L0" else "calibrated_phase"
+                if any(
+                    summary.get(key, {}).get("load_model") != expected_model
+                    for key in ("router_status_before", "router_status_after")
+                ):
+                    raise ValueError("phase-study arm uses the wrong load model")
         if correlation and (
             correlation["dispatch_coverage"] != 1
             or correlation["finish_coverage"] != 1
@@ -96,6 +139,14 @@ def compare(manifest, root, baseline="A0", candidate="A3"):
     groups = defaultdict(list)
     for (seed, rate), pair in pairs.items():
         a, b = pair[baseline], pair[candidate]
+        if conditions.get("phase_study"):
+            from benefit_protocol import common_options
+
+            left, right = a["_phase_launch"], b["_phase_launch"]
+            if common_options(left) != common_options(right):
+                raise ValueError("phase pair serving options differ")
+            if abs(left["captured_at_unix"] - right["captured_at_unix"]) > 6 * 3600:
+                raise ValueError("phase pair exceeds the six-hour window")
         if a["workload_sha256"] != b["workload_sha256"] or a["requests"] != b["requests"]:
             raise ValueError("paired trials must replay the identical workload")
         if a["_warm_layout"] != b["_warm_layout"]:
