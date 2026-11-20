@@ -1,0 +1,22 @@
+{
+  "implementation": "accepted 0.6.3 HBM exact active",
+  "source_commit": "8025f6b2cba148588297fc007a55a48d167db8ec",
+  "exclusion": "__init__.py version metadata; experiment tools are outside the inference core",
+  "files": {
+    "src/kvcompass_ascend/active.py": "8af190a9eee0d3c01e0f0fbe6d8fd071f928625f6659337ab0b98c64eaaebe24",
+    "src/kvcompass_ascend/cli.py": "a5125cb5b1f80381fb805a0d53b0b220f0517366550a201d61767f654bbc5283",
+    "src/kvcompass_ascend/config.py": "1fa396892d94b9038f8b53ab3f3efe4b9d469287fabe82d1a4c910820a401404",
+    "src/kvcompass_ascend/diagnostics.py": "e1e7f4cc7bfd10424a35da7fd2c1a35b5e7ffdc32a32e863a4ed4c7b1c07ba06",
+    "src/kvcompass_ascend/engine_events.py": "1748e029e8590c0cbb0b66acc4f8a669887c1099b18e4e3a65ab58112a1daee0",
+    "src/kvcompass_ascend/events.py": "a50ee923cba8d18225b8f061fe541c4ac54d9a142d867b5aea9574c0650a0a54",
+    "src/kvcompass_ascend/faults.py": "ba8b9ae25d94cd9db3da1530c73f2853859de3f54e65a94fbc5161e95e14fbef",
+    "src/kvcompass_ascend/index.py": "195d68d990a1ad83325964855abd3b319c9ccf165f81a7e3b8a867b8a54d02a4",
+    "src/kvcompass_ascend/inprocess.py": "a02d3fef76272da2b299addb1d658f6a62f33c210f3267d08d6fbe8cb57ea3aa",
+    "src/kvcompass_ascend/layout.py": "baf0d0e533ac329229014801b62148478b6d0fd59c292078cc30876acc587fe2",
+    "src/kvcompass_ascend/native_build.py": "8b890b85a6c6501b416cfd341b61efd001a233fba6264591c4c5a0fe27df5d6d",
+    "src/kvcompass_ascend/native_probe.py": "7ee222008c4b2537a9b0fc07ad55db9c925703cc29ee0d2fb2520a4035ce497b",
+    "src/kvcompass_ascend/policy.py": "1dd839444d54e59878849bf0f7ecbf216638fbe3820f6ef4a16c7909015fcb98",
+    "src/kvcompass_ascend/service.py": "9ba990dc70c9d9ab7f8526789b43889d847cbaa27413587ed84f06cdb4559aab",
+    "src/kvcompass_ascend/vllm_plugin.py": "e163c2575022ed7a8583ddb08183d51ca5cefe3c92689e5a529c2c06cc631019"
+  }
+}

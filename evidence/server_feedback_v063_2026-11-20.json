@@ -1,0 +1,53 @@
+{
+  "source": "User-reported P1 summaries; raw artifacts remain on server",
+  "received_date_local": "2026-11-20",
+  "backend_version": "0.6.3",
+  "api_pid": 101800,
+  "run_passed": true,
+  "diagnosis_checks": "14/14",
+  "initial_state": "full backend restart; no smoke; same trace/seed/rate; 32/32 directed cold warmups with DONE",
+  "requests": 1000,
+  "success": 1000,
+  "failures": 0,
+  "active": 998,
+  "time_budget_fallbacks": 2,
+  "journal_coverage": 1,
+  "rank_mismatches": 0,
+  "old_A3_vs_current": {
+    "ttft_p50_ms_rounded": [261, 271],
+    "ttft_p95_ms_rounded": [636, 399],
+    "ttft_p99_ms_rounded": [843, 502],
+    "e2e_p99_ms_rounded": [2516, 2334],
+    "cached_tokens_approx": [7300000, 7660000],
+    "reported_goodput_req_s": [1.9444, 1.9447],
+    "reported_change_pct": {"ttft_p50": 3.6, "ttft_p95": -37.2, "ttft_p99": -40.4, "e2e_p99": -7.3, "cached_tokens": 5.1}
+  },
+  "current_rank_counts": [324, 489, 94, 93],
+  "visibility": {
+    "metadata_ttl_clear": 0,
+    "view_clear_during_trial": 0,
+    "selected_zero_claim_with_actual_hit": 0,
+    "no_visible_reuse": 0,
+    "partial_visible_requests": 998,
+    "actual_minus_selected_claim_p95_tokens": 0,
+    "all_120s_arrival_windows_zero_visibility_misses": true
+  },
+  "forecast": {
+    "observed_dispatch_to_first_p50_ms": 213,
+    "predicted_queue_plus_prefill_p50_ms": 37,
+    "observed_minus_predicted_p50_ms": 173,
+    "observed_minus_predicted_p99_ms": 335,
+    "per_rank_errors": "reported similar across four ranks"
+  },
+  "review": [
+    "P1 evidence acceptance is appropriate; no contemporary native A0 was measured",
+    "Visibility was repaired by verified-stream metadata leases, not lambda; coefficients were unchanged",
+    "P50 stability does not establish cold computation dominance; nearly all requests reused a prefix",
+    "Current top-two request share is 0.813 and HHI is 0.361582; lower maximum share alone does not prove better balance",
+    "The previously explicitly reported maximum share 0.503 was for A4, not an established old-A3 distribution",
+    "Forecast error combines transport, scheduling and prefill; common per-rank error is not pure queue delay",
+    "Rounded values do not reproduce every reported percentage exactly; raw values must be used",
+    "The exact goodput JSON field was not supplied; the next report distinguishes SLO arrival goodput from completion rate",
+    "Historical A0 comparisons can suggest tail-TTFT improvement and median/E2E tradeoffs but do not prove current net gains"
+  ]
+}

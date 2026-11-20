@@ -2,9 +2,9 @@
 
 本目录包含论文与源码解读、面向你当前机器的实施计划，以及已经编写并在本地 CPU 环境验证的发现与路由服务。目标保持为：昇腾 910B4 单机 8 卡、4 个 DP 实例、每实例 TP=2、Qwen3.5-9B、vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
-**当前版本 0.6.3。服务器已量化确认旧目录漏报，并验收 lease 修复与 ARM identity 优化。** 本版交付一次命令的同 trace A3 诊断：读取旧 manifest、全冷预热、压测、可见性/负载预测对账和历史版本变化；不改评分系数。P1 与净收益仍待测。开发端为 Windows，无 NPU / 远程服务器连接。CPU tier、跨 region/edge 和迁移规模实验仍未完整复现。
+**当前版本 0.6.4。P1 实机诊断已通过，旧 A3 的长尾改善且目录漏报清零；当前原生净收益仍待同期 A0。** 本版冻结已验收的 0.6.3 推理代码，交付启动证据采集、纯 A0 runner 和分指标收益报告，可复用近期 P1。开发端为 Windows，无 NPU / 远程服务器连接。CPU tier、跨 region/edge 和迁移规模实验仍未完整复现。
 
-当前按 [P1 诊断试验](docs/14_p1_diagnostic_trial.md) 再完整重启一次，直接运行新 runner；不要在此 trial 前再跑 smoke。无需重建 native binary。插件默认 off，流量直连 2411，2410 保持停止。
+当前按 [同期原生收益对照](docs/15_current_native_benefit.md)：先在 PID 101800 仍运行时捕获 P1 启动证据，再完整重启为纯原生 A0，并运行配对工具。无需重建 native，暂不调策略。流量均直连 2411。
 
 ## 建议阅读顺序
 
@@ -22,6 +22,7 @@
 12. [缓存价值判断与 pilot 分析](docs/12_locality_oracle_and_pilot_analysis.md)：0.6.0 实机结果、负载模型限制、独立热/冷对照、机会统计与 0.6.1 identity 优化。
 13. [目录 lease 修复与投入计划](docs/13_visibility_lease_and_investment_plan.md)：0.6.1 汇总复核、零声明与实际缓存对账、健康流 TTL 修复、跨 TTL 验收和后续投入顺序。
 14. [P1 同 trace A3 诊断](docs/14_p1_diagnostic_trial.md)：0.6.2 审核、一次命令的干净试验、历史 A3 对照、预测误差与后续分支。
+15. [当前版本对原生 DP 的收益](docs/15_current_native_benefit.md)：P1 审核、冻结实现、近期候选复用、纯 A0 核查和同期分指标报告。
 
 ## 核心选择
 
@@ -60,7 +61,7 @@ flowchart LR
 | `tests/` | 逻辑、代理、真实上游消息格式和 ZMQ 发布器协议测试 |
 | `evidence/` | 论文全文提取、固定 v0.30.0 上游接口源码及 SHA256 清单 |
 
-本地验证：**198 项 CPU 测试通过**，包含原始生命周期、真实 TCP/ZMQ、native adapter 替身、identity / lease 回归，以及通过 MockTransport 执行预热→原 benchmark→P1 审计、拒绝初态污染和缺失响应。不能替代 NPU 验收。记录见 `results/local_verification.json` 和 `results/local_pytest.xml`。
+本地验证：**215 项 CPU 测试通过**，保留协议/生命周期/lease 回归，新增原生启动采集与参数校验、MockTransport A0 配对、时窗/环境/反馈不一致拒绝、分指标与未知 rank 统计。不能替代 NPU 收益测量。记录见 `results/local_verification.json` 和 `results/local_pytest.xml`。
 
 ## 最短执行路径
 

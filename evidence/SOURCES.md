@@ -19,5 +19,7 @@
 - 后续 0.6.0 服务器反馈：`server_feedback_v060_2026-11-20.json`，native API 23/23、真实事件/metrics 断流 9/9、分组 identity 主导及独立重启的 A0/A3/A4 pilot。单 seed 无净收益、A3 首次失败与重跑均保留说明；raw artifacts 未复制到本机。0.6.1 使用相同固定源码契约与 native binary，未替换上游文件。
 - 0.6.1 探测反馈：`server_feedback_v061_2026-11-20.json`，32K 热冷配对 12/12、hot cached=32640 / cold=0；后端仍是 0.6.0。A3 的 525 partial / 468 全零声明不支持全副本同热归因；0.6.2 修复健康流定时目录遗忘，旧 trial 的具体影响需用 counter delta 与实际 cache 反馈审计。本轮未替换任何上游源码。
 - 0.6.2 验收反馈：`server_feedback_v062_2026-11-20.json`，旧 A3 clear=16、423/468 全零目录请求实际命中；lease 125s 与 ARM identity key 一致性通过。427 个 selected-zero 请求与 token 总量按独立口径记录；精确总量字段尚需以 raw JSON 为准。0.6.3 只增加 P1 流程与测量，没有替换固定上游源码或调整评分系数。
+- 0.6.3 P1 反馈：`server_feedback_v063_2026-11-20.json`，1000/1000、14/14、clear/漏报清零，长尾改善，当前原生净收益尚无同期证据。`benefit_core_freeze_v063.json` 固定 8025f6b 的 15 个推理模块（版本常量除外）；0.6.4 只做测量/分析，没有替换算法或固定上游代码。
+- 启动采集另在线核对官方 v0.30.0 的 [CLI 单 API 分支](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/cli/serve.py#L139)、[API entry](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/launchers/api_server/entry.py) 和 [日志装饰](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/utils/system_utils.py#L218)。这些只作路径设计依据，未替换或新增固定上游源码副本；实际 argv/环境仍由服务器采集验证。
 
 `source_manifest.json` 记录路径、SHA256 和补充源码下载 URL。固定上游源码只作为开发证据；目标机器若安装了相同版本号的不同补丁，应以 preflight 的源码记录和真实事件决定适配。

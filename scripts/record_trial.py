@@ -17,6 +17,9 @@ def main():
     parser.add_argument("--summary", required=True)
     parser.add_argument("--warmup", required=True)
     parser.add_argument("--backend-epoch", required=True, help="Actual API PID plus its process start time")
+    parser.add_argument("--launch", help="Live launch capture for benefit-v064 experiments")
+    parser.add_argument("--launch-after", help="Post-measurement native launch capture")
+    parser.add_argument("--records", help="Client JSONL records for benefit-v064 reports")
     args = parser.parse_args()
     conditions = json.loads(Path(args.conditions).read_text(encoding="utf-8"))
     summary = json.loads(Path(args.summary).read_text(encoding="utf-8"))
@@ -47,6 +50,16 @@ def main():
             "conditions_sha256": hashlib.sha256(json.dumps(conditions, sort_keys=True).encode()).hexdigest(),
         }
     )
+    if manifest.get("protocol", {}).get("revision") == "benefit-v064":
+        if not args.launch or not args.records or (args.arm == "A0" and not args.launch_after):
+            parser.error("benefit-v064 needs --launch, --records and A0 --launch-after")
+    for name, source in (
+        ("launch", args.launch),
+        ("launch_after", args.launch_after),
+        ("records", args.records),
+    ):
+        if source:
+            manifest["trials"][-1][name] = os.path.relpath(Path(source).resolve(), path.parent)
     save_progress(path, manifest)
     print(str(path))
 

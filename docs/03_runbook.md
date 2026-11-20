@@ -4,7 +4,7 @@
 
 2026-11-19 已收到用户的 A→C 实机汇总，CANN 修正为 9.2.1、M1 已通过。已有该服务的机器先按 [0.2.0 增量操作](06_server_feedback_and_next_steps.md) 继续，无需重复启动一套模型。
 
-后续更新：native/断流/热冷 oracle、lease 与 ARM identity 均已通过。当前按 [0.6.3 P1 诊断](14_p1_diagnostic_trial.md) 完整重启后运行单次 A3，不先跑 smoke，不重复 native 构建。以下保留从零部署说明。
+后续更新：P1 实机已通过。当前按 [0.6.4 同期原生收益](15_current_native_benefit.md) 先捕获近期 P1 的启动证据，再完整重启测纯 A0；不调策略，不重复 native 构建。以下保留从零部署说明。
 
 ## A. 固定环境、确认原服务
 

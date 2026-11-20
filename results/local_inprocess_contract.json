@@ -1,6 +1,6 @@
 {
-  "version": "0.6.3",
-  "verified_at_utc": "2026-11-20T07:55:28.535225+00:00",
+  "version": "0.6.4",
+  "verified_at_utc": "2026-11-20T08:58:45.802484+00:00",
   "scope": "Windows CPU/static verification; pinned native method bodies with lightweight client/request fixtures, no installed vLLM or NPU execution",
   "source": "evidence/upstream_vllm_v0_30_0/vllm/v1/engine/core_client.py",
   "methods": {
@@ -23,7 +23,7 @@
   "plugin_entrypoint_target": "kvcompass_ascend.vllm_plugin:register",
   "entrypoint_target_resolved": true,
   "off_imports_no_vllm": true,
-  "active_config_derived": "tmp/dp4_tp2_active_v063.json",
+  "active_config_derived": "tmp/dp4_tp2_active_v064.json",
   "active_config_sha256": "4b594d71e15c17bc68b23949180d9d934249013864c0b15c5b28fc9906f9b826",
   "derived_config_note": "Derived locally from reported calibrated config; not a digest claim for server files",
   "delivered_modes": [
@@ -64,7 +64,7 @@
     "Fresh-document balanced paired experiment retains cold contamination, failures and missing DONE",
     "Exact opportunity classification, time segments and fallback exclusion"
   ],
-  "server_v061_identity_and_locality_probe": "Locality and ARM identity accepted from user reports",
+  "server_v061_identity_and_locality_probe": "Accepted from user reports",
   "v062_cpu_cases": 18,
   "v062_coverage": [
     "Virtual monotonic clock across ten metadata TTL intervals with continuous verified heartbeats",
@@ -74,7 +74,7 @@
     "Old dispatch/finish under-visibility reconciliation and benchmark counter deltas",
     "Full lease smoke HTTP/journal protocol with virtual idle clock and corrupted-evidence rejection"
   ],
-  "server_v062_lease_and_identity": "Accepted from user report; 23/23 active, 9/9 lease and ARM key equality",
+  "server_v062_lease_and_identity": "Accepted from user report",
   "v063_cpu_cases": 19,
   "v063_coverage": [
     "Existing warmup and benchmark executed via MockTransport through the complete P1 workflow",
@@ -82,5 +82,14 @@
     "Legacy manifest ambiguity, trace/config/epoch/SLO/feedback mismatches rejected",
     "Actual process identity parsing and invalid/duplicate wall-clock span rejection"
   ],
-  "server_v063_P1": "pending"
+  "server_v063_P1": "Accepted from user report; 1000/1000, 14/14, zero TTL/visibility misses",
+  "v064_cpu_cases": 17,
+  "v064_coverage": [
+    "Same-namespace process/parent launch parsing with secret fields excluded",
+    "Pure A0 warmup/benchmark/report via MockTransport with unknown ranks retained",
+    "Time-window, software, SLO, PID, stream and historical-manifest rejection",
+    "Request concentration measures and per-metric directional reports"
+  ],
+  "inference_core_freeze_sha256": "534ee7b4b031724118e7ecc5ba2996df4e0a2ea71c6331509edf3e0315e31cac",
+  "server_v064_native_benefit": "pending"
 }

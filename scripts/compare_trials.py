@@ -108,7 +108,15 @@ def compare(manifest, root, baseline="A0", candidate="A3"):
     output = {}
     for rate, trials in sorted(groups.items()):
         metrics = {}
-        for metric in ("ttft_p99_ms", "arrival_ttft_p99_ms", "e2e_p99_ms", "slo.arrival_goodput_req_s"):
+        for metric in (
+            "ttft_p50_ms",
+            "ttft_p95_ms",
+            "ttft_p99_ms",
+            "arrival_ttft_p99_ms",
+            "e2e_p99_ms",
+            "arrival_e2e_p99_ms",
+            "slo.arrival_goodput_req_s",
+        ):
             deltas = [
                 100 * (value(b, metric) / value(a, metric) - 1)
                 for _, a, b in trials

@@ -116,6 +116,22 @@ def percentile(values, p):
     return values[lo] + (values[hi] - values[lo]) * (index - lo)
 
 
+def request_balance(ranks):
+    known = [str(r) for r in ranks if r is not None]
+    counts = Counter(known)
+    shares = sorted((n / len(known) for n in counts.values()), reverse=True) if known else []
+    return {
+        "known_requests": len(known),
+        "total_requests": len(ranks),
+        "max_share": shares[0] if shares else None,
+        "top_two_share": sum(shares[:2]) if shares else None,
+        "hhi": sum(s * s for s in shares) if shares else None,
+        "scope": (
+            "Observed request distribution only; not execution work or GPU load. Unknown ranks stay unknown."
+        ),
+    }
+
+
 async def run(args):
     if args.rate <= 0 or args.concurrency <= 0:
         raise ValueError("rate/concurrency must be positive")
@@ -295,6 +311,10 @@ async def run(args):
                 "e2e_p99_ms": percentile([r["e2e_ms"] for r in subset], 0.99),
                 "cached_tokens": sum(r.get("cached_tokens") or 0 for r in subset),
                 "completion_tokens": sum((r.get("usage") or {}).get("completion_tokens", 0) for r in subset),
+                "uncached_prompt_tokens": sum(
+                    max(0, (r.get("usage") or {}).get("prompt_tokens", 0) - (r.get("cached_tokens") or 0))
+                    for r in subset
+                ),
             }
             for rank in {r.get("dp_rank") for r in good}
             for subset in [[r for r in good if r.get("dp_rank") == rank]]
@@ -308,6 +328,7 @@ async def run(args):
             Counter(r["fallback_reason"] for r in records if r.get("fallback_reason"))
         ),
         "rank_coverage": sum(r["dp_rank"] is not None for r in good) / len(good) if good else 0,
+        "request_balance": request_balance([r.get("dp_rank") for r in good]),
         "text_event_gap_p99_ms": percentile(
             [gap for r in good for gap in r.get("text_event_gaps_ms", [])], 0.99
         ),
