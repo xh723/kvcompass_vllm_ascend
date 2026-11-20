@@ -77,6 +77,7 @@ class InProcessRuntime:
         self.discovery = Discovery(cfg, make_index(cfg))
         self.policy = RouterPolicy(cfg, self.discovery)
         self.policy.profile_enabled = True
+        self.policy.trusted_token_ids = True
         self.phases = PhaseReservations(self.policy)
         self.journal, self.status_path = Path(journal), Path(status_path)
         self.audit = audit

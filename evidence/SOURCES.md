@@ -16,5 +16,6 @@
 - 0.4.0 补充固定 `vllm/v1/engine/__init__.py`、`vllm/plugins/__init__.py` 与 `vllm/v1/metrics/stats.py`，审计 general plugin、渲染后请求、engine_index 和 PrefillStats 契约。下载 URL 与 SHA256 见 manifest；R2 的 selector/completion/abort CPU 对照执行此前固定的 core_client.py 原函数体。
 - R2 服务器验收反馈：`server_feedback_v040_2026-11-20.json`，18/18 checks、真实 cached=7680、abort 与全计数结清由用户报告。仅收到配置/source SHA 前缀，未补造完整 digest。0.5.0 R3 继续使用相同固定三方法契约，没有下载或替换上游源码。
 - R3 服务器验收反馈：`server_feedback_v050_2026-11-20.json`，23/23、16 dispatch/finish、真实 cached=7680、busy holder 让位、阶段释放和关闭/恢复通过。混合 timing、估计预留与未激活 belief 的解释边界一并记录；0.6.0 尚无服务器测试结果。
+- 后续 0.6.0 服务器反馈：`server_feedback_v060_2026-11-20.json`，native API 23/23、真实事件/metrics 断流 9/9、分组 identity 主导及独立重启的 A0/A3/A4 pilot。单 seed 无净收益、A3 首次失败与重跑均保留说明；raw artifacts 未复制到本机。0.6.1 使用相同固定源码契约与 native binary，未替换上游文件。
 
 `source_manifest.json` 记录路径、SHA256 和补充源码下载 URL。固定上游源码只作为开发证据；目标机器若安装了相同版本号的不同补丁，应以 preflight 的源码记录和真实事件决定适配。

@@ -110,6 +110,7 @@ def analyze_inprocess(rows):
         "actual_cached_feedback": distribution([r.get("actual_cached_tokens") for r in finished]),
         "selected_reuse_claims_with_feedback": len(claims),
         "selected_reuse_shortfalls": sum(actual < claim for claim, actual in claims),
+        "cache_locality": locality_profile(dispatches),
         "shortfall_note": (
             "Includes event staleness and backend reuse constraints; "
             "not a structural nonmember false-hit rate"
@@ -117,6 +118,63 @@ def analyze_inprocess(rows):
         "note": (
             "Stage timings measure request identity/lookup/scoring, not asynchronous directory construction. "
             "Activation does not prove causal benefit."
+        ),
+    }
+
+
+def locality_profile(dispatches):
+    """Describe visible cache asymmetry; unchosen ranks have no actual usage oracle."""
+    valid = [
+        r
+        for r in dispatches
+        if r.get("decision")
+        and not r.get("fallback_reason")
+        and not r.get("bypass")
+        and len(r["decision"].get("matches", [])) >= 2
+    ]
+
+    def count(subset):
+        counts = Counter()
+        gaps = []
+        for row in subset:
+            matches = row["decision"]["matches"]
+            lo, hi = min(matches), max(matches)
+            category = (
+                "all_cold"
+                if hi == 0
+                else "partial_hot_some_cold"
+                if lo == 0
+                else "all_positive_equal"
+                if lo == hi
+                else "all_positive_unequal"
+            )
+            counts[category] += 1
+            gaps.append(hi - lo)
+        n = len(subset)
+        return {
+            "requests": n,
+            "categories": dict(counts),
+            "partial_hot_some_cold_fraction": counts["partial_hot_some_cold"] / n if n else None,
+            "unequal_visible_reuse_fraction": sum(v > 0 for v in gaps) / n if n else None,
+            "max_minus_min_cached_tokens": distribution(gaps),
+        }
+
+    workers = max((len(r["decision"]["matches"]) for r in valid), default=0)
+    n = len(valid)
+    return {
+        **count(valid),
+        "selected_with_decision": len(valid),
+        "queue_estimate_ms_per_rank": {
+            str(rank): distribution(
+                [r["decision"]["queue_ms"][rank] for r in valid if len(r["decision"]["queue_ms"]) > rank]
+            )
+            for rank in range(workers)
+        },
+        "chronological_quarters": [count(valid[i * n // 4 : (i + 1) * n // 4]) for i in range(4)],
+        "scope": (
+            "Request-weighted visible index claims, excluding explicit/bypass/fallback requests; "
+            "not verified cached tokens on unchosen ranks. Native claims may include false hits. "
+            "Use fresh exact shadow on real traffic to estimate opportunity without changing native dispatch."
         ),
     }
 

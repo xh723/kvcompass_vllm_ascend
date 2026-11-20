@@ -1,3 +1,3 @@
 """CPU discovery plane; importing this package does not import torch or torch_npu."""
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"

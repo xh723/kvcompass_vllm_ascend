@@ -1,0 +1,44 @@
+{
+  "passed": true,
+  "architecture": "AMD64",
+  "python": "3.12.14",
+  "results": [
+    {
+      "tokens": 8192,
+      "cuts": [
+        1024,
+        2048,
+        4096,
+        8191
+      ],
+      "identical_keys": true,
+      "validated_reference_p50_us": 567.95,
+      "rendered_uint32_p50_us": 76.75
+    },
+    {
+      "tokens": 32768,
+      "cuts": [
+        4096,
+        8192,
+        16384,
+        32767
+      ],
+      "identical_keys": true,
+      "validated_reference_p50_us": 2349.2,
+      "rendered_uint32_p50_us": 392.35
+    },
+    {
+      "tokens": 131072,
+      "cuts": [
+        16384,
+        32768,
+        65536,
+        131071
+      ],
+      "identical_keys": true,
+      "validated_reference_p50_us": 9569.5,
+      "rendered_uint32_p50_us": 1869.85
+    }
+  ],
+  "scope": "CPU serialization/hash only, not end-to-end TTFT or target ARM performance"
+}

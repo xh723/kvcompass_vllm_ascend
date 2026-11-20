@@ -1,0 +1,82 @@
+{
+  "source": "User-reported server summaries; raw artifacts remain on the server",
+  "received_date_local": "2026-11-20",
+  "version": "0.6.0",
+  "commit_prefix": "72c255f",
+  "pytest_passed": 146,
+  "native_validation": {
+    "passed": true,
+    "empty_after_rebuild": true,
+    "worker_exit": 0,
+    "portability_revision": 1,
+    "dp_hit_rate": 0.985,
+    "nonmember_false_hit_rate": 0.0556,
+    "lookup_p50_us": 1.08,
+    "update_p50_us": 14.4
+  },
+  "native_api": {
+    "passed": true,
+    "checks": "23/23",
+    "dispatches": 16,
+    "finished": 16,
+    "active_selected": 5,
+    "actual_cached_tokens": 7680,
+    "busy_observed": true,
+    "binding": ".build/native_v031/ludo_binding...so",
+    "binding_sha256_prefix": "e67e8bd3",
+    "pending_tracking": 0,
+    "reservations": 0,
+    "journal_queued": 0,
+    "last_error": null,
+    "selection_mixed_p50_us": 24.0,
+    "selection_mixed_p95_us": 1688
+  },
+  "real_observation_faults": {
+    "passed": true,
+    "checks": "9/9",
+    "http_requests": 7,
+    "dispatches": 7,
+    "finished": 7,
+    "events": "PUB/replay TCP cut; stale_events native fallback; active recovery",
+    "metrics": "metrics TCP cut; stale_metrics native fallback; active recovery",
+    "inference": "direct 2411 throughout; actual engine matches; counters drained; no observer error/loss"
+  },
+  "grouped_profile": {
+    "active_samples": 8,
+    "active_selection_p50_us": 1674,
+    "identity_p50_us": 1499,
+    "index_holder_p50_us": 42.6,
+    "queue_score_p50_us": 57.2,
+    "guards_p50_us": 69,
+    "query_cuts_p50": 4,
+    "explicit_rank_samples": 11,
+    "explicit_rank_selection_p50_us": 22.2
+  },
+  "pilot": {
+    "seed": 101,
+    "rate": 2,
+    "requests_per_arm": 1000,
+    "prefix_tokens": 8192,
+    "reset": "independent backend restart and 32/32 cold directed warmup per arm",
+    "conditions_sha256_prefix": "67d56fb6",
+    "arms": {
+      "A0": {"epoch": "78295:1795144007", "success": 1000, "failed": 0, "ttft_p50_ms": 162, "ttft_p95_ms": 737, "ttft_p99_ms": 766, "e2e_p99_ms": 1930, "goodput_req_s": 1.945, "cached_tokens_approx": 6970000},
+      "A3": {"epoch": "86975:1795146174", "success": 1000, "failed": 0, "ttft_p50_ms": 261, "ttft_p95_ms": 636, "ttft_p99_ms": 843, "e2e_p99_ms": 2516, "goodput_req_s": 1.941, "cached_tokens_approx": 7300000, "active_selected": 993},
+      "A4": {"epoch": "82482:1795145080", "success": 1000, "failed": 0, "ttft_p50_ms": 270, "ttft_p95_ms": 736, "ttft_p99_ms": 825, "e2e_p99_ms": 2412, "goodput_req_s": 1.941, "cached_tokens_approx": 7280000, "active_selected": 992, "requests_per_rank": [115, 156, 226, 503]}
+    },
+    "active_journal_coverage": 1,
+    "rank_mismatches": 0,
+    "superseded_trial": "First A3 had one ReadError and incomplete evidence; rejected, independently restarted and rerun. User reports the old entry was removed from the manifest with a note; raw failure artifact remains important.",
+    "conclusion": "No net latency benefit in this one-seed pilot; no CI and no capacity claim"
+  },
+  "limits": [
+    "Reported DP hit rate and structural nonmember false-hit rate are different populations",
+    "Stage medians are not additive; timing sample counts are small",
+    "Higher aggregate cached tokens do not prove persistent partial-rank locality or full replication",
+    "Single-seed differences do not establish native index superiority or long-run efficacy",
+    "Rate 2/s goodput is arrival constrained; not maximum SLO throughput",
+    "Queue/decode coefficients remain placeholders; causality needs further measurement",
+    "A3 rerun must be reported alongside the failed first attempt"
+  ],
+  "acceptance": {"native_api_core": "accepted from user report", "real_observation_outage_and_recovery": "accepted from user report", "net_performance_benefit": "not demonstrated"}
+}

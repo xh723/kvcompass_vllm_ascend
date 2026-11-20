@@ -1,6 +1,6 @@
 {
-  "version": "0.6.0",
-  "verified_at_utc": "2026-11-20T02:31:19.269084+00:00",
+  "version": "0.6.1",
+  "verified_at_utc": "2026-11-20T06:30:07.378403+00:00",
   "scope": "Windows CPU/static verification; pinned native method bodies with lightweight client/request fixtures, no installed vLLM or NPU execution",
   "source": "evidence/upstream_vllm_v0_30_0/vllm/v1/engine/core_client.py",
   "methods": {
@@ -23,7 +23,7 @@
   "plugin_entrypoint_target": "kvcompass_ascend.vllm_plugin:register",
   "entrypoint_target_resolved": true,
   "off_imports_no_vllm": true,
-  "active_config_derived": "tmp/dp4_tp2_active_v060.json",
+  "active_config_derived": "tmp/dp4_tp2_active_v061.json",
   "active_config_sha256": "4b594d71e15c17bc68b23949180d9d934249013864c0b15c5b28fc9906f9b826",
   "derived_config_note": "Derived locally from reported calibrated config; not a digest claim for server files",
   "delivered_modes": [
@@ -56,5 +56,13 @@
   ],
   "server_r2_smoke": "accepted from user report; evidence/server_feedback_v040_2026-11-20.json",
   "server_r3_smoke": "accepted from user report; 23/23 checks and real cached=7680",
-  "server_native_api_and_faults": "pending"
+  "server_native_api_and_faults": "v0.6.0 accepted from user report; 23/23 and 9/9",
+  "v061_cpu_cases": 15,
+  "v061_coverage": [
+    "Independent full-prefix SHA256 oracle at 4/8192/131072 tokens and Unicode namespaces",
+    "C uint32 range/type checks remain active on rendered token fast path",
+    "Fresh-document balanced paired experiment retains cold contamination, failures and missing DONE",
+    "Exact opportunity classification, time segments and fallback exclusion"
+  ],
+  "server_v061_identity_and_locality_probe": "pending"
 }

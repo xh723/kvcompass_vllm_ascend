@@ -4,7 +4,7 @@
 
 2026-11-19 已收到用户的 A→C 实机汇总，CANN 修正为 9.2.1、M1 已通过。已有该服务的机器先按 [0.2.0 增量操作](06_server_feedback_and_next_steps.md) 继续，无需重复启动一套模型。
 
-后续更新：R1 native、R2 shadow、R3 exact active 已由服务器报告通过，当前进入 [0.6.0 native、故障与收益手册](11_native_faults_and_benefit_runbook.md)。该步骤可合并为一次后端重启，无需重建 native；以下保留从零部署说明。
+后续更新：native API 与真实观测断流已通过，单 seed 公平 pilot 无净收益。当前先按 [0.6.1 缓存价值判断](12_locality_oracle_and_pilot_analysis.md) 测真实热/冷收益；不用重复整轮 native 构建。以下保留从零部署说明。
 
 ## A. 固定环境、确认原服务
 

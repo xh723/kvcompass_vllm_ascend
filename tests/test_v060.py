@@ -281,6 +281,10 @@ async def test_inprocess_benchmark_correlates_actual_rank_checks_done_and_report
     )
     assert row["engine_cached_tokens"] == 2 and len(row["text_event_gaps_ms"]) == 1
     assert summary["slo"]["arrival_passed"] == summary["successful"] == 1
+    assert summary["prompt_tokens"] == 3 and summary["completion_tokens"] == 2
+    assert summary["per_rank_client"]["1"]["cached_tokens"] == 2
+    assert summary["per_rank_client"]["1"]["completion_tokens"] == 2
+    assert summary["after_first_token_p99_ms"] >= 0
     observer = module.TimedObserver()
     observer.feed(b'data: {"choices":[{"text":"x"}]}\n\n')
     assert not observer.saw_done

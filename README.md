@@ -2,9 +2,9 @@
 
 本目录包含论文与源码解读、面向你当前机器的实施计划，以及已经编写并在本地 CPU 环境验证的发现与路由服务。目标保持为：昇腾 910B4 单机 8 卡、4 个 DP 实例、每实例 TP=2、Qwen3.5-9B、vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
-**当前版本 0.6.0。服务器已确认 R1 native、R2 shadow、R3 exact active 主闭环通过。** 本版交付同路径 native API、真实观测断流工具、分组计时、2411 压测关联/SLO goodput 和公平配对比较。开发工作空间为 Windows，没有 NPU 或远程服务器连接；本版 native API / 断流实机验收及公平收益待测。尚未完整复现原论文的 CPU tier、跨 region/edge 和迁移规模实验。
+**当前版本 0.6.1。服务器已确认 native API 与真实观测断流验收通过；首轮公平 pilot 未超过原生 DP。** 本版交付显式 hot/cold TTFT 配对、缓存空间差异分析和兼容 key 的 API identity 优化。开发工作空间为 Windows，没有 NPU 或远程服务器连接；本版局部优化的 ARM / 端到端效果待测。尚未完整复现原论文的 CPU tier、跨 region/edge 和迁移规模实验。
 
-当前服务器执行 [native、故障与收益手册](docs/11_native_faults_and_benefit_runbook.md)，可合并 native/断流验收为一次后端重启；无需重建 native binary。插件默认 off，流量直连 2411，2410 保持停止。R3 已由用户报告 23/23、真实 cached=7680、忙 holder 让位与全计数结清通过。
+当前先按 [缓存价值判断与 pilot 分析](docs/12_locality_oracle_and_pilot_analysis.md) 测 R2 热 / R0 冷的实际 TTFT，并分析 exact journal 的命中差距；脚本可对现有空闲 2411 执行。API identity 优化需重启生效，无需重建 native binary。插件默认 off，流量直连 2411，2410 保持停止。
 
 ## 建议阅读顺序
 
@@ -19,6 +19,7 @@
 9. [API 内 shadow 验收](docs/09_inprocess_shadow_runbook.md)：R1 通过记录、0.4.0 插件、启动与 R2 自动验证。
 10. [API 内 active 验收](docs/10_inprocess_active_runbook.md)：R2 通过记录、0.5.0 阶段预留、启动、繁忙持有者与回退验证。
 11. [native、真实断流与收益测试](docs/11_native_faults_and_benefit_runbook.md)：R3 分析、论文功能差距、A4 接入、故障验收与 A0–A4 公平收益命令。
+12. [缓存价值判断与 pilot 分析](docs/12_locality_oracle_and_pilot_analysis.md)：0.6.0 实机结果、负载模型限制、独立热/冷对照、机会统计与 0.6.1 identity 优化。
 
 ## 核心选择
 
@@ -57,7 +58,7 @@ flowchart LR
 | `tests/` | 逻辑、代理、真实上游消息格式和 ZMQ 发布器协议测试 |
 | `evidence/` | 论文全文提取、固定 v0.30.0 上游接口源码及 SHA256 清单 |
 
-本地验证：**146 项 CPU 测试通过**，包含原始 selector/completion/abort 函数体、真实 TCP/ZMQ 断流与恢复、native adapter 生命周期/误判反馈（编译 binding 使用替身）、收益测量与混杂检查。不能替代真实插件和 NPU 验收。记录见 `results/local_verification.json` 和 `results/local_pytest.xml`。
+本地验证：**161 项 CPU 测试通过**，包含原始 selector/completion/abort 函数体、真实 TCP/ZMQ 断流与恢复、native adapter 生命周期/误判反馈（编译 binding 使用替身）、收益测量与混杂检查，以及 key 兼容性和热/冷实验失败保留。不能替代真实插件和 NPU 验收。记录见 `results/local_verification.json` 和 `results/local_pytest.xml`。
 
 ## 最短执行路径
 

@@ -28,14 +28,29 @@ def digest_key(digest) -> int:
     return int.from_bytes(digest.digest()[:8], "little") & KEY_MASK
 
 
-def prefix_keys(tokens: list[int], cuts: list[int], namespace: str) -> dict[int, int]:
+def prefix_keys(
+    tokens: list[int], cuts: list[int], namespace: str, *, trusted_token_ids: bool = False
+) -> dict[int, int]:
     state = new_digest(namespace)
     keys = {}
     previous = 0
+    packed = None
+    if trusted_token_ids:
+        # Only the API's already-rendered vLLM uint32 token list takes this path.
+        # struct still checks range/type in C; do not repeat the Python validation
+        # loop for every request. No prompt or digest is retained across requests.
+        limit = 0
+        for cut in cuts:
+            if cut > len(tokens):
+                break
+            limit = max(limit, cut)
+        packed = memoryview(struct.pack(f"<{limit}I", *tokens[:limit]))
     for cut in cuts:
         if cut > len(tokens):
             break
-        state.update(token_bytes(tokens[previous:cut]))
+        state.update(
+            packed[previous * 4 : cut * 4] if packed is not None else token_bytes(tokens[previous:cut])
+        )
         keys[cut] = digest_key(state)
         previous = cut
     return keys

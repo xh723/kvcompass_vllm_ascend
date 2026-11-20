@@ -57,6 +57,7 @@ class RouterPolicy:
         self.idle_since = [time.monotonic()] * cfg.workers
         self.rotation = 0
         self.profile_enabled = False
+        self.trusted_token_ids = False
         self.lookup_timing_us = {}
 
     def update_metrics(self, text: str) -> None:
@@ -93,7 +94,7 @@ class RouterPolicy:
             return matches, tiers
         # A generation request needs the final prompt position to produce logits.
         cuts = self.discovery.query_cuts(len(tokens))
-        keys = prefix_keys(tokens, cuts, self.cfg.namespace)
+        keys = prefix_keys(tokens, cuts, self.cfg.namespace, trusted_token_ids=self.trusted_token_ids)
         hashed = time.perf_counter_ns() if started else 0
         for cut, key in keys.items():
             packed = self.discovery.index.lookup(key)

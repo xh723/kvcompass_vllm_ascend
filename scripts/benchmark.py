@@ -272,6 +272,23 @@ async def run(args):
         "usage_coverage": len(usage) / len(good) if good else 0,
         "cache_feedback_coverage": len(cached) / len(good) if good else 0,
         "cached_tokens": sum(cached),
+        "prompt_tokens": sum(u.get("prompt_tokens", 0) for u in usage),
+        "completion_tokens": sum(u.get("completion_tokens", 0) for u in usage),
+        "completion_tokens_p50": percentile([u.get("completion_tokens", 0) for u in usage], 0.5),
+        "completion_tokens_p99": percentile([u.get("completion_tokens", 0) for u in usage], 0.99),
+        "after_first_token_p99_ms": percentile([r["e2e_ms"] - r["ttft_ms"] for r in good], 0.99),
+        "per_rank_client": {
+            str(rank): {
+                "requests": len(subset),
+                "ttft_p50_ms": percentile([r["ttft_ms"] for r in subset], 0.5),
+                "ttft_p99_ms": percentile([r["ttft_ms"] for r in subset], 0.99),
+                "e2e_p99_ms": percentile([r["e2e_ms"] for r in subset], 0.99),
+                "cached_tokens": sum(r.get("cached_tokens") or 0 for r in subset),
+                "completion_tokens": sum((r.get("usage") or {}).get("completion_tokens", 0) for r in subset),
+            }
+            for rank in {r.get("dp_rank") for r in good}
+            for subset in [[r for r in good if r.get("dp_rank") == rank]]
+        },
         "routed_requests_per_rank": dict(Counter(r["dp_rank"] for r in good)),
         "journal_correlation": correlation,
         "inprocess_routing_modes": dict(

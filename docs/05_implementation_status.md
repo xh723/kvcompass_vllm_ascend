@@ -2,7 +2,7 @@
 
 本次在当前目录实际创建了 Python 项目、部署脚本、协议适配和测试。工作空间为 Windows AMD64 / Python 3.12，未连接目标 910B4 服务器。以下区分源代码完成、本地验证与真实设备验收。
 
-服务器已反馈 R1 native、R2 shadow 与 R3 exact active 通过，R3 包括 23/23、真实 cached=7680、busy holder 让位和全计数结清。0.6.0 交付同路径 native、观测 TCP 断流、分组计时和公平收益工具；本版实机待测。CANN 为 9.2.1，beta 已校准，探索性性能表仍有残留缓存混杂。下一轮见 [最新手册](11_native_faults_and_benefit_runbook.md)。
+服务器已反馈 R1/R2/R3、0.6.0 native API 23/23 与真实断流 9/9 通过。独立重启/冷 warmup 的单 seed 公平 pilot 中 A3/A4 没有超过 A0；早期残留缓存混杂结果不用于反驳该结果。0.6.1 交付 hot/cold 实测、空间差异统计与 key 兼容的 API identity 优化；局部优化的设备效果待测。CANN 为 9.2.1，beta 已校准，queue/running 仍是近似占位。下一轮见 [最新手册](12_locality_oracle_and_pilot_analysis.md)。
 
 ## 已实现的主路径
 
@@ -18,7 +18,7 @@
 | 可靠性 | seq 去重、gap 重放、buffer 不足清空、断线重连清空、idle replay 心跳 |
 | OpenAI 代理 | text/chat/token IDs、tokenize、SSE 原字节转发、usage 观察、错误/取消释放预留 |
 | API 内 shadow | 默认 off、installed AST guard、原 selector 一次、输出/abort 观察、无预留；R2 已由服务器报告通过 |
-| API 内 active | exact 的临时 rank/唯一登记、阶段释放、abort、人工回退及清理已通过；native 和真实观测断流本版待实机验收 |
+| API 内 active | exact/native 的临时 rank/唯一登记、阶段释放、abort、人工回退与真实观测断流恢复已由服务器报告通过 |
 | 收益工具 | 同一 2411 的 A0–A4 启动开关、实际 rank/cache 关联、SLO goodput、分组计时、重启/cold-warmup 记录和 seed 配对比较 |
 | 实验工具 | 四 rank APC smoke、事件捕获/回放、冷 prefill 校准、合成 trace、Poisson 压测与分位数 |
 
@@ -28,7 +28,7 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 
 最终结构化记录：[local_verification.json](../results/local_verification.json)；逐用例记录：[local_pytest.xml](../results/local_pytest.xml)。
 
-- **146 项本地 CPU 测试通过**；固定上游 selector/completion/abort、真实 TCP/ZMQ 断流恢复、native adapter 误判反馈与收益比较参与执行，编译 binding/引擎对象为轻量替身。native 实际 C++、R2/R3 设备验收来自用户反馈，开发端未代跑。
+- **161 项本地 CPU 测试通过**；固定上游 selector/completion/abort、真实 TCP/ZMQ 断流恢复、native adapter 误判反馈、收益比较、独立 full-prefix digest oracle 与热/冷配对协议参与执行，编译 binding/引擎对象为轻量替身。native 实际 C++、API/故障设备验收来自用户反馈，开发端未代跑。
 - Ruff 静态检查和格式检查通过。
 - `serve_backend.sh`、`serve_shadow.sh`、`serve_active.sh` 通过 Git Bash 的 `bash -n` 语法检查。
 - 项目 Python 文件完成 AST 语法检查，初始 DP4 配置通过显式验证。
@@ -52,11 +52,11 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 | Native Ludo | 0.3.1 default unsigned-char 编译、first insert、2000 更新/rebuild/清空、真实 replay/APC 通过；nonmember false hits=5.56%，原样保留 |
 | API 内 R2 | 用户报告 0.4.0 插件加载、真实缓存/stream/abort、原生 inflight 清理 18/18 通过 |
 | API 内 R3 | 用户报告 0.5.0 23/23，真实 active、忙 holder、阶段释放、人工回退与全计数结清通过 |
-| API native / 观测断流 | 0.6.0 代码与 CPU 回归通过；按 docs/11 验收，公平收益尚未测得 |
+| API native / 观测断流 | 0.6.0 已有实机验收；公平 pilot 无净收益，先按 docs/12 验证机会和负载模型 |
 | CPU DRAM | host KV 内存、真实 NPU copy 完成事件、所有 hybrid groups、TP2 一致性、gamma 和 graph 组合验收 |
 | 主动副本 | 当前为默认关闭的 streaming prompt-shipping 实验；尚无副本落 DRAM 或 tensor 迁移实现 |
 
-因此，**HBM 发现、代理联合路由、native 索引及 API 内 exact active 已有用户报告的实机主路径验证，WAN、DRAM 与复制场景尚未完整复现。** 下一轮按 [0.6.0 手册](11_native_faults_and_benefit_runbook.md) 验证内嵌 native、真实断流与收益；M6 单独进行。
+因此，**HBM 发现、代理联合路由、native 索引及 API 内 exact/native active 已有用户报告的实机主路径验证，WAN、DRAM 与复制场景尚未完整复现。** 下一轮按 [0.6.1 手册](12_locality_oracle_and_pilot_analysis.md) 判断缓存价值与真实流量机会；M6 暂不优先扩展。
 
 当前顺序为：API 内 exact shadow → active → 原始/观测/shadow/exact/native 的公平主测 → 第二拓扑与独立 CPU/offload。2410 仍可用于开销定位。observed 需要测量目录与查询长度数。native 缺 binding 或旧 revision 时启动失败；运行中 CP/DP 应用失败会禁用亲和并暴露错误，不切换 exact 冒充 native。
 
