@@ -78,6 +78,8 @@ def correlate(records, journal, pid):
                     selection_stages=event.get("timing_us"),
                     capacity_price=decision.get("capacity_price"),
                     effective_belief=decision.get("effective_belief"),
+                    cache_matches_per_rank=decision.get("matches"),
+                    estimated_queue_ms_per_rank=decision.get("queue_ms"),
                     claimed_cached_tokens=(decision.get("matches") or [0] * 16)[event["dispatch_rank"]],
                 )
             elif event["type"] == "finish":
@@ -147,6 +149,7 @@ async def run(args):
         if args.expect_index and (not before or before.get("index_backend") != args.expect_index):
             raise RuntimeError("router index does not match --expect-index")
         start = time.perf_counter()
+        started_at_unix = time.time()
         with output.open("w", encoding="utf-8") as stream:
 
             async def one(index, body, planned):
@@ -158,10 +161,12 @@ async def run(args):
                     "dp_rank": None,
                     "ttft_ms": None,
                     "client_request_id": uuid.uuid4().hex,
+                    "planned_offset_s": max(0, planned - start),
                 }
                 try:
                     async with semaphore:
                         sent = time.perf_counter()
+                        row["sent_offset_s"] = sent - start
                         row["client_queue_ms"] = max(0, (sent - planned) * 1000)
                         body = {
                             **body,
@@ -217,6 +222,7 @@ async def run(args):
                 jobs.append(asyncio.create_task(one(index, body, planned)))
             await asyncio.gather(*jobs)
         elapsed = time.perf_counter() - start
+        finished_at_unix = time.time()
         if status_file:
             ended = time.time()
             deadline = time.monotonic() + 5
@@ -254,6 +260,10 @@ async def run(args):
         "successful": len(good),
         "failures": len(records) - len(good),
         "elapsed_s": elapsed,
+        "started_at_unix": started_at_unix,
+        "finished_at_unix": finished_at_unix,
+        "concurrency": args.concurrency,
+        "timeout_s": args.timeout,
         "completed_req_s": len(good) / elapsed,
         "ttft_p50_ms": percentile(ttft, 0.5),
         "ttft_p95_ms": percentile(ttft, 0.95),

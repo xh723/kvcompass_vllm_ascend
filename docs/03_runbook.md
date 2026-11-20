@@ -4,7 +4,7 @@
 
 2026-11-19 已收到用户的 A→C 实机汇总，CANN 修正为 9.2.1、M1 已通过。已有该服务的机器先按 [0.2.0 增量操作](06_server_feedback_and_next_steps.md) 继续，无需重复启动一套模型。
 
-后续更新：native API、真实观测断流、32K 热冷配对已通过，单 seed 公平 pilot 无净收益。当前按 [0.6.2 目录 lease 修复](13_visibility_lease_and_investment_plan.md) 审计旧 A3，再一次重启验证跨 TTL 保留；不用重复 native 构建。以下保留从零部署说明。
+后续更新：native/断流/热冷 oracle、lease 与 ARM identity 均已通过。当前按 [0.6.3 P1 诊断](14_p1_diagnostic_trial.md) 完整重启后运行单次 A3，不先跑 smoke，不重复 native 构建。以下保留从零部署说明。
 
 ## A. 固定环境、确认原服务
 

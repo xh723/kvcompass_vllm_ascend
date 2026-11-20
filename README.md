@@ -2,9 +2,9 @@
 
 本目录包含论文与源码解读、面向你当前机器的实施计划，以及已经编写并在本地 CPU 环境验证的发现与路由服务。目标保持为：昇腾 910B4 单机 8 卡、4 个 DP 实例、每实例 TP=2、Qwen3.5-9B、vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
-**当前版本 0.6.2。32K 热冷配对已证明缓存复用价值；8K pilot 的“全冷增多”尚不能归因于副本扩散。** 本版修复健康事件流仍每 120s 遗忘目录的缺陷，增加失效日志、backend cache 对账和跨 TTL 验收。native API / 真实断流已由服务器报告通过；本修复及 API identity 优化的设备效果待测。开发端为 Windows，无 NPU / 远程服务器连接。CPU tier、跨 region/edge 和迁移规模实验仍未完整复现。
+**当前版本 0.6.3。服务器已量化确认旧目录漏报，并验收 lease 修复与 ARM identity 优化。** 本版交付一次命令的同 trace A3 诊断：读取旧 manifest、全冷预热、压测、可见性/负载预测对账和历史版本变化；不改评分系数。P1 与净收益仍待测。开发端为 Windows，无 NPU / 远程服务器连接。CPU tier、跨 region/edge 和迁移规模实验仍未完整复现。
 
-当前先按 [目录 lease 修复与投入计划](docs/13_visibility_lease_and_investment_plan.md) 离线审计旧 A3，然后一次重启验证跨 TTL 保留和 API identity。无需重建 native binary。插件默认 off，流量直连 2411，2410 保持停止。
+当前按 [P1 诊断试验](docs/14_p1_diagnostic_trial.md) 再完整重启一次，直接运行新 runner；不要在此 trial 前再跑 smoke。无需重建 native binary。插件默认 off，流量直连 2411，2410 保持停止。
 
 ## 建议阅读顺序
 
@@ -21,6 +21,7 @@
 11. [native、真实断流与收益测试](docs/11_native_faults_and_benefit_runbook.md)：R3 分析、论文功能差距、A4 接入、故障验收与 A0–A4 公平收益命令。
 12. [缓存价值判断与 pilot 分析](docs/12_locality_oracle_and_pilot_analysis.md)：0.6.0 实机结果、负载模型限制、独立热/冷对照、机会统计与 0.6.1 identity 优化。
 13. [目录 lease 修复与投入计划](docs/13_visibility_lease_and_investment_plan.md)：0.6.1 汇总复核、零声明与实际缓存对账、健康流 TTL 修复、跨 TTL 验收和后续投入顺序。
+14. [P1 同 trace A3 诊断](docs/14_p1_diagnostic_trial.md)：0.6.2 审核、一次命令的干净试验、历史 A3 对照、预测误差与后续分支。
 
 ## 核心选择
 
@@ -59,7 +60,7 @@ flowchart LR
 | `tests/` | 逻辑、代理、真实上游消息格式和 ZMQ 发布器协议测试 |
 | `evidence/` | 论文全文提取、固定 v0.30.0 上游接口源码及 SHA256 清单 |
 
-本地验证：**179 项 CPU 测试通过**，包含原始 selector/completion/abort、真实 TCP/ZMQ、native adapter 替身、收益比较、identity 兼容性、热冷协议，以及虚拟时钟长时间 lease、真实空 replay 续期与 backend 反馈对账。不能替代 NPU 验收。记录见 `results/local_verification.json` 和 `results/local_pytest.xml`。
+本地验证：**198 项 CPU 测试通过**，包含原始生命周期、真实 TCP/ZMQ、native adapter 替身、identity / lease 回归，以及通过 MockTransport 执行预热→原 benchmark→P1 审计、拒绝初态污染和缺失响应。不能替代 NPU 验收。记录见 `results/local_verification.json` 和 `results/local_pytest.xml`。
 
 ## 最短执行路径
 

@@ -1,0 +1,70 @@
+{
+  "source": "User-reported server summaries; raw artifacts remain on server",
+  "received_date_local": "2026-11-20",
+  "backend_version": "0.6.2",
+  "backend_state": "2411 exact active; direct event and metrics connections, no relay",
+  "old_a3_audit": {
+    "path": "results/A3_visibility_audit_v062.json",
+    "pid": 86975,
+    "benchmark_elapsed_s_approx": 514,
+    "metadata_ttl_clear_delta": 16,
+    "no_visible_reuse_requests": 468,
+    "no_visible_reuse_with_actual_hit": 423,
+    "selected_zero_claim_with_actual_hit": 427,
+    "reported_missed_token_sum": 3279360,
+    "unusable_or_missing_feedback": 0,
+    "partial_visible_requests": 525,
+    "all_positive_requests": 0
+  },
+  "active_smoke": {
+    "path": "results/inprocess_active_smoke_v062.json",
+    "passed": true,
+    "checks": "23/23",
+    "mixed_selection_p50_us": 24.1,
+    "mixed_selection_p95_us": 449
+  },
+  "metadata_lease": {
+    "path": "results/metadata_lease_v062.json",
+    "passed": true,
+    "checks": "9/9",
+    "idle_s": 125.0,
+    "ttl_s": 120,
+    "all_ranks_continuously_fresh": true,
+    "periodic_ttl_clears": 0,
+    "active_retained_holder_before_engine_relearning": true,
+    "real_cached_feedback": "both client and EngineCore",
+    "http_dispatch_finish_counts": [3, 3, 3],
+    "drained": true
+  },
+  "grouped_profile": {
+    "path": "results/inprocess_profile_v062.json",
+    "active_samples": 7,
+    "active_selection_p50_us": 441.7,
+    "active_identity_p50_us": 298.6,
+    "active_index_p50_us": 18.6,
+    "explicit_rank_samples": 10,
+    "explicit_rank_selection_p50_us": 22.0
+  },
+  "identity_microbenchmark": {
+    "path": "results/identity_v062.json",
+    "architecture": "aarch64",
+    "passed": true,
+    "keys_identical_to_reference": true,
+    "reference_p50_us_8k_32k_128k": [1510, 6118, 25320],
+    "fast_path_p50_us_8k_32k_128k": [214, 1124, 5034]
+  },
+  "review_limits": [
+    "16 is an aggregate invalidation counter delta; about four clears per rank is consistent with the old implementation",
+    "423 all-zero-directory requests and 427 selected-zero-slot requests are different populations",
+    "The reported token sum's exact JSON field was not provided; 3279360 equals 427*7680 and must not automatically be attributed to the 423-request subset",
+    "Grouped selection samples are small; mixed P95 and microbenchmark speedup are not end-to-end TTFT gains",
+    "Under-visibility is quantitatively confirmed; its causal share in latency regression is not isolated",
+    "The next historical A3 comparison combines TTL and identity changes and is not an A0 net-benefit experiment"
+  ],
+  "acceptance": {
+    "old_ttl_under_visibility": "confirmed from user audit and prior source regression",
+    "lease_on_npu": "accepted from user report",
+    "identity_fast_path_on_arm": "accepted from user report",
+    "p1_diagnostic_or_net_performance": "not yet executed"
+  }
+}

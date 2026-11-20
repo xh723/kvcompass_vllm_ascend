@@ -1,5 +1,7 @@
 # 0.6.2：修复目录定时遗忘，再判断后续投入
 
+更新：本页五项已由服务器报告通过，TTL 漏报已量化、lease 和 ARM identity 已验收。当前按 [0.6.3 P1 手册](14_p1_diagnostic_trial.md) 做同 trace A3 诊断；本页保留修复与验证过程。
+
 ## 1. 核实这轮结果
 
 用户报告见 `evidence/server_feedback_v061_2026-11-20.json`。原始产物仍在服务器，本地核实的是汇总内部的一致性、代码行为和 CPU 回归，不能替代重读服务器 raw JSON。

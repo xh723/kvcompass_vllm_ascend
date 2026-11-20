@@ -18,5 +18,6 @@
 - R3 服务器验收反馈：`server_feedback_v050_2026-11-20.json`，23/23、16 dispatch/finish、真实 cached=7680、busy holder 让位、阶段释放和关闭/恢复通过。混合 timing、估计预留与未激活 belief 的解释边界一并记录；0.6.0 尚无服务器测试结果。
 - 后续 0.6.0 服务器反馈：`server_feedback_v060_2026-11-20.json`，native API 23/23、真实事件/metrics 断流 9/9、分组 identity 主导及独立重启的 A0/A3/A4 pilot。单 seed 无净收益、A3 首次失败与重跑均保留说明；raw artifacts 未复制到本机。0.6.1 使用相同固定源码契约与 native binary，未替换上游文件。
 - 0.6.1 探测反馈：`server_feedback_v061_2026-11-20.json`，32K 热冷配对 12/12、hot cached=32640 / cold=0；后端仍是 0.6.0。A3 的 525 partial / 468 全零声明不支持全副本同热归因；0.6.2 修复健康流定时目录遗忘，旧 trial 的具体影响需用 counter delta 与实际 cache 反馈审计。本轮未替换任何上游源码。
+- 0.6.2 验收反馈：`server_feedback_v062_2026-11-20.json`，旧 A3 clear=16、423/468 全零目录请求实际命中；lease 125s 与 ARM identity key 一致性通过。427 个 selected-zero 请求与 token 总量按独立口径记录；精确总量字段尚需以 raw JSON 为准。0.6.3 只增加 P1 流程与测量，没有替换固定上游源码或调整评分系数。
 
 `source_manifest.json` 记录路径、SHA256 和补充源码下载 URL。固定上游源码只作为开发证据；目标机器若安装了相同版本号的不同补丁，应以 preflight 的源码记录和真实事件决定适配。

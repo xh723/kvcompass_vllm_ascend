@@ -7,10 +7,10 @@ import time
 from pathlib import Path
 
 import httpx
+from benchmark import TimedObserver
 
 from kvcompass_ascend.config import Config
 from kvcompass_ascend.index import token_bytes
-from kvcompass_ascend.service import ResponseObserver
 
 
 def unique_prefixes(rows, length):
@@ -32,7 +32,7 @@ def unique_prefixes(rows, length):
 def warm(cfg, prefixes, client, result, require_cold=False):
     for family, prefix in enumerate(prefixes):
         rank = family % cfg.workers
-        observer = ResponseObserver()
+        observer = TimedObserver()
         started = time.perf_counter()
         with client.stream(
             "POST",
@@ -56,11 +56,20 @@ def warm(cfg, prefixes, client, result, require_cold=False):
                 "rank": rank,
                 "tokens": len(prefix),
                 "cached_tokens": observer.cached,
+                "prefix_sha256": hashlib.sha256(token_bytes(prefix)).hexdigest(),
+                "complete_stream": observer.saw_done,
                 "e2e_ms": (time.perf_counter() - started) * 1000,
             }
         )
-        if observer.error or observer.first_token_at is None or observer.cached is None:
-            raise RuntimeError("warmup requires a generated token and actual cached_tokens usage")
+        if (
+            observer.error
+            or observer.first_token_at is None
+            or observer.cached is None
+            or not observer.saw_done
+        ):
+            raise RuntimeError(
+                "warmup requires a generated token, actual cached_tokens usage and complete DONE"
+            )
         if require_cold and observer.cached != 0:
             raise RuntimeError("cohort is not cold; use a new cohort tag and do not reuse a prior trace")
     result["passed"] = True

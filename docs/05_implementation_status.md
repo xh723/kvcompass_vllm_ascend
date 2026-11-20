@@ -2,7 +2,7 @@
 
 本次在当前目录实际创建了 Python 项目、部署脚本、协议适配和测试。工作空间为 Windows AMD64 / Python 3.12，未连接目标 910B4 服务器。以下区分源代码完成、本地验证与真实设备验收。
 
-服务器已反馈 R1/R2/R3、native API 23/23、真实断流 9/9 与 32K 热冷 12/12 通过；推理后端仍是 0.6.0。独立重启的单 seed pilot 中 A3/A4 没有超过 A0，且目录全零增多不能解释为副本扩散。0.6.2 修复健康流每 120s 遗忘目录，并加入反馈对账和跨 TTL 验收；设备效果待测。CANN 为 9.2.1，beta 仅为旧长度范围校准，queue/running 仍是近似占位。下一轮见 [最新手册](13_visibility_lease_and_investment_plan.md)。
+服务器已验收 native/断流/32K 热冷 oracle、0.6.2 lease 与 ARM identity。旧 A3 TTL clear=16、零目录声明 423/468 实际命中，确认目录漏报；旧版本 pilot 无净收益的记录保留。0.6.3 提供同 trace P1 runner 和预测误差诊断，不改评分系数；实机待测。CANN 为 9.2.1，beta 仅为旧长度范围校准，queue/running 仍是近似占位。下一轮见 [最新手册](14_p1_diagnostic_trial.md)。
 
 ## 已实现的主路径
 
@@ -28,7 +28,7 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 
 最终结构化记录：[local_verification.json](../results/local_verification.json)；逐用例记录：[local_pytest.xml](../results/local_pytest.xml)。
 
-- **179 项本地 CPU 测试通过**；固定上游协议/生命周期、真实 TCP/ZMQ、native adapter 替身、收益比较、digest oracle、热冷协议、虚拟时钟 lease、真实空 replay 续期、失效日志和 backend 可见性对账参与执行。真实 C++ / NPU 验收来自用户反馈，开发端未代跑；虚拟长时间回归不是实机 soak。
+- **198 项本地 CPU 测试通过**；原始生命周期、真实 TCP/ZMQ、native adapter 替身、identity、虚拟 lease 和反馈对账保留，新增 MockTransport 的预热→原 benchmark→P1 审计、输入/epoch/配置/响应完整性校验。真实 C++ / NPU 验收来自用户反馈，开发端未代跑。
 - Ruff 静态检查和格式检查通过。
 - `serve_backend.sh`、`serve_shadow.sh`、`serve_active.sh` 通过 Git Bash 的 `bash -n` 语法检查。
 - 项目 Python 文件完成 AST 语法检查，初始 DP4 配置通过显式验证。
@@ -52,11 +52,11 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 | Native Ludo | 0.3.1 default unsigned-char 编译、first insert、2000 更新/rebuild/清空、真实 replay/APC 通过；nonmember false hits=5.56%，原样保留 |
 | API 内 R2 | 用户报告 0.4.0 插件加载、真实缓存/stream/abort、原生 inflight 清理 18/18 通过 |
 | API 内 R3 | 用户报告 0.5.0 23/23，真实 active、忙 holder、阶段释放、人工回退与全计数结清通过 |
-| API native / 观测断流 | 0.6.0 已实机验收；0.6.2 优先修复目录可见性，公平 pilot 旧负面结果保留 |
+| API native / 观测断流 | 已实机验收；lease 和 identity 也已通过，P1 诊断待执行，旧负面结果保留 |
 | CPU DRAM | host KV 内存、真实 NPU copy 完成事件、所有 hybrid groups、TP2 一致性、gamma 和 graph 组合验收 |
 | 主动副本 | 当前为默认关闭的 streaming prompt-shipping 实验；尚无副本落 DRAM 或 tensor 迁移实现 |
 
-因此，**HBM 发现、代理联合路由、native 索引及 API 内 exact/native active 已有用户报告的实机主路径验证，WAN、DRAM 与复制场景尚未完整复现。** 下一轮按 [0.6.2 手册](13_visibility_lease_and_investment_plan.md) 修复目录生命周期并审计旧性能归因；M6 暂不优先扩展。
+因此，**HBM / native / API 生命周期和 lease 修复已有用户报告的实机验证，WAN、DRAM 与复制场景尚未完整复现。** 下一轮按 [0.6.3 手册](14_p1_diagnostic_trial.md) 诊断同 trace A3 的变化，再决定负载模型与公平主测；M6 暂不扩展。
 
 当前顺序为：API 内 exact shadow → active → 原始/观测/shadow/exact/native 的公平主测 → 第二拓扑与独立 CPU/offload。2410 仍可用于开销定位。observed 需要测量目录与查询长度数。native 缺 binding 或旧 revision 时启动失败；运行中 CP/DP 应用失败会禁用亲和并暴露错误，不切换 exact 冒充 native。
 

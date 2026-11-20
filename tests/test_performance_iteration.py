@@ -157,7 +157,8 @@ def test_native_synchronous_rebuild_measures_snapshot_apply():
     assert native.rebuild_max_ms >= 0
 
 
-def test_warmup_requires_real_cold_usage_and_unique_token_prefixes(cfg):
+def test_warmup_requires_real_cold_usage_and_unique_token_prefixes(cfg, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     module = script("warm_workload")
     prefixes = module.unique_prefixes([{"prompt": [1, 2, 3]}, {"prompt": [1, 2, 4]}], 2)
     assert prefixes == [[1, 2]]
@@ -169,6 +170,7 @@ def test_warmup_requires_real_cold_usage_and_unique_token_prefixes(cfg):
             200,
             content=(
                 b'data: {"choices":[{"text":"x"}],"usage":{"prompt_tokens_details":{"cached_tokens":1}}}\n\n'
+                b"data: [DONE]\n\n"
             ),
         )
 

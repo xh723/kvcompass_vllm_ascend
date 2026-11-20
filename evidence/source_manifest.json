@@ -257,10 +257,14 @@
     {
       "path": "KVCompass_vllm_ascend/evidence/server_feedback_v061_2026-11-20.json",
       "sha256": "9324ab4c5ce868c4a869b99ba936286dec31ddeeeea9b4aeb5f0690fff58e7fd"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/server_feedback_v062_2026-11-20.json",
+      "sha256": "940d5c7c0b8b6fb5b4f50b4b47ce8c42da3ca2b7bf388de46403374803ab666d"
     }
   ],
   "author_git_head": "dd2bf779b66dc850fb8db65d978e3bf54a81184e",
-  "verified_at_utc": "2026-11-20T06:59:36.996567+00:00",
+  "verified_at_utc": "2026-11-20T07:55:28.535225+00:00",
   "note": "Hashes identify audited source files, not installed NPU runtime versions.",
   "deployment_cann": {
     "version": "9.2.1",
