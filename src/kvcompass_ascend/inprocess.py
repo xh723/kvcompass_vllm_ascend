@@ -430,6 +430,7 @@ class InProcessRuntime:
             "policy": self.cfg.policy,
             "load_model": self.cfg.load_model,
             "phase_load_model": self.cfg.phase_load_model,
+            "beta_ms_per_token": list(self.cfg.beta_ms_per_token),
             "affinity_admission": {
                 "mode": admission_mode(self.cfg),
                 "enabled": self.cfg.affinity_admission_enabled,

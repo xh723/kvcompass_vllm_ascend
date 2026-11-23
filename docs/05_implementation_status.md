@@ -2,7 +2,7 @@
 
 本次在当前目录实际创建了 Python 项目、部署脚本、协议适配和测试。工作空间为 Windows AMD64 / Python 3.12，未连接目标 910B4 服务器。以下区分源代码完成、本地验证与真实设备验收。
 
-最新 0.9.0 服务器反馈：阶段系数标定总体 MAE 改善，但 rank0 的 P95 误差与一个超界样本使候选被拒绝，未启用 V3。0.9.1 优先拆分复用优势门控与固定在途上限，提供不依赖拟合的 V4，按 [新对照手册](21_reuse_only_ablation.md) 做同版 V1/V4。正式性能继续使用现有 AISBench、原始语料、512 输出、C64，CANN 仍为 9.2.1。
+最新 0.9.1 服务器反馈：V4 改善 30% 的 TPOT/E2E 尾部，但 80% 相对同版 V1 吞吐约下降 10.2%，未成为统一默认。0.9.2 提供同构副本共享 beta 的单因素 V5，只改变已有控制配置的 beta 向量；默认仍是 V1，新候选实机收益待测。按 [V5 手册](22_shared_beta_ablation.md) 只新跑候选，30% 固定 A0 t03，其他组沿用已固定基线。AISBench、原始语料、512 输出、C64 和 CANN 9.2.1 不变。
 
 ## 已实现的主路径
 
@@ -20,9 +20,10 @@
 | API 内 shadow | 默认 off、installed AST guard、原 selector 一次、输出/abort 观察、无预留；R2 已由服务器报告通过 |
 | API 内 active | exact/native 的临时 rank/唯一登记、阶段释放、abort、人工回退与真实观测断流恢复已由服务器报告通过 |
 | 保守亲和准入 | 0.8.0 可开关、默认关闭；无相对复用/在途偏差过大时原生一次派发，CPU 生命周期回归通过，实机收益待测 |
-| 独立复用门控 | 0.9.1 支持 null 在途上限，仅检查复用优势；保留联合评分与原生生命周期，实机收益待同版对照 |
+| 独立复用门控 | 0.9.1 支持 null 在途上限；实机低复用尾部改善、高复用保留门槛未通过，保持可选 |
+| 共享 beta 配置 | 0.9.2 可选同构先验，只改变 beta 向量，保留评分与工作量队列；CPU 原生生命周期验证通过，实机收益待测 |
 | 阶段竞争诊断 | 单 PID 的 monotonic 时间线、逐 rank 时间加权占用和混合阶段暴露；缺失/重复/坏时钟显式标记，不冒充 GPU 时间 |
-| 业务日志阶段模型 | 0.9.0 离线非负拟合、独立 epoch 验证、上下文/输出/并发范围保护；默认不启用，预测误差与实际收益分开验收 |
+| 业务日志阶段模型 | 0.9.0 独立验证未通过，未启用 V3；代码作为可选实验保留，不作为当前性能试验前置 |
 | 收益工具 | 同一 2411 的 A0–A4 启动开关、实际 rank/cache 关联、SLO goodput、分组计时、重启/cold-warmup 记录和 seed 配对比较 |
 | 实验工具 | 四 rank APC smoke、事件捕获/回放、冷 prefill 校准、合成 trace、Poisson 压测与分位数 |
 
@@ -30,7 +31,7 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 
 ## 本地实际执行结果
 
-0.9.1 本地 347 项 CPU 测试及 Ruff 检查通过；生成报告不再提交。历史 0.8.0 结构化记录：[local_verification.json](../results/local_verification.json)；逐用例记录：[local_pytest.xml](../results/local_pytest.xml)。
+0.9.2 本地 359 项 CPU 测试及 Ruff 检查通过；生成报告不再提交。历史 0.8.0 结构化记录：[local_verification.json](../results/local_verification.json)；逐用例记录：[local_pytest.xml](../results/local_pytest.xml)。
 
 - **0.8.0 共 302 项本地 CPU 测试通过**；新增 25 项准入、原生生命周期、实际 token 计数、67 切点及时间线证据回归。真实 C++ / NPU 验收来自用户反馈，开发端未代跑新版本。
 - Ruff 静态检查和格式检查通过。
@@ -60,7 +61,7 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 | CPU DRAM | host KV 内存、真实 NPU copy 完成事件、所有 hybrid groups、TP2 一致性、gamma 和 graph 组合验收 |
 | 主动副本 | 当前为默认关闭的 streaming prompt-shipping 实验；尚无副本落 DRAM 或 tensor 迁移实现 |
 
-因此，**HBM / native / API 生命周期和业务高/中复用初步收益已有用户报告，WAN、DRAM 与复制场景尚未完整复现。** 当前按 [复用门控手册](21_reuse_only_ablation.md) 拆分已观察到的准入取舍，M6 暂不扩展。
+因此，**HBM / native / API 生命周期和业务高/中复用初步收益已有用户报告，WAN、DRAM 与复制场景尚未完整复现。** 当前按 [V5 手册](22_shared_beta_ablation.md) 检验同构成本先验，M6 暂不扩展。
 
 当前顺序为：API 内 exact shadow → active → 原始/观测/shadow/exact/native 的公平主测 → 第二拓扑与独立 CPU/offload。2410 仍可用于开销定位。observed 需要测量目录与查询长度数。native 缺 binding 或旧 revision 时启动失败；运行中 CP/DP 应用失败会禁用亲和并暴露错误，不切换 exact 冒充 native。
 

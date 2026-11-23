@@ -1,5 +1,6 @@
 """Explicit configuration, independent of Ascend's process environment."""
 
+import copy
 import hashlib
 import json
 import math
@@ -146,3 +147,24 @@ def latency_cuts(
         return sorted({math.ceil(local_minimum * 2**i / block_size) * block_size for i in range(levels)})
     first = math.ceil(round_trip_ms / beta_ms / block_size) * block_size
     return sorted({math.ceil(first * (1 + i / 2) / block_size) * block_size for i in range(levels)})
+
+
+def with_shared_beta(cfg: Config) -> Config:
+    """Single-factor experiment for homogeneous DP replicas, using existing measured priors."""
+    cfg.validate()
+    if not (
+        cfg.load_model == "legacy"
+        and cfg.phase_load_model is None
+        and cfg.policy == "kvcompass"
+        and cfg.index_backend == "exact"
+        and cfg.affinity_enabled
+        and not cfg.affinity_admission_enabled
+        and not cfg.cpu_enabled
+        and not cfg.migration_enabled
+    ):
+        raise ValueError("shared beta requires a legacy exact V1 control with admission/CPU/migration off")
+    candidate = copy.deepcopy(cfg)
+    mean = math.fsum(cfg.beta_ms_per_token) / cfg.workers
+    candidate.beta_ms_per_token = [mean] * cfg.workers
+    candidate.validate()
+    return candidate

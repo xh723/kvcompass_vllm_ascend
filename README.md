@@ -2,11 +2,11 @@
 
 本目录包含论文与源码解读、面向你当前机器的实施计划，以及已经编写并在本地 CPU 环境验证的发现与路由服务。目标保持为：昇腾 910B4 单机 8 卡、4 个 DP 实例、每实例 TP=2、Qwen3.5-9B、vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
-**当前版本 0.9.1。** 拆分无相对复用门控与固定在途上限：设置准入开启、`affinity_max_inflight_skew=null`，得到只保留复用优势门控的 V4，不需要离线拟合。默认仍是原 legacy 控制。0.9 的性能系数标定未通过服务器验证，未启用 V3；它不更新 Qwen 权重，也不是算法运行前提。开发端为 Windows，无 NPU / 远程服务器连接，V4 实际收益待测。
+**当前版本 0.9.2。** V4 实机显示低复用尾部收益，但高复用吞吐仍未达到保留门槛。新增同构 DP 副本共享 beta 的 V5 配置生成工具：只将已有实测 beta 向量替换为算术均值，保留 V1 联合评分与工作量队列，不需要离线拟合或 LLM 训练。默认仍是原 V1；V5 实际收益待测。开发端为 Windows，无 NPU / 远程服务器连接。
 
-**正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [复用优势门控对照](docs/21_reuse_only_ablation.md)：先在 30% 与 80% 原文件上分别做同版 V1/V4 配对，检验无优势回退本身的效果。完整 TTFT / TPOT / E2E / Output Token Throughput 仍取自 AISBench。
+**正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [共享 beta 单因素试验](docs/22_shared_beta_ablation.md)：先仅新跑 30%/80% 两次 V5，比较固定 A0 和已验收 V1/V4。完整 TTFT / TPOT / E2E / Output Token Throughput 仍取自 AISBench。
 
-**A0 按数据集固定复用已验收结果，不因 KVCompass 代码迭代重新测试。** 本轮仅执行 KV 的 V1/V4；模型、后端或测量条件改变时再为新条件建立原生基线。
+**A0 按数据集固定复用已验收结果，不因 KVCompass 代码迭代重新测试。** 30% 已由用户指定固定为 `hit30_A0_t03`，80% 为既有 `hit80_A0_t01`；其余组沿用已固定的对应产物。本轮仅执行 KV 候选，模型、后端或测量条件改变时再为新条件建立原生基线。
 
 ## 建议阅读顺序
 
@@ -31,6 +31,7 @@
 19. [业务收益审核与保守亲和](docs/19_business_results_and_guarded_affinity.md)：六次结果复核、真实输入与路径纠正、切点上限、可开关准入和阶段竞争诊断。
 20. [业务日志校准联合评分](docs/20_journal_phase_model.md)：回退代价分析、独立 epoch 非负拟合、范围保护与候选收益验证。
 21. [复用优势门控对照](docs/21_reuse_only_ablation.md)：0.9 校准审核、参数标定与模型训练的区别、不依赖拟合的 V4 及同版测试。
+22. [共享 beta 单因素试验](docs/22_shared_beta_ablation.md)：V4 结果边界、同构先验配置、固定 A0 与最小 V5 测试。
 
 ## 核心选择
 
@@ -69,11 +70,11 @@ flowchart LR
 | `tests/` | 逻辑、代理、真实上游消息格式和 ZMQ 发布器协议测试 |
 | `evidence/` | 论文全文提取、固定 v0.30.0 上游接口源码及 SHA256 清单 |
 
-本地 **347 项 CPU 测试通过**，新增复用门控与在途上限的独立行为、全冷 beta 偏向、null 配置往返、原生一次派发、忙 holder 让位和完整生命周期清理回归。新测试报告与私有机器配置在本地保存，不提交；既有 `results/` 验证文件和交付 manifest 属于历史交付，本轮以 Git 提交和 pytest 结果为准。V4 的 NPU 收益待测。
+本地 **359 项 CPU 测试通过**，新增共享 beta 的单字段变更、40K 全冷队列选择、warm holder 收益、原生生命周期、配置保存及覆盖保护回归。新测试报告与私有机器配置在本地保存，不提交；既有 `results/` 验证文件和交付 manifest 属于历史交付，本轮以 Git 提交和 pytest 结果为准。V5 的 NPU 收益待测。
 
 ## 最短执行路径
 
-当前业务收益迭代请直接使用 [docs/21](docs/21_reuse_only_ablation.md)。以下是从零开始的历史完整路径。
+当前业务收益迭代请直接使用 [docs/22](docs/22_shared_beta_ablation.md)。以下是从零开始的历史完整路径。
 
 以下命令在 **910B Linux 服务器的现有 vLLM Python 环境**执行，工作目录是本项目目录。不要用本地 Windows Python 启动 NPU 推理。
 
