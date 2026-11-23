@@ -1,5 +1,7 @@
 # 0.8.0：业务收益审核、保守亲和准入与阶段竞争诊断
 
+更新：本页试验已完成。固定 skew 在低复用与高复用之间存在明显取舍，下一步按 [0.9.0 日志校准联合评分](20_journal_phase_model.md)，不将固定准入升级为全局默认。本页保留原测试设计与筛选门槛。
+
 ## 1. 本轮结果审核
 
 已读取用户提交的两份完整反馈，保存在 `evidence/server_aisbench_*_2026-11-23.txt`，结构化摘录见 [服务器反馈](../evidence/server_feedback_aisbench_v071_2026-11-23.json)，算术复核见 [summary audit](../results/server_aisbench_summary_audit_v080.json)。这属于对服务器汇总的核对，开发端没有原始 AISBench JSON/CSV、journal 或 NPU 连接，不能称为独立复测。

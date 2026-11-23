@@ -301,7 +301,13 @@ class InProcessRuntime:
         self.pending[request.request_id] = record
         if self.mode == "active" and record["text_eligible"]:
             # Fallbacks use cold work when no safe decision exists; explicit text also counts.
-            estimate = self.phases.reserve(request.request_id, rank, record["prompt_tokens"], decision)
+            estimate = self.phases.reserve(
+                request.request_id,
+                rank,
+                record["prompt_tokens"],
+                decision,
+                output_tokens=record["requested_output_tokens"],
+            )
             self.counters["reservation_created"] += 1
             self.emit("reserve", request_id=request.request_id, **estimate)
 

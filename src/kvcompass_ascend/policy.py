@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass
 from prometheus_client.parser import text_string_to_metric_families
 
 from .index import DRAM, NONE, prefix_keys
-from .load_model import decode_penalty, service_ms
+from .load_model import decode_penalty, phase_v2_queue, service_ms
 
 
 @dataclass
@@ -21,6 +21,7 @@ class Decision:
     reason: str
     effective_belief: list[float]
     timing_us: dict | None = None
+    first_token_estimates_ms: list[float] | None = None
 
     def to_dict(self):
         return asdict(self)
@@ -59,6 +60,7 @@ class RouterPolicy:
         self.phase_load = {
             "prefill_counts": [0] * cfg.workers,
             "decode_counts": [0] * cfg.workers,
+            "prefill_work_ms": [0.0] * cfg.workers,
             "out_of_scope": 0,
         }
         self.unhealthy_until = [0.0] * cfg.workers
@@ -85,6 +87,13 @@ class RouterPolicy:
             reserved[rank] += cost
         if self.cfg.load_model == "calibrated_phase":
             occupancy = self.decode_occupancy()
+            if self.cfg.phase_load_model["schema"] == "phase-load-v2":
+                return [
+                    phase_v2_queue(
+                        self.cfg.phase_load_model, r, self.phase_load["prefill_work_ms"][r], occupancy[r]
+                    )
+                    for r in range(self.cfg.workers)
+                ]
             return [
                 reserved[r] + decode_penalty(self.cfg.phase_load_model, r, occupancy[r])
                 for r in range(self.cfg.workers)
@@ -165,10 +174,13 @@ class RouterPolicy:
         if not mode.startswith("kvcompass"):
             lam = 0.0  # These policies do not apply a capacity multiplier.
         scores = []
+        forecasts = []
         for r in range(self.cfg.workers):
             effective = beliefs[r] * matches[r]
             residual = self.cfg.beta_ms_per_token[r] * max(0, len(tokens) - effective)
             reload_ms = self.cfg.gamma_ms_per_token * effective if tiers[r] == DRAM else 0.0
+            forecast = self.cfg.network_ms[r] + q[r] + service_ms(self.cfg, r) + residual + reload_ms
+            forecasts.append(forecast)
             score = self.cfg.network_ms[r] + q[r] + service_ms(self.cfg, r) + (1 + lam) * residual + reload_ms
             if mode == "least_load":
                 score = q[r]
@@ -193,7 +205,18 @@ class RouterPolicy:
                     - self.lookup_timing_us.get("index_and_holder_scan", 0),
                 ),
             }
-        return Decision(rank, matches, tiers, q, scores, lam, reason, beliefs, timing)
+        return Decision(
+            rank,
+            matches,
+            tiers,
+            q,
+            scores,
+            lam,
+            reason,
+            beliefs,
+            timing,
+            forecasts if self.cfg.load_model == "calibrated_phase" else None,
+        )
 
     def reserve(self, request_id: str, decision: Decision, prompt_len: int, output_len: int) -> None:
         r = decision.rank

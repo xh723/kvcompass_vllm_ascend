@@ -1,0 +1,25 @@
+{
+  "schema": "aisbench-journal-fit-v1",
+  "train": [
+    {
+      "label": "hit30_V1_train",
+      "journal": "/absolute/archive/hit30_V1_t01/journal.jsonl",
+      "status": "/absolute/archive/hit30_V1_t01/status.final.json",
+      "dataset": "/softwarePlatform/l00951468/dataset/kvcompass/32k_190_hit30_mean20/gsm8k.jsonl"
+    },
+    {
+      "label": "hit80_V1_train",
+      "journal": "/absolute/archive/hit80_V1_t01/journal.jsonl",
+      "status": "/absolute/archive/hit80_V1_t01/status.final.json",
+      "dataset": "/softwarePlatform/l00951468/dataset/kvcompass/32k_228/gsm8k.jsonl"
+    }
+  ],
+  "validation": [
+    {
+      "label": "hit30_V1_independent_validation",
+      "journal": "/absolute/archive/hit30_V1_t02/journal.jsonl",
+      "status": "/absolute/archive/hit30_V1_t02/status.final.json",
+      "dataset": "/softwarePlatform/l00951468/dataset/kvcompass/32k_190_hit30_mean20/gsm8k.jsonl"
+    }
+  ]
+}

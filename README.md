@@ -2,9 +2,9 @@
 
 本目录包含论文与源码解读、面向你当前机器的实施计划，以及已经编写并在本地 CPU 环境验证的发现与路由服务。目标保持为：昇腾 910B4 单机 8 卡、4 个 DP 实例、每实例 TP=2、Qwen3.5-9B、vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
-**当前版本 0.8.0。** 用户 AISBench 六次业务测试报告：80%/50% 组吞吐分别约 +53.1%/+25.7%，30% 组吞吐近乎持平且 TPOT/E2E P99 恶化。实际输入平均约 36.6K–40.8K，输出 512、C64；每组仍仅一次配对，无 CI。本版修复默认 64 切点导致的回退，新增默认关闭的保守亲和准入和阶段时间线诊断，收益待服务器同版对照。开发端为 Windows，无 NPU / 远程服务器连接。
+**当前版本 0.9.0。** 新增从现有 AISBench V1 控制日志离线拟合的 `phase-load-v2`：在独立 API epoch 验证通过后，按剩余 prefill 工作量与 decode 占用估计毫秒级排队成本，继续使用论文联合评分。默认仍为 legacy，新模型与固定准入均需显式配置。开发端为 Windows，无 NPU / 远程服务器连接，新模型实际收益待测。
 
-**正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [业务收益审核与准入试验](docs/19_business_results_and_guarded_affinity.md)：先只读分析三个旧 journal，再用 30% 原文件做原生、同版准入关闭/开启三臂。完整 TTFT / TPOT / E2E / Output Token Throughput 仍取自 AISBench；不另实现压测框架，不使用旧 8199-token phase 表外推业务输入。
+**正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [业务日志校准联合评分](docs/20_journal_phase_model.md)：先审计回退机会，再用已完成的 V1 训练和独立重复验证；通过才生成候选配置，之后做同期 A0/V1/V3。完整 TTFT / TPOT / E2E / Output Token Throughput 仍取自 AISBench。
 
 ## 建议阅读顺序
 
@@ -27,6 +27,7 @@
 17. [惰性启动修复与三臂续测](docs/17_lazy_startup_trial_fix.md)：0.7.0 校准审核、status 启动死锁修复、严格预热对账和 0.7.1 续测。
 18. [现有 AISBench 业务评测](docs/18_business_32k_512_c64.md)：直接使用用户 80%/50%/30% 原始数据、32K/512/C64、公平两臂和完整性能结果。
 19. [业务收益审核与保守亲和](docs/19_business_results_and_guarded_affinity.md)：六次结果复核、真实输入与路径纠正、切点上限、可开关准入和阶段竞争诊断。
+20. [业务日志校准联合评分](docs/20_journal_phase_model.md)：回退代价分析、独立 epoch 非负拟合、范围保护与候选收益验证。
 
 ## 核心选择
 
@@ -65,11 +66,11 @@ flowchart LR
 | `tests/` | 逻辑、代理、真实上游消息格式和 ZMQ 发布器协议测试 |
 | `evidence/` | 论文全文提取、固定 v0.30.0 上游接口源码及 SHA256 清单 |
 
-本地 **302 项 CPU 测试通过**，包含原有协议/生命周期回归，以及准入的原生一次派发、decode 在途偏差回退、实际 token 计数、67 切点和时间加权阶段诊断。不能替代 0.8.0 的 NPU 收益测量。记录见 `results/local_verification.json` 和 `results/local_pytest.xml`。
+本地 **329 项 CPU 测试通过**，新增独立日志拟合、拒绝污染/越界证据、报告 SHA 绑定，以及按复用价值和阶段压力选路的原生生命周期回归。新校准报告和私有输入配置在本地生成，不提交；既有 `results/` 验证文件和交付 manifest 属于历史交付，不用于校验当前代码，本轮以 Git 提交和 pytest 结果为准。新模型的 NPU 收益待测。
 
 ## 最短执行路径
 
-当前业务收益迭代请直接使用 [docs/19](docs/19_business_results_and_guarded_affinity.md)。以下是从零开始的历史完整路径。
+当前业务收益迭代请直接使用 [docs/20](docs/20_journal_phase_model.md)。以下是从零开始的历史完整路径。
 
 以下命令在 **910B Linux 服务器的现有 vLLM Python 环境**执行，工作目录是本项目目录。不要用本地 Windows Python 启动 NPU 推理。
 

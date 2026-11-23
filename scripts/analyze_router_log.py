@@ -115,6 +115,7 @@ def analyze_inprocess(rows):
         "cache_locality": locality_profile(dispatches),
         "candidate_cache_locality": locality_profile(dispatches, include_admission_fallbacks=True),
         "phase_pressure": analyze_phase_trace(rows, distribution),
+        "admission_outcomes": admission_outcomes(dispatches, finished),
         "admission": {
             "evaluated": sum(r.get("admission") is not None for r in dispatches),
             "fallback_reasons": dict(
@@ -146,6 +147,69 @@ def analyze_inprocess(rows):
             "Stage timings measure request identity/lookup/scoring, not asynchronous directory construction. "
             "Activation does not prove causal benefit."
         ),
+    }
+
+
+def admission_outcomes(dispatches, finished):
+    """Compare dispatch-time claims; the unchosen candidate has no actual-hit oracle."""
+    by_id = {}
+    for row in finished:
+        by_id.setdefault(row["request_id"], []).append(row)
+    result = {}
+    for row in dispatches:
+        reason = row.get("fallback_reason") or row.get("routing_mode", "unknown")
+        group = result.setdefault(
+            reason,
+            {
+                "requests": 0,
+                "claim_comparisons": 0,
+                "all_cold": 0,
+                "all_equal_positive": 0,
+                "candidate_raw_claim_no_better_than_minimum": 0,
+                "candidate_same_as_dispatch": 0,
+                "candidate_claim_exceeds_dispatched_claim": 0,
+                "estimated_metadata_reuse_tokens_forgone": 0,
+                "actual_feedback": [],
+                "unusable_feedback": 0,
+            },
+        )
+        group["requests"] += 1
+        decision = row.get("decision")
+        if decision:
+            matches = decision.get("matches", [])
+            candidate, chosen = decision.get("rank"), row.get("dispatch_rank")
+            if (
+                type(candidate) is int
+                and type(chosen) is int
+                and 0 <= candidate < len(matches)
+                and 0 <= chosen < len(matches)
+            ):
+                group["claim_comparisons"] += 1
+                group["all_cold"] += max(matches) == 0
+                group["all_equal_positive"] += min(matches) == max(matches) > 0
+                group["candidate_raw_claim_no_better_than_minimum"] += matches[candidate] <= min(matches)
+                group["candidate_same_as_dispatch"] += candidate == chosen
+                lost = max(0, matches[candidate] - matches[chosen])
+                group["candidate_claim_exceeds_dispatched_claim"] += lost > 0
+                group["estimated_metadata_reuse_tokens_forgone"] += lost
+        actual = by_id.get(row["request_id"], [])
+        if (
+            len(actual) == 1
+            and not actual[0].get("abort_requested")
+            and not actual[0].get("engine_error")
+            and actual[0].get("engine_index") == row.get("dispatch_rank")
+            and type(actual[0].get("actual_cached_tokens")) is int
+            and actual[0]["actual_cached_tokens"] >= 0
+        ):
+            group["actual_feedback"].append(actual[0]["actual_cached_tokens"])
+        else:
+            group["unusable_feedback"] += 1
+    for group in result.values():
+        group["actual_cached_dispatched_tokens"] = distribution(group.pop("actual_feedback"))
+    return {
+        "by_reason": result,
+        "scope": "Forgone reuse is a dispatch-time metadata estimate; only "
+        "the dispatched rank has real cached-token feedback. No per-request causal or unchosen-hit claim.",
     }
 
 

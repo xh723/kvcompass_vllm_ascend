@@ -125,11 +125,20 @@ def analyze_phase_trace(rows, distribution):
             if r["first"] and not (r["finish"].get("abort_requested") or r["finish"].get("engine_error"))
         ]
         skew, cold, reused, decode_spans, overlaps, competitors, normalized = [], [], [], [], [], [], []
+        forecast_errors = []
         for r in subset:
             counts = r["dispatch"].get("load_snapshot", {}).get("native_inflight", [])
             if len(counts) > rank and all(type(n) is int and n >= 0 for n in counts):
                 skew.append(counts[rank] - min(counts))
         for r in eligible:
+            predictions = (r["dispatch"].get("decision") or {}).get("first_token_estimates_ms")
+            if (
+                r["dispatch"].get("routing_mode") == "active"
+                and predictions
+                and len(predictions) > rank
+                and isinstance(predictions[rank], (int, float))
+            ):
+                forecast_errors.append(predictions[rank] - (r["split"] - r["begin"]) / 1e6)
             duration = (r["end"] - r["split"]) / 1e6
             decode_spans.append(duration)
             overlaps.append(timeline.mean(0, r["split"], r["end"]))
@@ -152,6 +161,8 @@ def analyze_phase_trace(rows, distribution):
             "mean_other_decodes_during_decode": distribution(competitors),
             "dispatch_inflight_skew": distribution(skew),
             "api_observed_decode_ms_per_output_gap": distribution(normalized),
+            "first_token_prediction_error_ms": distribution(forecast_errors),
+            "first_token_abs_prediction_error_ms": distribution([abs(v) for v in forecast_errors]),
         }
     dispatch_count = sum(r.get("type") == "dispatch" for r in relevant)
     return {

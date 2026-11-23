@@ -3,7 +3,7 @@
 import math
 import time
 
-from .load_model import in_scope, service_ms
+from .load_model import in_scope, service_ms, v2_scope_reason
 
 DEFAULT_MAX_QUERY_CUTS = 512
 
@@ -35,20 +35,27 @@ class PhaseReservations:
         self.policy = policy
         self.entries = {}
 
-    def reserve(self, request_id, rank, prompt_tokens, decision=None):
+    def reserve(self, request_id, rank, prompt_tokens, decision=None, *, output_tokens=None):
         if request_id in self.entries:
             raise RuntimeError("duplicate phase reservation")
         reused = 0 if decision is None else decision.matches[rank] * decision.effective_belief[rank]
         cfg = self.policy.cfg
-        prefill = cfg.beta_ms_per_token[rank] * max(0, prompt_tokens - reused) + service_ms(cfg, rank)
+        work = cfg.beta_ms_per_token[rank] * max(0, prompt_tokens - reused)
+        prefill = work + service_ms(cfg, rank)
         # One decode occupancy unit, not max_tokens times an uncalibrated coefficient.
         decode = 0.0 if cfg.load_model == "calibrated_phase" else max(1.0, cfg.running_ms_per_request)
         entry = {
             "rank": rank,
             "phase": "prefill",
             "prefill_ms": prefill,
+            "prefill_work_ms": work,
             "decode_ms": decode,
-            "in_scope": in_scope(cfg, prompt_tokens),
+            "in_scope": in_scope(cfg, prompt_tokens)
+            and (
+                cfg.load_model != "calibrated_phase"
+                or cfg.phase_load_model["schema"] != "phase-load-v2"
+                or output_tokens == cfg.phase_load_model["output_tokens"]
+            ),
         }
         self.entries[request_id] = entry
         self.policy.reservations[request_id] = (rank, prefill + decode)
@@ -59,7 +66,7 @@ class PhaseReservations:
         if entry is None or entry["phase"] != "prefill":
             return None
         before = self.policy.reservations[request_id][1]
-        entry.update(phase="decode", prefill_ms=0.0)
+        entry.update(phase="decode", prefill_ms=0.0, prefill_work_ms=0.0)
         self.policy.reservations[request_id] = (entry["rank"], entry["decode_ms"])
         return {"before_ms": before, "after_ms": entry["decode_ms"], **entry}
 
@@ -70,13 +77,16 @@ class PhaseReservations:
     def snapshot(self):
         workers = self.policy.cfg.workers
         costs, prefills, decodes = [0.0] * workers, [0] * workers, [0] * workers
+        work = [0.0] * workers
         for rid, entry in self.entries.items():
             rank = entry["rank"]
             costs[rank] += self.policy.reservations[rid][1]
+            work[rank] += entry["prefill_work_ms"]
             (prefills if entry["phase"] == "prefill" else decodes)[rank] += 1
         return {
             "count": len(self.entries),
             "cost_ms": costs,
+            "prefill_work_ms": work,
             "prefill_counts": prefills,
             "decode_counts": decodes,
             "out_of_scope": sum(not e["in_scope"] for e in self.entries.values()),
@@ -119,7 +129,17 @@ def active_guard(runtime, client, request, bypass):
             return "load_model_context"
         if runtime.policy.phase_load["out_of_scope"]:
             return "load_model_pending_context"
-        if max(runtime.policy.decode_occupancy()) > runtime.cfg.phase_load_model["decode_counts"][-1]:
+        if runtime.cfg.phase_load_model["schema"] == "phase-load-v2":
+            reason = v2_scope_reason(
+                runtime.cfg,
+                runtime.policy.phase_load,
+                runtime.policy.decode_occupancy(),
+                sum(runtime.policy.native_inflight),
+                getattr(request.sampling_params, "max_tokens", None),
+            )
+            if reason:
+                return reason
+        elif max(runtime.policy.decode_occupancy()) > runtime.cfg.phase_load_model["decode_counts"][-1]:
             return "load_model_capacity"
     if len(runtime.discovery.query_cuts(len(request.prompt_token_ids))) > runtime.max_query_cuts:
         return "cut_budget"

@@ -8,3 +8,7 @@ logs/
 results/*.jsonl
 results/preflight.json
 *_delivery.zip
+configs/*.local.json
+configs/dp4_tp2_phase_*.json
+results/phase_fit_*.json
+results/*_admission_audit.json
