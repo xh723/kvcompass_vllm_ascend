@@ -62,6 +62,10 @@ PY
 
 ## 4. 最小实机对照
 
+**A0 采用固定基线，不随 KVCompass 版本更新重复测试。** 每个数据集复用已经验收的原生 A0 原始产物，后续收益统一标注为“相对固定 A0 基线”。80% 的 222.1s 基线可继续使用；30%/50% 同样固定各自已验收的一份 A0。基线对应的数据 SHA、模型/模板、后端版本与启动参数、AISBench 设置及缓存初态应与候选一致。
+
+只有影响原生性能的条件发生变化，才为新条件建立 A0，例如更换权重、vLLM/Ascend/CANN/torch 版本、后端启动参数、语料或测量协议。仅修改 KVCompass 选路代码不触发 A0 重测。这里的固定基线比较不声称测出了 A0 自身的波动区间，独立重复也不作为每轮工程迭代的前置条件。
+
 先用 30% 原文件做**同版 V1/V4** 配对，再用 80% 原文件做同版 V1/V4 配对，共四次。每次完整重启 API 和全部 EngineCore，保持 graph、DP4×TP2、最大 batch tokens=4096、max seqs=128；客户端 C64、512 输出、单次尝试、warmup=0，无额外 smoke 或定向预热。继续调用现有 `aisbench_test.py`，命令与 [业务测评手册](18_business_32k_512_c64.md) 一致。
 
 V1 加载原 control 配置。V4 完整重启后启动示例：
@@ -77,7 +81,7 @@ export KVCOMPASS_INPROCESS_STATUS="$PWD/logs/$arm.status.json"
 setsid nohup bash scripts/serve_active.sh > "logs/$arm.backend.log" 2>&1 < /dev/null &
 ```
 
-各臂 AISBench OUTPUT_DIR、日志、before/after metrics 均使用独立新路径，输入仍是实际约 34K–43K 的用户原文件。旧 V2/A0 仅作历史参照；如果要宣称相对原生的收益，需要同期新跑 A0。候选有希望后再做独立重复和 50% 中间组，不先扩大试验矩阵。
+各个新执行的 KV 臂使用独立 AISBench OUTPUT_DIR、日志和 before/after metrics，输入仍是实际约 34K–43K 的用户原文件。V1/V4 的同版配对用于隔离新门控的影响，候选相对原生的收益直接使用该数据集固定 A0 计算；本轮不新增 A0。候选有希望后再扩展 50% 中间组与稳定性试验，不先扩大矩阵。
 
 结束后照常运行 `scripts/analyze_router_log.py`。反馈完整 AISBench TTFT/TPOT/E2E 分布、输出吞吐、失败数、实际输入/输出、缓存计数差，另附 status/profile 中以下字段：
 

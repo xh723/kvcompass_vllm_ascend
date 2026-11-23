@@ -6,6 +6,8 @@
 
 **正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [复用优势门控对照](docs/21_reuse_only_ablation.md)：先在 30% 与 80% 原文件上分别做同版 V1/V4 配对，检验无优势回退本身的效果。完整 TTFT / TPOT / E2E / Output Token Throughput 仍取自 AISBench。
 
+**A0 按数据集固定复用已验收结果，不因 KVCompass 代码迭代重新测试。** 本轮仅执行 KV 的 V1/V4；模型、后端或测量条件改变时再为新条件建立原生基线。
+
 ## 建议阅读顺序
 
 1. [论文与源码详细解读](docs/01_paper_and_source.md)：算法、公式、实现位置和原型差异。
