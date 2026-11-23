@@ -1,0 +1,93 @@
+{
+  "scope": "Arithmetic and protocol review of reported summaries only; no raw artifact authentication or server rerun",
+  "pairs": [
+    {
+      "group": "hit80",
+      "passed_arithmetic_consistency": true,
+      "changes": {
+        "duration_s_change_pct": -34.66906798739306,
+        "request_throughput_change_pct": 53.087862848236924,
+        "ttft_avg_change_pct": -30.948355302696427,
+        "ttft_p50_change_pct": -67.95470839822987,
+        "ttft_p90_change_pct": -2.78805550919643,
+        "ttft_p95_change_pct": -6.006460219473764,
+        "ttft_p99_change_pct": -12.434459046115387,
+        "tpot_avg_change_pct": -36.44346871569704,
+        "tpot_p50_change_pct": -42.57731958762886,
+        "tpot_p95_change_pct": -16.738567730802423,
+        "tpot_p99_change_pct": -1.822700911350461,
+        "e2e_avg_change_pct": -35.310352071752774,
+        "e2e_p50_change_pct": -48.09542302737493,
+        "e2e_p95_change_pct": -16.506831236409802,
+        "e2e_p99_change_pct": -19.879428805182652
+      },
+      "inferred_mean_concurrency": [
+        60.594962339999995,
+        60.008402800000006
+      ],
+      "mean_tpot_from_reported_means": [
+        91.08688845401174,
+        57.858512720156554
+      ],
+      "note": "Derived from rounded user-reported means; not new AISBench measurements"
+    },
+    {
+      "group": "hit50",
+      "passed_arithmetic_consistency": true,
+      "changes": {
+        "duration_s_change_pct": -20.506535947712422,
+        "request_throughput_change_pct": 25.73529411764708,
+        "ttft_avg_change_pct": -31.39678232215546,
+        "ttft_p50_change_pct": -47.48054549657138,
+        "ttft_p95_change_pct": -11.12026166422565,
+        "ttft_p99_change_pct": -14.263108639683752,
+        "tpot_avg_change_pct": -19.242273180458625,
+        "tpot_p95_change_pct": 12.709030100334463,
+        "tpot_p99_change_pct": 28.19063004846527,
+        "e2e_avg_change_pct": -21.682975535916672,
+        "e2e_p50_change_pct": -21.150929954258945,
+        "e2e_p95_change_pct": -6.005919484533373,
+        "e2e_p99_change_pct": -9.039079497062586
+      },
+      "inferred_mean_concurrency": [
+        61.0680392,
+        60.1350057
+      ],
+      "mean_tpot_from_reported_means": [
+        100.29275929549902,
+        80.99804305283757
+      ],
+      "note": "Derived from rounded user-reported means; not new AISBench measurements"
+    },
+    {
+      "group": "hit30",
+      "passed_arithmetic_consistency": true,
+      "changes": {
+        "duration_s_change_pct": -0.35915854284249704,
+        "request_throughput_change_pct": 0.3899035501744308,
+        "ttft_avg_change_pct": -22.345155478217972,
+        "ttft_p50_change_pct": -54.43059556177708,
+        "ttft_p95_change_pct": -0.599110948937498,
+        "ttft_p99_change_pct": 8.739543123460415,
+        "tpot_avg_change_pct": 1.9791666666666652,
+        "tpot_p95_change_pct": 44.905008635578604,
+        "tpot_p99_change_pct": 45.933014354066984,
+        "e2e_avg_change_pct": -3.639778748692557,
+        "e2e_p50_change_pct": -8.122287106142457,
+        "e2e_p95_change_pct": 25.9985391665317,
+        "e2e_p99_change_pct": 25.03611337959675
+      },
+      "inferred_mean_concurrency": [
+        62.056875319999996,
+        60.03129744
+      ],
+      "mean_tpot_from_reported_means": [
+        96.04168297455968,
+        97.88923679060665
+      ],
+      "note": "Derived from rounded user-reported means; not new AISBench measurements"
+    }
+  ],
+  "overall": "Consistent preliminary evidence; high/mid reuse gains and low-reuse tail regression",
+  "paper_alignment": "Load-aware reuse is the objective, not maximum cache-hit rate; single-host AISBench result is not the paper's multi-region testbed"
+}

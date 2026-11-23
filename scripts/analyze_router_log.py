@@ -6,6 +6,8 @@ import math
 from collections import Counter
 from pathlib import Path
 
+from kvcompass_ascend.phase_trace import analyze_phase_trace
+
 
 def distribution(values):
     values = sorted(v for v in values if isinstance(v, (int, float)) and math.isfinite(v))
@@ -111,6 +113,18 @@ def analyze_inprocess(rows):
         "selected_reuse_claims_with_feedback": len(claims),
         "selected_reuse_shortfalls": sum(actual < claim for claim, actual in claims),
         "cache_locality": locality_profile(dispatches),
+        "candidate_cache_locality": locality_profile(dispatches, include_admission_fallbacks=True),
+        "phase_pressure": analyze_phase_trace(rows, distribution),
+        "admission": {
+            "evaluated": sum(r.get("admission") is not None for r in dispatches),
+            "fallback_reasons": dict(
+                Counter(
+                    r["fallback_reason"]
+                    for r in dispatches
+                    if r.get("fallback_reason") in ("no_cache_advantage", "inflight_skew")
+                )
+            ),
+        },
         "backend_visibility": reconcile_visibility(dispatches, finished),
         "discovery_invalidations": {
             "events": sum(r.get("type") == "discovery_invalidation" for r in rows),
@@ -135,13 +149,17 @@ def analyze_inprocess(rows):
     }
 
 
-def locality_profile(dispatches):
+def locality_profile(dispatches, *, include_admission_fallbacks=False):
     """Describe visible cache asymmetry; unchosen ranks have no actual usage oracle."""
     valid = [
         r
         for r in dispatches
         if r.get("decision")
-        and not r.get("fallback_reason")
+        and (
+            not r.get("fallback_reason")
+            or include_admission_fallbacks
+            and r.get("fallback_reason") in ("no_cache_advantage", "inflight_skew")
+        )
         and not r.get("bypass")
         and len(r["decision"].get("matches", [])) >= 2
     ]

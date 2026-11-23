@@ -1,9 +1,9 @@
 {
   "profile": "configs/aisbench_business_profile.json",
-  "mapping_source": "User-provided order: 80%, 50%, 30%; directory names are not used to infer ratios",
+  "mapping_source": "User-provided order: 80%, 50%, 30%; hit50 path corrected explicitly after server feedback; directory names are not used to infer ratios",
   "datasets": [
     {"name": "hit80", "declared_hit_ratio": 0.8, "source": "/softwarePlatform/l00951468/dataset/kvcompass/32k_228/gsm8k.jsonl"},
-    {"name": "hit50", "declared_hit_ratio": 0.5, "source": "/softwarePlatform/l00951468/dataset/kvcompass/32k_233_hit30_mean20/gsm8k.jsonl"},
+    {"name": "hit50", "declared_hit_ratio": 0.5, "source": "/softwarePlatform/l00951468/dataset/kvcompass/32k_233_hit50_mean20/gsm8k.jsonl"},
     {"name": "hit30", "declared_hit_ratio": 0.3, "source": "/softwarePlatform/l00951468/dataset/kvcompass/32k_190_hit30_mean20/gsm8k.jsonl"}
   ]
 }

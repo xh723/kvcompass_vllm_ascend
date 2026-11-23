@@ -1,7 +1,7 @@
 {
-  "version": "0.7.1",
-  "verified_at_utc": "2026-11-23T01:26:03.467040+00:00",
-  "scope": "Windows CPU/static verification; pinned native method bodies with lightweight client/request fixtures, no installed vLLM or NPU execution",
+  "version": "0.8.0",
+  "verified_at_utc": "2026-11-23T08:10:17.423173+00:00",
+  "scope": "Pinned native method bodies and CPU fixtures, not installed vLLM or NPU execution",
   "source": "evidence/upstream_vllm_v0_30_0/vllm/v1/engine/core_client.py",
   "methods": {
     "get_core_engine_for_request": {
@@ -23,93 +23,22 @@
   "plugin_entrypoint_target": "kvcompass_ascend.vllm_plugin:register",
   "entrypoint_target_resolved": true,
   "off_imports_no_vllm": true,
-  "active_config_derived": "tmp/dp4_tp2_active_v071.json",
-  "active_config_sha256": "59cb4cb053ab99fa0e88edf200772ca30cf7304a842c7988d01718cf6a050b5c",
-  "derived_config_note": "Derived locally from reported calibrated config; not a digest claim for server files",
-  "delivered_modes": [
-    "off",
-    "shadow",
-    "active"
-  ],
-  "delivered_indices": [
-    "exact",
-    "native"
-  ],
-  "r3_test_file": "tests/test_active.py",
-  "r3_cpu_cases": 30,
-  "v060_cpu_cases": 17,
-  "r3_coverage": [
-    "warm holder and busy holder",
-    "temporary rank restore and native single registration",
-    "first-real-token phase release",
-    "abort/finish/send error/cancellation idempotent cleanup",
-    "freshness, health, index, token/cut/time budget and manual gates",
-    "smoke evidence assessment rejects corrupted results"
-  ],
-  "v060_coverage": [
-    "NativeIndex adapter in the pinned API lifecycle with compiled CP/DP doubles",
-    "Keyless nonmember claims reach the policy; actual cache feedback adjusts belief",
-    "Native load failure does not substitute exact; binding identity is guarded",
-    "Real loopback TCP and pinned upstream ZMQ disconnect/recovery",
-    "Grouped timing, actual dispatch correlation, DONE validation and SLO accounting",
-    "Paired seed bootstrap and rejection of confounded trial metadata"
-  ],
-  "server_r2_smoke": "accepted from user report; evidence/server_feedback_v040_2026-11-20.json",
-  "server_r3_smoke": "accepted from user report; 23/23 checks and real cached=7680",
-  "server_native_api_and_faults": "v0.6.0 accepted from user report; 23/23 and 9/9",
-  "v061_cpu_cases": 15,
-  "v061_coverage": [
-    "Independent full-prefix SHA256 oracle at 4/8192/131072 tokens and Unicode namespaces",
-    "C uint32 range/type checks remain active on rendered token fast path",
-    "Fresh-document balanced paired experiment retains cold contamination, failures and missing DONE",
-    "Exact opportunity classification, time segments and fallback exclusion"
-  ],
-  "server_v061_identity_and_locality_probe": "Accepted from user reports",
-  "v062_cpu_cases": 18,
-  "v062_coverage": [
-    "Virtual monotonic clock across ten metadata TTL intervals with continuous verified heartbeats",
-    "Real pinned ZMQ publisher END-only replay renews an aged view without new admissions",
-    "Inactivity still gates freshness and reclaims claims; no holder invented on recovery",
-    "Capacity and unsupported-group guards retained; per-rank invalidation evidence emitted",
-    "Old dispatch/finish under-visibility reconciliation and benchmark counter deltas",
-    "Full lease smoke HTTP/journal protocol with virtual idle clock and corrupted-evidence rejection"
-  ],
-  "server_v062_lease_and_identity": "Accepted from user report",
-  "v063_cpu_cases": 19,
-  "v063_coverage": [
-    "Existing warmup and benchmark executed via MockTransport through the complete P1 workflow",
-    "Immutable references and trial directories, pristine API, actual cache agreement and clear detection",
-    "Legacy manifest ambiguity, trace/config/epoch/SLO/feedback mismatches rejected",
-    "Actual process identity parsing and invalid/duplicate wall-clock span rejection"
-  ],
-  "server_v063_P1": "Accepted from user report; 1000/1000, 14/14, zero TTL/visibility misses",
-  "v064_cpu_cases": 17,
-  "v064_coverage": [
-    "Same-namespace process/parent launch parsing with secret fields excluded",
-    "Pure A0 warmup/benchmark/report via MockTransport with unknown ranks retained",
-    "Time-window, software, SLO, PID, stream and historical-manifest rejection",
-    "Request concentration measures and per-metric directional reports"
-  ],
-  "inference_core_freeze_sha256": "5e115d5aba694066869620ae8593031e87c028b8ff381326911c167efb009f58",
-  "server_v064_native_benefit": "Accepted from user reports; tail TTFT tradeoff",
-  "v070_cpu_cases": 36,
-  "v070_coverage": [
-    "Measured decode aggregate cost, service/queue separation and interpolation",
-    "Context/capacity/pending-context fallback through pinned original native lifecycle",
-    "Warm cache equality, complete background decode overlap and independent held-out rejection",
-    "Real HTTP clients under MockTransport for stream and native trial workflow",
-    "Capture/core/software/config/PID/time evidence rejection and historical-freeze preservation"
-  ],
-  "server_v070_phase_model": "Calibration accepted from user report; routing benefit not yet measured",
-  "v071_cpu_cases": 26,
-  "server_v071_active_trial": "pending",
-  "v071_coverage": [
-    "L0/L1 HTTP warmup/benchmark through actual lazy install factory and pinned native methods",
-    "No auxiliary inference request; first directed warmup creates runtime/status",
-    "Exact warmup counters and unique engine/cache lifecycle agreement before benchmark",
-    "Delayed status/flush/finish/metrics/events/native drain and bounded missing-status timeout",
-    "Existing probes, wrong PID/config, duplicate/false cache/rank feedback and observer loss refused"
-  ],
-  "inference_core_change": false,
-  "v070_inference_core_sha_verified_unchanged": true
+  "active_config_derived": "tmp/dp4_tp2_active_v080_control.json",
+  "active_config_sha256": "f2543faf0e01d452344e6475d653bda33cb2cff04fec6610bbadd9025829548f",
+  "guarded_config_derived": "tmp/dp4_tp2_active_v080_guarded.json",
+  "guarded_config_sha256": "218e9b0b10f51e560a1313edf69280effe2ad1ae9bcd18dc9c64b87f9887e5bc",
+  "config_note": "Locally derived from user-reported config; not the SHA of a server file",
+  "inference_core_freeze": "evidence/benefit_core_freeze_v080.json",
+  "inference_core_freeze_sha256": "3b6e77feea1cc28bb30142165102da4c07660995714d92f4975852604b0859bd",
+  "inference_core_change": true,
+  "historical_freezes_and_upstream_files_unchanged": true,
+  "v080_cpu_cases": 25,
+  "v080_server_result": "pending",
+  "coverage": [
+    "Native selector exactly once with no-cache/skew fallback and original LB bookkeeping",
+    "Warm holder accepted at skew bound; explicit rank/salt bypass and full decode lifecycle cleanup",
+    "67 real observed endpoints at block640; explicit lower cut budget still enforced",
+    "New output frame token counts; duplicate finish does not inflate evidence",
+    "Time-weighted phase overlap, missing/duplicate/rank/clock/ID rejection, no fabricated old-log TPOT"
+  ]
 }

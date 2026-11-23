@@ -301,10 +301,26 @@
     {
       "path": "KVCompass_vllm_ascend/evidence/business_benchmark_requirements_2026-11-23.json",
       "sha256": "d709fcb2227614d8343f3428dd58544a15f16212832593045f0fdcd835488bc1"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/server_aisbench_hit80_2026-11-23.txt",
+      "sha256": "dba6ed510faa26c7b1b81260b9a9e6c528deed7d95b5ff23dad32fd3bc18c6e5"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/server_aisbench_hit50_hit30_2026-11-23.txt",
+      "sha256": "d1fc7b5e0ecff4c749411b60b149493da8cc822fac4513150428ec4a10389365"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/server_feedback_aisbench_v071_2026-11-23.json",
+      "sha256": "b72629458a7fca086672bb56f7fe279cc4cf6f1d06092bb75435c2849d2cd8f5"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/benefit_core_freeze_v080.json",
+      "sha256": "0ad1a692bb2d076b7384641a7b19470c44cf53699d340ab99fb472cdca037c1c"
     }
   ],
   "author_git_head": "dd2bf779b66dc850fb8db65d978e3bf54a81184e",
-  "verified_at_utc": "2026-11-23T03:48:04.469282+00:00",
+  "verified_at_utc": "2026-11-23T08:10:17.423173+00:00",
   "note": "Hashes identify audited source files, not installed NPU runtime versions.",
   "deployment_cann": {
     "version": "9.2.1",

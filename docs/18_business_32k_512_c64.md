@@ -1,8 +1,10 @@
 # 业务评测：直接使用现有 AISBench，32K / 512 / 并发 64
 
+更新：本页首次六次测试已由用户报告完成；实际输入平均约 36.6K–40.8K，不能称为严格 32768。下一轮按 [0.8.0 业务收益审核与准入试验](19_business_results_and_guarded_affinity.md)，本页共同测量口径继续适用。
+
 ## 1. 本轮决定
 
-正式性能比较统一使用服务器已安装的 AISBench 和已下载的 [aisbench_auto_tools_prefix](https://github.com/rayn-zzz/aisbench_auto_tools_prefix)，直接执行现有 `aisbench_test.py --dataset ...`。不安装第二套 AISBench，不新增压测程序、数据转换器或结果计算器。KVCompass 包继续为 **0.7.1**，本次只补配置参考、源码核对记录和操作说明；已验收的推理代码不变，无需为本次文档更新重新安装包。
+正式性能比较统一使用服务器已安装的 AISBench 和已下载的 [aisbench_auto_tools_prefix](https://github.com/rayn-zzz/aisbench_auto_tools_prefix)，直接执行现有 `aisbench_test.py --dataset ...`。本页记录 **0.7.1** 首次业务配对的协议；0.8.0 已增加独立可开关的准入，升级与试验配置见新手册。继续使用已有 AISBench，不另实现压测框架。
 
 先比较 **A0 纯原生 DP** 与 **KV 当前已验收的 legacy exact active**，两者都直连 2411。暂不增加 native 索引、第三个负载模型等实验变量。旧 8199-token / decode occupancy 0/1/2/4 校准模型不适用于本次 32K/C64，不能把它的范围外 fallback 当作 KVCompass 性能。
 
@@ -17,7 +19,7 @@
 | 名义分组 | 原始文件 |
 | --- | --- |
 | 80% | `/softwarePlatform/l00951468/dataset/kvcompass/32k_228/gsm8k.jsonl` |
-| 50% | `/softwarePlatform/l00951468/dataset/kvcompass/32k_233_hit30_mean20/gsm8k.jsonl` |
+| 50% | `/softwarePlatform/l00951468/dataset/kvcompass/32k_233_hit50_mean20/gsm8k.jsonl` |
 | 30% | `/softwarePlatform/l00951468/dataset/kvcompass/32k_190_hit30_mean20/gsm8k.jsonl` |
 
 登记见 [business_datasets.json](../configs/business_datasets.json)；[aisbench_business_profile.json](../configs/aisbench_business_profile.json) 只是协议参考，**不传给 AISBench，也不是新 runner 的配置**。原文件与请求顺序保持不变，不裁剪、不填充、不重生成。

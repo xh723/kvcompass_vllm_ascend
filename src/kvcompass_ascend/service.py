@@ -114,6 +114,8 @@ class ResponseObserver:
 
 
 def create_app(cfg, *, start_background: bool = True, http_client=None) -> FastAPI:
+    if cfg.affinity_admission_enabled:
+        raise ValueError("affinity admission requires the in-process active path")
     if cfg.load_model != "legacy":
         raise ValueError("calibrated phase model requires the in-process active path")
     cfg.validate()

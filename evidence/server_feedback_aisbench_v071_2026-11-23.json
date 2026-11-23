@@ -1,0 +1,287 @@
+{
+  "source": "User reports, not development-host NPU execution or independent raw-file verification",
+  "reports": [
+    {
+      "path": "evidence/server_aisbench_hit80_2026-11-23.txt",
+      "original_attachment_sha256": "6480bd2be0fa42c41a3bba90661364bc6d4f13a0cd4655b630752efa4f31d994",
+      "note": "User-provided report copied with LF line endings; not raw server performance artifacts"
+    },
+    {
+      "path": "evidence/server_aisbench_hit50_hit30_2026-11-23.txt",
+      "original_attachment_sha256": "70cab9e83beb7f778b9e71ce21b5fd68bc29777afe9701fdfd79f8d61a5953fd",
+      "note": "User-provided report copied with LF line endings; not raw server performance artifacts"
+    }
+  ],
+  "implementation_commit": "495a850",
+  "package_version": "0.7.1",
+  "aisbench_version": "3.1.20261010",
+  "common": {
+    "output_tokens": 512,
+    "concurrency_limit": 64,
+    "retry_attempts": 1,
+    "warmups": 0,
+    "failures_each_trial": 0,
+    "independent_full_restarts": true,
+    "input_output_distributions_match_within_pairs": true
+  },
+  "rejected_attempt": "Initial hit80 A0 had implicit warmup=1; retained as hit80_A0_t01_warmup1_rejected; fresh rerun used",
+  "path_correction": "User explicitly confirmed hit50_mean20; earlier registered hit30_mean20 for the 233-request file was incorrect",
+  "pairs": [
+    {
+      "group": "hit80",
+      "requests": 228,
+      "dataset": "/softwarePlatform/l00951468/dataset/kvcompass/32k_228/gsm8k.jsonl",
+      "dataset_sha256_prefix": null,
+      "input_mean": 40821.9,
+      "input_min": 34077,
+      "input_max": 43192,
+      "total_input_tokens": 9307401,
+      "measured_hit_pct": [
+        28.7,
+        65.3
+      ],
+      "duration_s": [
+        222.1,
+        145.1
+      ],
+      "request_throughput": [
+        1.0266,
+        1.5716
+      ],
+      "output_throughput": [
+        525.6,
+        804.6
+      ],
+      "concurrency": [
+        60.59,
+        60.01
+      ],
+      "api_pids": [
+        242466,
+        246839
+      ],
+      "ttft_avg": [
+        12479.5,
+        8617.3
+      ],
+      "ttft_p50": [
+        8089.8,
+        2592.4
+      ],
+      "ttft_p90": [
+        31756.9,
+        30871.5
+      ],
+      "ttft_p95": [
+        41453.7,
+        38963.8
+      ],
+      "ttft_p99": [
+        49530.1,
+        43371.3
+      ],
+      "tpot_avg": [
+        91.1,
+        57.9
+      ],
+      "tpot_p50": [
+        97.0,
+        55.7
+      ],
+      "tpot_p95": [
+        115.9,
+        96.5
+      ],
+      "tpot_p99": [
+        120.7,
+        118.5
+      ],
+      "e2e_avg": [
+        59024.9,
+        38183.0
+      ],
+      "e2e_p50": [
+        58451.3,
+        30338.9
+      ],
+      "e2e_p95": [
+        87517.1,
+        73070.8
+      ],
+      "e2e_p99": [
+        95827.2,
+        76777.3
+      ],
+      "active": 198,
+      "fallbacks": {
+        "cut_budget": 26,
+        "stale_events": 1,
+        "stale_metrics": 3
+      },
+      "rank_requests": [
+        55,
+        61,
+        57,
+        55
+      ],
+      "selection_p50_ms": 1.98,
+      "selection_p99_ms": 3.76
+    },
+    {
+      "group": "hit50",
+      "requests": 233,
+      "dataset": "/softwarePlatform/l00951468/dataset/kvcompass/32k_233_hit50_mean20/gsm8k.jsonl",
+      "dataset_sha256_prefix": "a63fe49e",
+      "input_mean": 36568,
+      "measured_hit_pct": [
+        7.6,
+        38.1
+      ],
+      "duration_s": [
+        244.8,
+        194.6
+      ],
+      "request_throughput": [
+        0.952,
+        1.197
+      ],
+      "ttft_avg": [
+        12897.5,
+        8848.1
+      ],
+      "ttft_p50": [
+        7787.4,
+        4089.9
+      ],
+      "ttft_p95": [
+        42741.8,
+        37988.8
+      ],
+      "ttft_p99": [
+        51504.2,
+        44158.1
+      ],
+      "tpot_avg": [
+        100.3,
+        81.0
+      ],
+      "tpot_p95": [
+        119.6,
+        134.8
+      ],
+      "tpot_p99": [
+        123.8,
+        158.7
+      ],
+      "e2e_avg": [
+        64147.1,
+        50238.1
+      ],
+      "e2e_p50": [
+        64427.9,
+        50800.8
+      ],
+      "e2e_p95": [
+        99265.4,
+        93303.6
+      ],
+      "e2e_p99": [
+        108888.3,
+        99045.8
+      ],
+      "active": 227,
+      "fallbacks": {
+        "stale_metrics": 3,
+        "stale_events": 2,
+        "time_budget": 1
+      },
+      "rank_requests": [
+        53,
+        56,
+        60,
+        64
+      ]
+    },
+    {
+      "group": "hit30",
+      "requests": 190,
+      "dataset": "/softwarePlatform/l00951468/dataset/kvcompass/32k_190_hit30_mean20/gsm8k.jsonl",
+      "dataset_sha256_prefix": "86b1a9ce",
+      "input_mean": 36620,
+      "measured_hit_pct": [
+        9.5,
+        17.8
+      ],
+      "duration_s": [
+        194.9,
+        194.2
+      ],
+      "request_throughput": [
+        0.9746,
+        0.9784
+      ],
+      "ttft_avg": [
+        14596.9,
+        11335.2
+      ],
+      "ttft_p50": [
+        11144.1,
+        5078.3
+      ],
+      "ttft_p95": [
+        40560.1,
+        40317.1
+      ],
+      "ttft_p99": [
+        45101.9,
+        49043.6
+      ],
+      "tpot_avg": [
+        96.0,
+        97.9
+      ],
+      "tpot_p95": [
+        115.8,
+        167.8
+      ],
+      "tpot_p99": [
+        125.4,
+        183.0
+      ],
+      "e2e_avg": [
+        63674.2,
+        61356.6
+      ],
+      "e2e_p50": [
+        64046.0,
+        58844.0
+      ],
+      "e2e_p95": [
+        90770.1,
+        114369.0
+      ],
+      "e2e_p99": [
+        97470.8,
+        121873.7
+      ],
+      "active": 186,
+      "fallbacks": {
+        "stale_metrics": 3,
+        "stale_events": 1
+      },
+      "rank_requests": [
+        43,
+        48,
+        49,
+        50
+      ]
+    }
+  ],
+  "limitations": [
+    "One pair per dataset, no independent repetitions/CI",
+    "Actual inputs exceed strict 32768",
+    "Only SHA prefixes provided",
+    "Rank request shares do not measure phase concurrency or GPU time",
+    "Raw AISBench JSON/CSV/details, status and journals remain on server"
+  ]
+}

@@ -5,6 +5,30 @@ import time
 
 from .load_model import in_scope, service_ms
 
+DEFAULT_MAX_QUERY_CUTS = 512
+
+
+def affinity_admission(policy, decision):
+    """Bound an opt-in cache override by actual local request occupancy, not guessed GPU time."""
+    cfg = policy.cfg
+    if not cfg.affinity_admission_enabled:
+        return None, None
+    rank = decision.rank
+    effective = [b * m for b, m in zip(decision.effective_belief, decision.matches)]
+    counts = list(policy.native_inflight)
+    detail = {
+        "candidate_rank": rank,
+        "effective_reuse_tokens": effective,
+        "native_inflight": counts,
+        "candidate_inflight_skew": counts[rank] - min(counts),
+        "max_inflight_skew": cfg.affinity_max_inflight_skew,
+    }
+    if effective[rank] <= min(effective):
+        return "no_cache_advantage", detail
+    if detail["candidate_inflight_skew"] > cfg.affinity_max_inflight_skew:
+        return "inflight_skew", detail
+    return None, detail
+
 
 class PhaseReservations:
     def __init__(self, policy):

@@ -1,6 +1,7 @@
 {
-  "version": "0.7.1",
-  "verified_at_utc": "2026-11-23T01:26:03.467040+00:00",
+  "version": "0.8.0",
+  "verified_at_utc": "2026-11-23T08:10:17.423173+00:00",
+  "result": "passed_local_cpu_verification",
   "environment": {
     "os": "Windows",
     "architecture": "AMD64",
@@ -9,111 +10,58 @@
     "npu_available": false,
     "remote_server_connected": false
   },
-  "result": "passed_local_cpu_verification",
   "pytest": {
-    "passed": 277,
+    "passed": 302,
     "failed": 0,
     "skipped": 0,
-    "elapsed_s": 6.072,
-    "junit": "results/local_pytest.xml"
+    "elapsed_s": 5.592,
+    "junit": "results/local_pytest.xml",
+    "v080_cases": 25
   },
   "static": {
     "ruff": "passed",
-    "format": "67 Python files formatted",
-    "ast_python_files": 67,
-    "bash_syntax": "serve_backend.sh, serve_shadow.sh and serve_active.sh passed Git Bash -n",
-    "markdown_links": "47 local links passed",
+    "format": "69 Python files formatted",
+    "ast_python_files": 69,
+    "markdown_links": "57 local links passed",
     "version_consistent": true,
-    "launch_argument_audit": "A0/A1/A2/A3 mode, event observation flags and DP4/TP2 checked with a fake CLI under Git Bash; no engine execution"
+    "bash_syntax": "Serving scripts unchanged; prior Git Bash -n check retained"
   },
   "sources": {
-    "sha256_records_verified": 67,
+    "sha256_records_verified": 73,
     "bundled_native_upstream_files_verified": 18,
     "author_git_head": "dd2bf779b66dc850fb8db65d978e3bf54a81184e",
     "author_checkout_clean": true,
     "manifest": "evidence/source_manifest.json",
     "native_manifest": "third_party/kvcompass/source_manifest.json"
   },
-  "server_feedback": {
-    "source": "user-reported summaries; not agent-executed tests",
-    "cann": "9.2.1",
-    "R1": "accepted; native nonmember false-hit rate 0.0556 retained",
-    "R2": "accepted; 18/18, dispatch/finish 16, real cached=7680 and drain",
-    "latest_record": "evidence/server_feedback_v070_2026-11-23.json",
-    "R3": "accepted from user report; 23/23, busy holder, first-token release and drain",
-    "native_api_and_faults": "v0.6.0 accepted from user report; 23/23 and 9/9",
-    "fair_pilot": "one seed, 1000 requests per arm; no net gain; not capacity or multi-seed efficacy evidence",
-    "locality_probe": "v0.6.1 tool / v0.6.0 backend; 12/12; actual hot 32640 vs cold 0",
-    "replication_attribution": "not supported by rising zero directory claims; TTL defect confirmed in local source/regression",
-    "metadata_lease_fix_on_server": "Accepted from user report; 125s boundary and 1000-request P1",
-    "identity_on_arm": "Accepted from user report; identical keys and 5-7x identity microbenchmark speedups",
-    "old_A3_under_visibility": "User audit: 16 TTL clears, 423/468 zero-directory requests actually cached",
-    "p1_diagnostic": "Accepted; no directory misses; TTFT P99 502ms versus historical A3 843ms",
-    "contemporary_native_net_benefit": "Single-seed paired tail TTFT gain; median/E2E regression; goodput unchanged",
-    "failure": "A0 #865 ReadError retained; root cause unknown",
-    "window_analysis": "First four complete windows improve tail TTFT; last partial window reverses direction",
-    "phase_calibration": "0.7.0 accepted from user report; held-out MAE 15.16ms vs 18.07ms, mostly rank0",
-    "phase_trial": "L0 blocked before warmup by tool bug; no L0/L1/A0 benefit comparison yet"
-  },
-  "protocol": {
-    "original_msgspec_and_zmq_publisher": true,
-    "original_block_pool_event_functions": true,
-    "real_zmq_tcp_replay_and_disconnect": true,
-    "original_dp_selector_completion_abort_methods": true,
-    "native_adapter_regressions": "test doubles and source preparation only; no compiled C++ execution locally"
-  },
   "inprocess": {
     "contract_report": "results/local_inprocess_contract.json",
     "default_mode": "off",
-    "delivered_modes": [
-      "off",
-      "shadow",
-      "active"
-    ],
-    "index_backends": [
-      "exact",
-      "native"
-    ],
-    "r3_cpu_cases": 30,
-    "v060_cpu_cases": 17,
-    "no_shadow_reservations": true,
-    "active_delivered": true,
-    "phase_reservations": true,
-    "native_inflight_floor": true,
-    "manual_disable_without_restart": true,
-    "real_tcp_zmq_fault_relay_local": true,
-    "benchmark_schema": 3,
-    "slo_goodput_and_paired_seed_comparison": true,
-    "v061_cpu_cases": 15,
-    "identity_fast_path": "already-rendered token IDs only; bit-compatible",
-    "cache_locality_probe": "mock HTTP protocol validation locally; NPU timing pending",
-    "v062_cpu_cases": 18,
-    "metadata_expiration": "verified_stream_inactivity",
-    "invalidation_journal": true,
-    "backend_visibility_reconciliation": true,
-    "lease_verification": "virtual-clock and real ZMQ replay locally; not an NPU soak test",
-    "v063_cpu_cases": 19,
-    "p1_runner": "delivered; existing clients tested with MockTransport, no server run locally",
-    "load_model_or_selector_change": false,
-    "v064_cpu_cases": 17,
-    "inference_core_frozen_files": 16,
-    "inference_core_freeze_sha256": "5e115d5aba694066869620ae8593031e87c028b8ff381326911c167efb009f58",
-    "native_benefit_tools": "Historical reports preserved; new phase study captures immutable core/software/model",
-    "v070_cpu_cases": 36,
-    "native_selector_change": false,
-    "load_model_default": "legacy",
-    "experimental_load_model": "calibrated_phase",
-    "phase_calibration": "Server-reported acceptance; coefficients and source report retained on server",
-    "v071_cpu_cases": 26,
-    "phase_trial_runner": "Lazy creation supported; full active workflow tested locally using MockTransport and pinned native methods",
-    "warmup_audit": "Actual PID/config, exact counters, unique dispatch/finish, directed engines and cold cache required",
-    "v070_inference_core_sha_verified_unchanged": true
+    "admission_default": false,
+    "default_max_query_cuts": 512,
+    "default_selection_budget_ms": 10,
+    "original_native_method_contracts_unchanged": true,
+    "native_single_dispatch": true,
+    "hbm_only": true,
+    "no_new_aisbench_runner": true
+  },
+  "server_feedback": {
+    "source": "User reports; arithmetic/protocol review only",
+    "latest_record": "evidence/server_feedback_aisbench_v071_2026-11-23.json",
+    "cann": "9.2.1",
+    "preliminary_throughput_gain_pct": {
+      "hit80": 53.1,
+      "hit50": 25.7,
+      "hit30": 0.4
+    },
+    "low_reuse_tail_regression": true,
+    "repetitions_per_dataset": 1,
+    "raw_aisbench_files_and_journals": "Remain on server; not read on development host"
   },
   "not_executed": [
-    "0.7.1 live lazy startup and phase trials on Ascend",
-    "Fresh A0/L0/L1 comparison and any routing benefit from the calibrated phase model",
-    "Representative real-traffic workloads and multi-seed counterbalanced capacity-knee gains",
-    "CPU KV offload, active replica migration, tensor migration or multi-region experiments"
-  ],
-  "local_identity_microbenchmark": "results/local_identity_v061.json; Windows AMD64, not ARM or TTFT"
+    "0.8.0 admission/cut-budget behavior on Ascend",
+    "Same-version A0/V1/V2 AISBench comparison",
+    "Independent repeated capacity/SLO/CI claims",
+    "CPU tier, tensor migration, WAN reproduction"
+  ]
 }

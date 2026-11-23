@@ -12,7 +12,14 @@ from pathlib import Path
 import httpx
 
 from . import __version__
-from .active import PhaseReservations, active_guard, measured_us, validate_options
+from .active import (
+    DEFAULT_MAX_QUERY_CUTS,
+    PhaseReservations,
+    active_guard,
+    affinity_admission,
+    measured_us,
+    validate_options,
+)
 from .events import Discovery, EventSubscriber
 from .index import make_index
 from .native_build import save_progress
@@ -54,7 +61,7 @@ class InProcessRuntime:
         journal_capacity=16384,
         budget_ms=10.0,
         max_prompt_tokens=262144,
-        max_query_cuts=64,
+        max_query_cuts=DEFAULT_MAX_QUERY_CUTS,
         disable_file=None,
     ):
         cfg.validate()
@@ -66,6 +73,8 @@ class InProcessRuntime:
             raise ValueError("runtime mode must be shadow or active")
         if cfg.load_model == "calibrated_phase" and mode != "active":
             raise ValueError("calibrated phase model requires in-process active lifecycle tracking")
+        if cfg.affinity_admission_enabled and mode != "active":
+            raise ValueError("affinity admission requires in-process active mode")
         validate_options(budget_ms, max_prompt_tokens, max_query_cuts)
         self.mode = mode
         self.budget_ms, self.max_prompt_tokens, self.max_query_cuts = (
@@ -181,18 +190,22 @@ class InProcessRuntime:
                 for e in client.core_engines
             ]
         decision = None
+        admission = None
         gate = active_guard(self, client, request, bypass) if self.mode == "active" else bypass
         if gate is None:
             decision = self.policy.decide(request.prompt_token_ids)
+            if self.mode == "active":
+                if decision.reason != self.cfg.policy:
+                    gate = decision.reason
+                elif type(decision.rank) is not int or not 0 <= decision.rank < self.cfg.workers:
+                    raise ValueError("invalid active rank")
+                else:
+                    gate, admission = affinity_admission(self.policy, decision)
         elapsed = measured_us(start)
         override = None
         if self.mode == "active" and gate is None:
             if elapsed > self.budget_ms * 1000:
                 gate = "time_budget"
-            elif decision.reason != self.cfg.policy:
-                gate = decision.reason
-            elif type(decision.rank) is not int or not 0 <= decision.rank < self.cfg.workers:
-                raise ValueError("invalid active rank")
             else:
                 override = decision.rank
         return {
@@ -205,6 +218,7 @@ class InProcessRuntime:
             "fallback_reason": gate if self.mode == "active" else None,
             "override_rank": override,
             "decision": decision,
+            "admission": admission,
             "shadow_us": elapsed,
             "timing_us": {
                 "eligibility_and_guards": max(0, elapsed - (decision.timing_us or {}).get("total", 0))
@@ -216,6 +230,8 @@ class InProcessRuntime:
             "actual_cached_tokens": None,
             "actual_local_cached_tokens": None,
             "first_token_seen": False,
+            "generated_tokens": 0,
+            "requested_output_tokens": getattr(request.sampling_params, "max_tokens", None),
             "abort_requested": False,
             "engine_error": False,
             "load_snapshot": {
@@ -272,6 +288,8 @@ class InProcessRuntime:
             dispatch_rank=rank,
             recommended_rank=decision.rank if decision else None,
             decision=decision.to_dict() if decision else None,
+            admission=record["admission"],
+            requested_output_tokens=record["requested_output_tokens"],
             shadow_us=record["shadow_us"],
             timing_us=record["timing_us"],
             native_selector_us=native_us,
@@ -296,6 +314,7 @@ class InProcessRuntime:
             if record is None:
                 continue
             self._verify_rank(record, rank)
+            record["generated_tokens"] += len(output.new_token_ids or ())
             stats = getattr(output, "prefill_stats", None)
             if stats is not None:
                 for target, field in (
@@ -312,7 +331,12 @@ class InProcessRuntime:
                     self.counters["prefill_released_on_first_token"] += 1
                     self.emit("phase", request_id=output.request_id, **phase)
                 self.counters["first_tokens"] += 1
-                self.emit("first_token", request_id=output.request_id, engine_index=rank)
+                self.emit(
+                    "first_token",
+                    request_id=output.request_id,
+                    engine_index=rank,
+                    first_frame_tokens=len(output.new_token_ids),
+                )
             if output.finish_reason is not None:
                 # Pinned v0.30.0 FinishReason.ERROR == 3. Aborts/errors are not cache misses.
                 record["engine_error"] = output.finish_reason == 3
@@ -345,6 +369,7 @@ class InProcessRuntime:
                 first_token_seen=record["first_token_seen"],
                 abort_requested=record["abort_requested"],
                 engine_error=record["engine_error"],
+                generated_tokens=record["generated_tokens"],
             )
 
     def _verify_rank(self, record, rank):
@@ -398,6 +423,10 @@ class InProcessRuntime:
             "policy": self.cfg.policy,
             "load_model": self.cfg.load_model,
             "phase_load_model": self.cfg.phase_load_model,
+            "affinity_admission": {
+                "enabled": self.cfg.affinity_admission_enabled,
+                "max_inflight_skew": self.cfg.affinity_max_inflight_skew,
+            },
             "metrics_upstream": self.cfg.upstream,
             "event_endpoints": {
                 "host": self.cfg.event_host,

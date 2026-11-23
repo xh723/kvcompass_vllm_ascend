@@ -153,7 +153,7 @@ def register():
                 mode=mode,
                 budget_ms=float(os.environ.get("KVCOMPASS_SELECTION_BUDGET_MS", "10")),
                 max_prompt_tokens=int(os.environ.get("KVCOMPASS_MAX_PROMPT_TOKENS", "262144")),
-                max_query_cuts=int(os.environ.get("KVCOMPASS_MAX_QUERY_CUTS", "64")),
+                max_query_cuts=int(os.environ.get("KVCOMPASS_MAX_QUERY_CUTS", "512")),
                 disable_file=os.environ.get("KVCOMPASS_ACTIVE_DISABLE_FILE", "logs/active.disable"),
             )
             state.start()

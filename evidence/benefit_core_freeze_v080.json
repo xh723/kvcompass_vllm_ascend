@@ -1,0 +1,23 @@
+{
+  "implementation": "0.8.0 legacy exact control and opt-in conservative affinity admission",
+  "source_base_commit": "495a8506da6ac5a401e6cb47da243f03e544e6b6",
+  "exclusion": "Version metadata and read-only diagnostic modules; no new AISBench benchmark implementation",
+  "files": {
+    "src/kvcompass_ascend/active.py": "9771f1ca71f67e41990f6323da1b3f1e6717b63eac987887025e84aac74e28a6",
+    "src/kvcompass_ascend/cli.py": "a5125cb5b1f80381fb805a0d53b0b220f0517366550a201d61767f654bbc5283",
+    "src/kvcompass_ascend/config.py": "14c762ce818bda4b5201198ab3a9e2a142145cdedc271b049c329d175f80a09a",
+    "src/kvcompass_ascend/diagnostics.py": "e1e7f4cc7bfd10424a35da7fd2c1a35b5e7ffdc32a32e863a4ed4c7b1c07ba06",
+    "src/kvcompass_ascend/engine_events.py": "1748e029e8590c0cbb0b66acc4f8a669887c1099b18e4e3a65ab58112a1daee0",
+    "src/kvcompass_ascend/events.py": "a50ee923cba8d18225b8f061fe541c4ac54d9a142d867b5aea9574c0650a0a54",
+    "src/kvcompass_ascend/faults.py": "ba8b9ae25d94cd9db3da1530c73f2853859de3f54e65a94fbc5161e95e14fbef",
+    "src/kvcompass_ascend/index.py": "195d68d990a1ad83325964855abd3b319c9ccf165f81a7e3b8a867b8a54d02a4",
+    "src/kvcompass_ascend/inprocess.py": "484eaa29898e976ba885d05024a6edcf50d16639d71737ac244b8d19b3661c8a",
+    "src/kvcompass_ascend/layout.py": "baf0d0e533ac329229014801b62148478b6d0fd59c292078cc30876acc587fe2",
+    "src/kvcompass_ascend/load_model.py": "b786a322b749f7667770690096fdfb96fdc09a9204c94b9498b5f00430fe5637",
+    "src/kvcompass_ascend/native_build.py": "8b890b85a6c6501b416cfd341b61efd001a233fba6264591c4c5a0fe27df5d6d",
+    "src/kvcompass_ascend/native_probe.py": "7ee222008c4b2537a9b0fc07ad55db9c925703cc29ee0d2fb2520a4035ce497b",
+    "src/kvcompass_ascend/policy.py": "97b5104cf907770cee9dd901a923f5aaa8dcd64e445ffdea927f23c356af0fdc",
+    "src/kvcompass_ascend/service.py": "d5096f741c0f695df824cd39949c51da57b726a91b407eecd2c0e16662d7c856",
+    "src/kvcompass_ascend/vllm_plugin.py": "d36ad5e6300e7279d1dcd8580c9f474899f9f90b2ec6045292562df45b217a79"
+  }
+}

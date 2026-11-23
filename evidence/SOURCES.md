@@ -1,5 +1,7 @@
 # 固定来源
 
+- 0.7.1 业务 AISBench 六次反馈见 `server_feedback_aisbench_v071_2026-11-23.json`，两份用户原文作为 `server_aisbench_*_2026-11-23.txt` 保留；是用户汇总，不是原始 AISBench JSON/CSV 或开发端 NPU 复测。最初 warmup=1 的 A0 rejected 尝试、实际输入大于 32768、SHA 仅有前缀及单次配对限制均保留。用户后续明确纠正 50% 路径为 `32k_233_hit50_mean20`，旧 requirements 记录作为历史原话保留，当前 registry 使用纠正值。
+- 0.8.0 复核本地论文 §5.2 图11/13、§5.3 图12/14：最大复用不等于最大吞吐，图12的 1.3–14 倍针对 P99 TTFT，不能作为本机吞吐目标。新增 `benefit_core_freeze_v080.json` 固定本轮准入实现；旧 v063/v070 freeze 及全部固定上游/作者/native 源文件保持不变。
 - 2026-11-23 业务评测方向：用户确认服务器已经安装 AISBench 并下载 `aisbench_auto_tools_prefix`，要求直接使用三个自有 GSM8K 格式文件，不另实现 AISBench。要求与路径见 `business_benchmark_requirements_2026-11-23.json`；开发端未读取原始数据或执行服务器测试。
 - 只读核对 [用户工具仓库](https://github.com/rayn-zzz/aisbench_auto_tools_prefix/tree/d9c24f3822dfdcf01545388561d6138e059851e4) 的显式 dataset、临时配置、warmup、重试和 CSV 汇总路径，并参考 [官方 AISBench](https://github.com/AISBench/benchmark/tree/842d0dd6b87a3a8620b6931aafa1b9089d91485f) 的 GSM8K 模板、chat 模型、retry、分位数与原始指标输出。提交号与 LF 归一化 SHA 见 `aisbench_tools_source_audit.json`；没有在本项目附带、安装或改写这些项目。服务器安装版仍需按实际源码核对，不要求更新到参考提交。
 - 用户提供的论文：工作区根目录中的 `2610.24179v1.pdf`，26 页。全文提取保存在本目录 `paper_fulltext.txt`；来源 SHA256 见 manifest。

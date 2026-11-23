@@ -41,6 +41,9 @@ class Config:
     running_ms_per_request: float = 1.0
     load_model: str = "legacy"
     phase_load_model: dict | None = None
+    # Experimental admission for the API-local legacy policy; native owns fallback.
+    affinity_admission_enabled: bool = False
+    affinity_max_inflight_skew: int = 2
     lambda_max: float = 8.0
     tau_ms: float = 100.0
     belief_alpha: float = 0.2
@@ -66,6 +69,12 @@ class Config:
         from .load_model import validate_model
 
         validate_model(self)
+        if type(self.affinity_admission_enabled) is not bool:
+            raise ValueError("affinity_admission_enabled must be boolean")
+        if type(self.affinity_max_inflight_skew) is not int or self.affinity_max_inflight_skew < 0:
+            raise ValueError("affinity_max_inflight_skew must be a nonnegative integer")
+        if self.affinity_admission_enabled and (self.load_model != "legacy" or self.policy != "kvcompass"):
+            raise ValueError("affinity admission currently requires the legacy kvcompass policy")
         if not 1 <= self.workers <= 16:
             raise ValueError("this per-region 32-bit implementation supports 1..16 DP workers")
         if self.cuts != sorted(set(self.cuts)) or not self.cuts or self.cuts[0] <= 0:
