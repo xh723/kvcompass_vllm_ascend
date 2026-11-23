@@ -4,7 +4,7 @@
 
 **当前版本 0.7.1。修复三臂 runner 在首次请求前强求 status 文件的启动死锁，保持已校准的 0.7.0 推理 core 与模型不变。** 校准已由服务器验收：总体留出 MAE 改善约 16.1%，主要来自 rank 0；三臂选路收益仍待测量。此前同期 A3 的 TTFT P99 改善约 33%，但 P50/E2E P99 变差，尚无吞吐增益证据。开发端为 Windows，无 NPU / 远程服务器连接。
 
-当前按 [惰性启动修复与三臂续测](docs/17_lazy_startup_trial_fix.md)：复用已有校准配置，完整重启被探针污染的 L0，以新日志/输出路径继续 A0/L0/L1。无需重新校准或重建 native，流量均直连 2411。首次定向预热会创建 runtime，不发送 readiness 探针。
+**后续正式性能评测改用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始数据集，目标 32K 输入 / 512 输出 / 客户端并发 64。** 按 [业务测评手册](docs/18_business_32k_512_c64.md) 先做原生 A0 与已验收的 legacy exact active 两臂，保留完整 TTFT / TPOT / E2E / Output Token Throughput。无需安装第二套 AISBench 或新增压测程序；本次仅更新配置参考与说明，包仍为 0.7.1。旧 8199-token phase 配置不用于 32K；此前三臂手册保留为历史诊断。
 
 ## 建议阅读顺序
 
@@ -25,6 +25,7 @@
 15. [当前版本对原生 DP 的收益](docs/15_current_native_benefit.md)：P1 审核、冻结实现、近期候选复用、纯 A0 核查和同期分指标报告。
 16. [收益复核与阶段负载校准](docs/16_phase_load_and_paper_benefits.md)：同期结果、论文收益口径、0.7.0 实测模型、定向校准与 A0/L0/L1 诊断。
 17. [惰性启动修复与三臂续测](docs/17_lazy_startup_trial_fix.md)：0.7.0 校准审核、status 启动死锁修复、严格预热对账和 0.7.1 续测。
+18. [现有 AISBench 业务评测](docs/18_business_32k_512_c64.md)：直接使用用户 80%/50%/30% 原始数据、32K/512/C64、公平两臂和完整性能结果。
 
 ## 核心选择
 
@@ -63,7 +64,7 @@ flowchart LR
 | `tests/` | 逻辑、代理、真实上游消息格式和 ZMQ 发布器协议测试 |
 | `evidence/` | 论文全文提取、固定 v0.30.0 上游接口源码及 SHA256 清单 |
 
-本地验证：**215 项 CPU 测试通过**，保留协议/生命周期/lease 回归，新增原生启动采集与参数校验、MockTransport A0 配对、时窗/环境/反馈不一致拒绝、分指标与未知 rank 统计。不能替代 NPU 收益测量。记录见 `results/local_verification.json` 和 `results/local_pytest.xml`。
+0.7.1 本地验证记录为 **277 项 CPU 测试通过**，包含协议、生命周期、lease、启动和配对回归；本次文档/配置更新不修改运行代码，未重复执行该测试集。不能替代 NPU 收益测量。记录见 `results/local_verification.json` 和 `results/local_pytest.xml`。
 
 ## 最短执行路径
 

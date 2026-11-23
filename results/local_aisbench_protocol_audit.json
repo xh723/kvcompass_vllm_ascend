@@ -1,0 +1,26 @@
+{
+  "verified_at_utc": "2026-11-23T03:48:04.583836+00:00",
+  "result": "passed_documentation_and_configuration_audit",
+  "base_commit": "27ac7adb112ecc0f8a4fa0f00b6b2d877cb0ebd0",
+  "package_version": "0.7.1",
+  "scope": "Docs/config/source metadata only; no AISBench implementation or runtime code added",
+  "checks": {
+    "json_files": 34,
+    "local_markdown_links": 52,
+    "source_records": 69,
+    "native_files": 18,
+    "frozen_core_files": 16,
+    "inference_scripts_tests_and_package_metadata_unchanged": true,
+    "prior_test_evidence_unchanged": true,
+    "author_checkout_clean": true,
+    "public_tool_source_hashes": 8,
+    "dataset_registry_and_profile_consistent": true
+  },
+  "tests": "No tests rerun for this docs-only change; existing 0.7.1 report retains 277 CPU passes",
+  "not_executed": [
+    "AISBench on server",
+    "Read original business datasets",
+    "Ascend inference",
+    "Performance benefit measurement"
+  ]
+}

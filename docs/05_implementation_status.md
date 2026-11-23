@@ -2,7 +2,7 @@
 
 本次在当前目录实际创建了 Python 项目、部署脚本、协议适配和测试。工作空间为 Windows AMD64 / Python 3.12，未连接目标 910B4 服务器。以下区分源代码完成、本地验证与真实设备验收。
 
-服务器已验收 native/断流/oracle、lease、ARM identity、P1、0.6.4 同期配对和 0.7.0 阶段负载校准。同期 A3 的 TTFT P99 降 33.4%，但 P50/E2E P99 变差。新模型校准留出 MAE 改善约 16.1%，尚无三臂收益结论。0.7.1 修复 runner 与惰性 runtime 启动时序不兼容的问题，仅改工具与版本元数据，保留 v070 core/模型。CANN 为 9.2.1。下一轮见 [续测手册](17_lazy_startup_trial_fix.md)。
+服务器已验收 native/断流/oracle、lease、ARM identity、P1、0.6.4 同期配对和 0.7.0 阶段负载校准。同期 A3 的 TTFT P99 降 33.4%，但 P50/E2E P99 变差。新模型校准留出 MAE 改善约 16.1%，尚无三臂收益结论。0.7.1 修复 runner 与惰性 runtime 启动时序不兼容的问题，保留 v070 core/模型。CANN 为 9.2.1。用户随后要求正式测评直接使用服务器现有 AISBench、现有工具项目和自有数据集；下一轮按 [32K/512/C64 业务测评](18_business_32k_512_c64.md)，先比较纯 A0 与 legacy exact active。本次仅更新文档、配置参考与来源记录，不新增 AISBench 实现或修改推理代码。
 
 ## 已实现的主路径
 
@@ -28,7 +28,7 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 
 最终结构化记录：[local_verification.json](../results/local_verification.json)；逐用例记录：[local_pytest.xml](../results/local_pytest.xml)。
 
-- **215 项本地 CPU 测试通过**；保留前轮回归，新增脱敏 proc 采集、native 参数核查、MockTransport A0 runner、配对/历史数据/环境混用拒绝及分布统计。真实 C++ / NPU 验收来自用户反馈，开发端未代跑。
+- **0.7.1 验证记录为 277 项本地 CPU 测试通过**；包含协议、启动及配对回归。本次仅文档/配置更新，未重跑该测试集；另核对 JSON、链接、来源 SHA 与推理代码未改动。真实 C++ / NPU 验收来自用户反馈，开发端未代跑。
 - Ruff 静态检查和格式检查通过。
 - `serve_backend.sh`、`serve_shadow.sh`、`serve_active.sh` 通过 Git Bash 的 `bash -n` 语法检查。
 - 项目 Python 文件完成 AST 语法检查，初始 DP4 配置通过显式验证。
@@ -56,7 +56,7 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 | CPU DRAM | host KV 内存、真实 NPU copy 完成事件、所有 hybrid groups、TP2 一致性、gamma 和 graph 组合验收 |
 | 主动副本 | 当前为默认关闭的 streaming prompt-shipping 实验；尚无副本落 DRAM 或 tensor 迁移实现 |
 
-因此，**HBM / native / API 生命周期、lease 和 P1 已有用户报告的实机验证，WAN、DRAM 与复制场景尚未完整复现。** 当前按 [0.6.4 手册](15_current_native_benefit.md) 测同期原生收益，M6 暂不扩展。
+因此，**HBM / native / API 生命周期、lease 和 P1 已有用户报告的实机验证，WAN、DRAM 与复制场景尚未完整复现。** 当前按 [业务评测手册](18_business_32k_512_c64.md) 用现有 AISBench 测同期原生收益，M6 暂不扩展。
 
 当前顺序为：API 内 exact shadow → active → 原始/观测/shadow/exact/native 的公平主测 → 第二拓扑与独立 CPU/offload。2410 仍可用于开销定位。observed 需要测量目录与查询长度数。native 缺 binding 或旧 revision 时启动失败；运行中 CP/DP 应用失败会禁用亲和并暴露错误，不切换 exact 冒充 native。
 

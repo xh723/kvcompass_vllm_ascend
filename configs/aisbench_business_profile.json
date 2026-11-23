@@ -1,0 +1,30 @@
+{
+  "purpose": "Reference protocol for the user's existing AISBench and aisbench_auto_tools_prefix; not a new runner or an AISBench model config",
+  "benchmark_entry": "Existing server checkout: python aisbench_test.py",
+  "dataset_registry": "configs/business_datasets.json",
+  "input_tokens_target": 32768,
+  "actual_input_length_source": "AISBench InputTokens; --input_len does not enforce length for a supplied dataset",
+  "actual_output_tokens_target": 512,
+  "client_concurrency_limit": 64,
+  "project_arguments": {
+    "input_len": 32768,
+    "output_len": "512",
+    "concurrency": "64",
+    "request_rate": "0",
+    "test_type": "stream",
+    "dataset_type": "normal",
+    "repeat": 1,
+    "npu_num": 8,
+    "dp": 4
+  },
+  "prefix_test": false,
+  "aisbench_num_warmups": 0,
+  "source_data_policy": "Use original files and order; no conversion, padding, truncation, filtering or generated replacement",
+  "arms": ["A0_native_off_observation_off", "KV_active_validated_legacy_exact"],
+  "backend_epoch": "Independent full API and EngineCore restart for every arm and repetition",
+  "inference_attempts_per_request": 1,
+  "retry_note": "Inspect installed AISBench semantics: the audited range(retry) implementation needs retry=1, not 0",
+  "latency_percentiles": ["Average", "Min", "Max", "Median", "P75", "P90", "P95", "P99"],
+  "primary_artifacts": ["AISBench performance JSON", "AISBench performance CSV", "AISBench request details JSONL", "backend logs", "metrics before/after", "KV active status/journal"],
+  "slo": "Not supplied; do not invent SLO goodput thresholds"
+}

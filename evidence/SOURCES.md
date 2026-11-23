@@ -1,5 +1,7 @@
 # 固定来源
 
+- 2026-11-23 业务评测方向：用户确认服务器已经安装 AISBench 并下载 `aisbench_auto_tools_prefix`，要求直接使用三个自有 GSM8K 格式文件，不另实现 AISBench。要求与路径见 `business_benchmark_requirements_2026-11-23.json`；开发端未读取原始数据或执行服务器测试。
+- 只读核对 [用户工具仓库](https://github.com/rayn-zzz/aisbench_auto_tools_prefix/tree/d9c24f3822dfdcf01545388561d6138e059851e4) 的显式 dataset、临时配置、warmup、重试和 CSV 汇总路径，并参考 [官方 AISBench](https://github.com/AISBench/benchmark/tree/842d0dd6b87a3a8620b6931aafa1b9089d91485f) 的 GSM8K 模板、chat 模型、retry、分位数与原始指标输出。提交号与 LF 归一化 SHA 见 `aisbench_tools_source_audit.json`；没有在本项目附带、安装或改写这些项目。服务器安装版仍需按实际源码核对，不要求更新到参考提交。
 - 用户提供的论文：工作区根目录中的 `2610.24179v1.pdf`，26 页。全文提取保存在本目录 `paper_fulltext.txt`；来源 SHA256 见 manifest。
 - 用户提供的作者仓库：`../KVCompass`，Git HEAD `dd2bf779b66dc850fb8db65d978e3bf54a81184e`。构建脚本引用其原生 binding 和 vendored Smash；没有复制整个仓库，也没有修改其源文件。作者根目录 MIT license 保存在 `third_party/KVCompass_LICENSE.txt`。
 - 0.3.0 在项目根目录 `third_party/kvcompass/` 附带 18 个原样上游文件（最小 C++ include 闭包、三个 Python adapter 和 MIT license），保留第三方版权头和 Apache license 文本；该目录有独立 SHA256 manifest。默认 native 构建/导入使用此副本，显式 original_root 仍可使用外部源码。

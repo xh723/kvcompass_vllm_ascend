@@ -1,0 +1,31 @@
+{
+  "source": "User requirements and server-only dataset paths; original data not read or copied on development host",
+  "received_date_local": "2026-11-23",
+  "formal_input_tokens": 32768,
+  "formal_actual_output_tokens": 512,
+  "client_concurrency": 64,
+  "benchmark_tools": "User's already installed AISBench and downloaded aisbench_auto_tools_prefix; use existing aisbench_test.py directly",
+  "load_mode": "Existing project request_rate=0, client concurrency limit=64; report achieved concurrency as well",
+  "cache_start": "full_backend_restart_without_directed_warmup",
+  "required_metrics": ["TTFT", "TPOT", "E2E", "Output Token Throughput", "complete serving benchmark statistics"],
+  "dataset_mapping": [
+    {"declared_hit_ratio": 0.8, "source": "/softwarePlatform/l00951468/dataset/kvcompass/32k_228/gsm8k.jsonl"},
+    {"declared_hit_ratio": 0.5, "source": "/softwarePlatform/l00951468/dataset/kvcompass/32k_233_hit30_mean20/gsm8k.jsonl"},
+    {"declared_hit_ratio": 0.3, "source": "/softwarePlatform/l00951468/dataset/kvcompass/32k_190_hit30_mean20/gsm8k.jsonl"}
+  ],
+  "schema_evidence": "User supplied a fragment containing string-encoded role/content turns and an empty answer; complete outer field names are unknown",
+  "adaptation": "No new adapter. Preserve original files and existing GSM8K loader/template behavior; verify question/answer schema and actual InputTokens on server",
+  "metric_definition_reference": "https://docs.vllm.ai/en/v0.30.0/benchmarking/cli/#understanding-the-latency-metrics",
+  "scope": [
+    "Preserve source files, existing request order and declared labels",
+    "No conversion, truncation, padding, filtering or generated replacement",
+    "--input_len is not a length constraint when --dataset is provided; original input length is verified from AISBench output",
+    "Report observed token-hit and request-hit ratios separately from the declared percentages",
+    "Cold-start trial includes initialization/fallback requests in measured results",
+    "Compare native with the validated legacy exact active model first; do not use the old phase model bounded to 8199 tokens/occupancy4",
+    "No new benchmark implementation, installation or server execution on the development host",
+    "At most one inference attempt per request; verify installed AISBench retry semantics rather than blindly setting retry=0",
+    "Raw AISBench JSON/CSV/details are authoritative; project summary CSV alone is insufficient",
+    "Formal performance runs use the user's three datasets; existing correctness smoke and diagnostic tools remain available separately"
+  ]
+}

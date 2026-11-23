@@ -293,10 +293,18 @@
     {
       "path": "KVCompass_vllm_ascend/evidence/server_feedback_v070_2026-11-23.json",
       "sha256": "cc7de5f8768eec3f2bf922acc59c66b926e6e86a344f65e104421f33849f9db6"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/aisbench_tools_source_audit.json",
+      "sha256": "debd08e6adbeb69c4b492dd23907e6d932db6dc07973d8c9c2cee9e891070e2b"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/business_benchmark_requirements_2026-11-23.json",
+      "sha256": "d709fcb2227614d8343f3428dd58544a15f16212832593045f0fdcd835488bc1"
     }
   ],
   "author_git_head": "dd2bf779b66dc850fb8db65d978e3bf54a81184e",
-  "verified_at_utc": "2026-11-23T01:26:03.467040+00:00",
+  "verified_at_utc": "2026-11-23T03:48:04.469282+00:00",
   "note": "Hashes identify audited source files, not installed NPU runtime versions.",
   "deployment_cann": {
     "version": "9.2.1",
