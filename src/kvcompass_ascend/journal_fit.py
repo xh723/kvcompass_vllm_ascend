@@ -1,4 +1,4 @@
-"""Offline phase-delay fit from completed AISBench control journals; no requests are sent."""
+"""Optional offline performance-coefficient fit; no model weights or inference requests."""
 
 import hashlib
 import itertools

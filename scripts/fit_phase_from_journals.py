@@ -1,4 +1,4 @@
-"""Fit a bounded phase-load-v2 candidate from existing AISBench trials, without inference."""
+"""Optional performance-cost calibration from AISBench logs; no LLM training or inference."""
 
 import argparse
 import copy

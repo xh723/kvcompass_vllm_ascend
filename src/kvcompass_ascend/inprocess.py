@@ -16,6 +16,7 @@ from .active import (
     DEFAULT_MAX_QUERY_CUTS,
     PhaseReservations,
     active_guard,
+    admission_mode,
     affinity_admission,
     measured_us,
     validate_options,
@@ -430,6 +431,7 @@ class InProcessRuntime:
             "load_model": self.cfg.load_model,
             "phase_load_model": self.cfg.phase_load_model,
             "affinity_admission": {
+                "mode": admission_mode(self.cfg),
                 "enabled": self.cfg.affinity_admission_enabled,
                 "max_inflight_skew": self.cfg.affinity_max_inflight_skew,
             },

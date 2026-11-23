@@ -8,8 +8,14 @@ from .load_model import in_scope, service_ms, v2_scope_reason
 DEFAULT_MAX_QUERY_CUTS = 512
 
 
+def admission_mode(cfg):
+    if not cfg.affinity_admission_enabled:
+        return "off"
+    return "reuse_only" if cfg.affinity_max_inflight_skew is None else "reuse_and_skew"
+
+
 def affinity_admission(policy, decision):
-    """Bound an opt-in cache override by actual local request occupancy, not guessed GPU time."""
+    """Require relative cache gain; optionally bound the override's request occupancy."""
     cfg = policy.cfg
     if not cfg.affinity_admission_enabled:
         return None, None
@@ -17,6 +23,7 @@ def affinity_admission(policy, decision):
     effective = [b * m for b, m in zip(decision.effective_belief, decision.matches)]
     counts = list(policy.native_inflight)
     detail = {
+        "mode": admission_mode(cfg),
         "candidate_rank": rank,
         "effective_reuse_tokens": effective,
         "native_inflight": counts,
@@ -25,7 +32,10 @@ def affinity_admission(policy, decision):
     }
     if effective[rank] <= min(effective):
         return "no_cache_advantage", detail
-    if detail["candidate_inflight_skew"] > cfg.affinity_max_inflight_skew:
+    if (
+        cfg.affinity_max_inflight_skew is not None
+        and detail["candidate_inflight_skew"] > cfg.affinity_max_inflight_skew
+    ):
         return "inflight_skew", detail
     return None, detail
 
