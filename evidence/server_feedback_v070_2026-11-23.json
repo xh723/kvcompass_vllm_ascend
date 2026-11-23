@@ -1,0 +1,43 @@
+{
+  "source": "User-reported server calibration and empirically reproduced runner failure; raw JSON remains on server",
+  "received_date_local": "2026-11-23",
+  "backend_version": "0.7.0",
+  "calibration": {
+    "path_on_server": "results/p3/phase_calibration_v070.json",
+    "passed": true,
+    "accepted": true,
+    "heldout_mae_ms": 15.16,
+    "constant_idle_mae_ms": 18.07,
+    "reported_improvement_pct": 16.1,
+    "per_rank_idle_engine_ms": [183.7, 216.7, 216.3, 217.6],
+    "per_rank_heldout_mae_ms": [15.58, 21.96, 11.98, 11.11],
+    "per_rank_constant_idle_mae_ms": [27.31, 21.96, 11.91, 11.11],
+    "service_ms_rounded": [147.0, 180.3, 180.2, 181.7],
+    "decode_counts": [0, 1, 2, 4],
+    "rank0_decode_queue_ms_rounded": [0, 20.0, 33.6, 33.6],
+    "other_decode_queue_ms": "rank1 zero; ranks2/3 at most 3.3ms; full tables not supplied",
+    "min_prompt_tokens": 8199,
+    "max_prompt_tokens": 8199,
+    "background_completion_tokens": 512,
+    "candidate_path_on_server": "configs/dp4_tp2_phase_v070.json",
+    "fifth_repeat_held_out": true,
+    "precalibration_smoke": "23/23"
+  },
+  "trial_blocker": {
+    "arm": "L0",
+    "no_request_status": "absent for over ten idle minutes",
+    "after_one_token_probe": "status created; dispatches=1 and native_fallback=1",
+    "cause": "Runtime factory is lazy inside selector; runner unconditionally reads status and requires zero dispatches before its first warmup",
+    "source_confirmed": true,
+    "performance_trials_completed": false
+  },
+  "review": [
+    "Rounded aggregate improvement is consistent with the configured acceptance gate",
+    "Prediction improvement is mainly rank0; other ranks do not establish substantial decode penalties",
+    "No causal evidence yet that service asymmetry and decode-curve asymmetry share a hardware cause",
+    "Calibration acceptance is permission to test the fixed candidate, not routing benefit evidence",
+    "The failing active preflight was a runner regression; native-only end-to-end fixtures missed it",
+    "Preserve v070 inference source and candidate coefficients; no recalibration needed for this tool-only fix",
+    "The probed L0 epoch must be fully restarted; do not subtract or reset its dispatch counter"
+  ]
+}

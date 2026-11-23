@@ -2,7 +2,7 @@
 
 本次在当前目录实际创建了 Python 项目、部署脚本、协议适配和测试。工作空间为 Windows AMD64 / Python 3.12，未连接目标 910B4 服务器。以下区分源代码完成、本地验证与真实设备验收。
 
-服务器已验收 native/断流/oracle、lease、ARM identity、P1 与 0.6.4 同期配对。单 seed 相比原生，A3 的 TTFT P99 降 33.4%，但 P50/E2E P99 变差，goodput 近乎不变。0.7.0 新增可选的实测服务项和 decode 竞争曲线；legacy 默认不变，新模型只有 CPU 验证。CANN 为 9.2.1。下一轮见 [最新手册](16_phase_load_and_paper_benefits.md)。
+服务器已验收 native/断流/oracle、lease、ARM identity、P1、0.6.4 同期配对和 0.7.0 阶段负载校准。同期 A3 的 TTFT P99 降 33.4%，但 P50/E2E P99 变差。新模型校准留出 MAE 改善约 16.1%，尚无三臂收益结论。0.7.1 修复 runner 与惰性 runtime 启动时序不兼容的问题，仅改工具与版本元数据，保留 v070 core/模型。CANN 为 9.2.1。下一轮见 [续测手册](17_lazy_startup_trial_fix.md)。
 
 ## 已实现的主路径
 

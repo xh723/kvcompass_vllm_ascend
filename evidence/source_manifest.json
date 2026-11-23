@@ -289,10 +289,14 @@
     {
       "path": "KVCompass_vllm_ascend/evidence/benefit_core_freeze_v070.json",
       "sha256": "8237af7a4d9730e0a88866444c38ed9bc00fad2baefafc0056a52f4f55e789aa"
+    },
+    {
+      "path": "KVCompass_vllm_ascend/evidence/server_feedback_v070_2026-11-23.json",
+      "sha256": "cc7de5f8768eec3f2bf922acc59c66b926e6e86a344f65e104421f33849f9db6"
     }
   ],
   "author_git_head": "dd2bf779b66dc850fb8db65d978e3bf54a81184e",
-  "verified_at_utc": "2026-11-20T10:08:39.918982+00:00",
+  "verified_at_utc": "2026-11-23T01:26:03.467040+00:00",
   "note": "Hashes identify audited source files, not installed NPU runtime versions.",
   "deployment_cann": {
     "version": "9.2.1",

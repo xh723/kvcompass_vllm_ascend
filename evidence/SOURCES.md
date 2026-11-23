@@ -25,3 +25,5 @@
 `source_manifest.json` 记录路径、SHA256 和补充源码下载 URL。固定上游源码只作为开发证据；目标机器若安装了相同版本号的不同补丁，应以 preflight 的源码记录和真实事件决定适配。
 
 0.7.0 补充审核：本地 PDF 图11–15（第14–17页）及作者 LoadTracker、路由调用和 SSE 客户端的完成生命周期，新增所读源文件 SHA。0.6.4 同期汇总与窗口/ReadError 补充保存在 `server_feedback_v064_2026-11-20.json`；原始服务器日志未复制到开发端。`paper_implementation_audit_v070.json` 记录口径差异与计算结果，`benefit_core_freeze_v070.json` 固定新模型和 legacy 对照所用 core；旧 v063 freeze 不变。
+
+0.7.1 补充反馈：`server_feedback_v070_2026-11-23.json` 记录校准通过及 L0 惰性 status 启动死锁。已通过现有 factory/runner 源码确认时序不兼容，并新增 active 全流程回归。原始模型/校准文件仍由服务器保留，不重建或补造完整系数。v070 的 16 个推理文件 SHA 保持不变。

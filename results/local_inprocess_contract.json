@@ -1,6 +1,6 @@
 {
-  "version": "0.7.0",
-  "verified_at_utc": "2026-11-20T10:08:39.918982+00:00",
+  "version": "0.7.1",
+  "verified_at_utc": "2026-11-23T01:26:03.467040+00:00",
   "scope": "Windows CPU/static verification; pinned native method bodies with lightweight client/request fixtures, no installed vLLM or NPU execution",
   "source": "evidence/upstream_vllm_v0_30_0/vllm/v1/engine/core_client.py",
   "methods": {
@@ -23,7 +23,7 @@
   "plugin_entrypoint_target": "kvcompass_ascend.vllm_plugin:register",
   "entrypoint_target_resolved": true,
   "off_imports_no_vllm": true,
-  "active_config_derived": "tmp/dp4_tp2_active_v070.json",
+  "active_config_derived": "tmp/dp4_tp2_active_v071.json",
   "active_config_sha256": "59cb4cb053ab99fa0e88edf200772ca30cf7304a842c7988d01718cf6a050b5c",
   "derived_config_note": "Derived locally from reported calibrated config; not a digest claim for server files",
   "delivered_modes": [
@@ -100,5 +100,16 @@
     "Real HTTP clients under MockTransport for stream and native trial workflow",
     "Capture/core/software/config/PID/time evidence rejection and historical-freeze preservation"
   ],
-  "server_v070_phase_model": "pending; no NPU execution on development host"
+  "server_v070_phase_model": "Calibration accepted from user report; routing benefit not yet measured",
+  "v071_cpu_cases": 26,
+  "server_v071_active_trial": "pending",
+  "v071_coverage": [
+    "L0/L1 HTTP warmup/benchmark through actual lazy install factory and pinned native methods",
+    "No auxiliary inference request; first directed warmup creates runtime/status",
+    "Exact warmup counters and unique engine/cache lifecycle agreement before benchmark",
+    "Delayed status/flush/finish/metrics/events/native drain and bounded missing-status timeout",
+    "Existing probes, wrong PID/config, duplicate/false cache/rank feedback and observer loss refused"
+  ],
+  "inference_core_change": false,
+  "v070_inference_core_sha_verified_unchanged": true
 }

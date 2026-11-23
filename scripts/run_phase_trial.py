@@ -21,6 +21,142 @@ from kvcompass_ascend.config import Config
 from kvcompass_ascend.native_build import save_progress
 
 FREEZE = "evidence/benefit_core_freeze_v070.json"
+ERROR_COUNTERS = (
+    "observer_errors",
+    "journal_dropped",
+    "tracking_overflow_or_duplicate",
+    "tracking_expired",
+    "actual_rank_mismatch",
+    "send_failed",
+)
+
+
+def runtime_identity(status, cfg, api_pid):
+    require(
+        status.get("pid") == api_pid and status.get("config_sha256") == cfg.fingerprint(),
+        "active config/API PID differs from study arm",
+    )
+    require(
+        (status.get("mode"), status.get("index_backend"), status.get("policy"), status.get("load_model"))
+        == ("active", "exact-reference", "kvcompass", cfg.load_model),
+        "active runtime differs from study arm",
+    )
+    require(
+        not status.get("closed")
+        and not status.get("active_disabled_by_file")
+        and status.get("last_error") is None
+        and status.get("index", {}).get("healthy") is not False,
+        "active runtime is closed, disabled or unhealthy",
+    )
+    require(
+        not any(status.get("counters", {}).get(name, 0) for name in ERROR_COUNTERS),
+        "observer error or evidence loss; retain the failed trial",
+    )
+
+
+def journal_rows(path):
+    return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def pristine_start(args, cfg):
+    """The first directed warmup creates the lazy runtime; never send a bootstrap probe."""
+    status_present = Path(args.status).exists()
+    if status_present:
+        status = local_status(args.status)
+        runtime_identity(status, cfg, args.api_pid)
+        require(
+            not any(status.get("counters", {}).get(name, 0) for name in ("dispatches", "finished"))
+            and status.get("pending_tracking") == status.get("reservation_count") == 0,
+            "restart fully; do not run smoke, calibration or a status-creation probe first",
+        )
+    journal_present = Path(args.journal).exists()
+    if journal_present:
+        require(
+            not any(row.get("type") == "dispatch" for row in journal_rows(args.journal)),
+            "journal is not pristine; use a fully restarted backend and new paths",
+        )
+    return dict(
+        status_present_before_warmup=status_present,
+        journal_present_before_warmup=journal_present,
+        bootstrap_requests=0,
+        strategy="first directed cold warmup initializes the lazy runtime",
+    )
+
+
+def warmup_journal(args, families):
+    rows = journal_rows(args.journal)
+    dispatches = [row for row in rows if row.get("type") == "dispatch"]
+    finishes = [row for row in rows if row.get("type") == "finish"]
+    require(
+        len(dispatches) == len(finishes) == len(families),
+        "warmup journal is incomplete or contains other requests",
+    )
+    require(
+        all(row.get("pid") == args.api_pid for row in dispatches + finishes),
+        "warmup journal belongs to another API PID",
+    )
+    ids = [row["request_id"] for row in dispatches]
+    completed = {row["request_id"]: row for row in finishes}
+    require(
+        len(set(ids)) == len(completed) == len(families) and set(ids) == set(completed),
+        "warmup dispatch/finish IDs are duplicated or mismatched",
+    )
+    for row, family in zip(dispatches, families):
+        finished = completed[row["request_id"]]
+        require(
+            row["dispatch_rank"] == row.get("explicit_rank") == finished["engine_index"] == family["rank"],
+            "warmup did not run on the directed engine",
+        )
+        require(
+            finished.get("actual_cached_tokens") == family["cached_tokens"] == 0
+            and finished.get("first_token_seen") is True
+            and not finished.get("abort_requested")
+            and not finished.get("engine_error"),
+            "warmup client/engine cache feedback differs or failed",
+        )
+    return dict(
+        passed=True,
+        dispatches=len(dispatches),
+        finished=len(finishes),
+        unique_requests=len(set(ids)),
+        engines_match=True,
+        actual_cached_tokens=0,
+    )
+
+
+def warmup_ready(args, cfg, families, warmed_at):
+    """Wait for the first post-warmup snapshot, including journal flush and discovery readiness."""
+    deadline = time.monotonic() + getattr(args, "warmup_wait_s", 30.0)
+    reason = "status has not been created by the lazy runtime"
+    while time.monotonic() < deadline:
+        if not Path(args.status).exists():
+            time.sleep(0.2)
+            continue
+        status = local_status(args.status)
+        runtime_identity(status, cfg, args.api_pid)
+        counters = status.get("counters", {})
+        require(
+            counters.get("dispatches", 0) <= len(families) and counters.get("finished", 0) <= len(families),
+            "warmup-only counts exceeded; prior requests or concurrent traffic were present",
+        )
+        ranks = status.get("discovery", {}).get("ranks", [])
+        checks = {
+            "snapshot_after_warmup": status["updated_at"] >= warmed_at,
+            "exact_warmup_counts": counters.get("dispatches") == counters.get("finished") == len(families),
+            "tracking_drained": status.get("pending_tracking") == status.get("reservation_count") == 0,
+            "native_drained": status.get("native_pending_last_observed") == 0
+            and not any(status.get("native_engine_inflight_last_observed", [1])),
+            "journal_flushed": status.get("journal_queued") == 0 and Path(args.journal).exists(),
+            "metrics_fresh": status.get("metrics_fresh") is True,
+            "events_fresh": len(ranks) == cfg.workers and all(rank.get("fresh") for rank in ranks),
+        }
+        if all(checks.values()):
+            return status, warmup_journal(args, families)
+        reason = ", ".join(name for name, passed in checks.items() if not passed)
+        time.sleep(0.2)
+    raise ValueError(
+        "warmup readiness timed out: " + reason + "; check actual status/journal paths and observer logs"
+    )
 
 
 def effective_config(candidate, arm):
@@ -52,24 +188,7 @@ def execute(args, target, report):
     )
     if args.arm != "A0":
         require(args.status and args.journal, "active arms require status and journal")
-        status = local_status(args.status)
-        require(
-            status["pid"] == args.api_pid and status["config_sha256"] == cfg.fingerprint(),
-            "active config/API PID differs from study arm",
-        )
-        require(
-            status["counters"].get("dispatches", 0) == 0,
-            "restart fully; do not run smoke or calibration first",
-        )
-        if Path(args.journal).exists():
-            require(
-                not any(
-                    json.loads(line).get("type") == "dispatch"
-                    for line in Path(args.journal).read_text().splitlines()
-                    if line.strip()
-                ),
-                "journal is not pristine",
-            )
+        report["startup"] = pristine_start(args, cfg)
     capture_arm = "A0" if args.arm == "A0" else "A3"
     before = capture(args.api_pid, capture_arm, conditions, freeze_path=FREEZE)
     conditions["phase_study"]["installed_versions"] = before["installed_versions"]
@@ -82,6 +201,8 @@ def execute(args, target, report):
     require(
         manifest["conditions"] == conditions, "study conditions/software/model changed; use a new manifest"
     )
+    epoch = before["identity"]["epoch"]
+    require(all(entry["backend_epoch"] != epoch for entry in manifest["trials"]), "API epoch reused; restart")
     save_progress(target / "launch.before.json", before)
     payload = Path(args.workload).read_bytes()
     digest = hashlib.sha256(payload).hexdigest()
@@ -97,6 +218,8 @@ def execute(args, target, report):
         "trace outside calibrated context",
     )
     prefixes = unique_prefixes(rows, args.prefix_tokens)
+    report.update(stage="warmup", workload_sha256=digest, expected_warmup_requests=len(prefixes))
+    save_progress(target / "run.json", report)
     warming = dict(passed=False, require_cold=True, families=[], workload_sha256=digest)
     try:
         with httpx.Client(base_url=cfg.upstream, timeout=cfg.request_timeout_s, trust_env=False) as client:
@@ -104,16 +227,14 @@ def execute(args, target, report):
     finally:
         save_progress(target / "warmup.json", warming)
     if args.arm != "A0":
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            state = local_status(args.status)
-            if state["counters"].get("dispatches", 0) == len(prefixes) and not state["pending_tracking"]:
-                break
-            time.sleep(0.2)
-        require(
-            state["counters"].get("dispatches", 0) == len(prefixes) and not state["pending_tracking"],
-            "warmup-only dispatch counts differ; possible concurrent traffic",
-        )
+        report.update(stage="awaiting_warmup")
+        save_progress(target / "run.json", report)
+        state, journal_check = warmup_ready(args, cfg, warming["families"], time.time())
+        save_progress(target / "warmup.status.json", state)
+        save_progress(target / "warmup.audit.json", journal_check)
+        report["warmup_audit"] = journal_check
+    report.update(stage="benchmark")
+    save_progress(target / "run.json", report)
     bench_args = SimpleNamespace(
         url=cfg.upstream,
         workload=args.workload,
@@ -160,8 +281,6 @@ def execute(args, target, report):
     require(
         manifest["conditions"] == conditions, "study conditions or candidate changed; start a new manifest"
     )
-    epoch = before["identity"]["epoch"]
-    require(all(entry["backend_epoch"] != epoch for entry in manifest["trials"]), "API epoch reused; restart")
 
     def relative(p):
         return os.path.relpath(p.resolve(), manifest_path.parent)
@@ -199,6 +318,12 @@ def main():
     parser.add_argument("--api-pid", type=int, required=True)
     parser.add_argument("--status")
     parser.add_argument("--journal")
+    parser.add_argument(
+        "--warmup-wait-s",
+        type=float,
+        default=30,
+        help="Wait for lazy status creation, post-warmup flush and fresh discovery; sends no probe",
+    )
     parser.add_argument("--rate", type=float, required=True)
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--prefix-tokens", type=int, default=8192)
@@ -206,8 +331,11 @@ def main():
     parser.add_argument("--slo-ttft-ms", type=float, required=True)
     parser.add_argument("--slo-e2e-ms", type=float, required=True)
     args = parser.parse_args()
-    if any(not math.isfinite(x) or x <= 0 for x in (args.rate, args.slo_ttft_ms, args.slo_e2e_ms)):
-        parser.error("rate and SLOs must be positive finite values")
+    if any(
+        not math.isfinite(x) or x <= 0
+        for x in (args.rate, args.slo_ttft_ms, args.slo_e2e_ms, args.warmup_wait_s)
+    ):
+        parser.error("rate, SLOs and warmup wait must be positive finite values")
     if min(args.prefix_tokens, args.concurrency, args.api_pid) <= 0:
         parser.error("prefix length, concurrency and API PID must be positive")
     target = Path(args.output_dir)
