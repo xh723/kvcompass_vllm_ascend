@@ -11,10 +11,38 @@ DEFAULT_MAX_QUERY_CUTS = 512
 def admission_mode(cfg):
     if not cfg.affinity_admission_enabled:
         return "off"
+    if cfg.affinity_native_pressure_guard:
+        return "native_pressure"
     return "reuse_only" if cfg.affinity_max_inflight_skew is None else "reuse_and_skew"
 
 
-def affinity_admission(policy, decision):
+def native_lb_view(client):
+    """Read-only prediction of the pinned selector, before it mutates counts or rotation."""
+    n = len(client.core_engines)
+    if len(client.lb_engines) != n or n == 0:
+        raise ValueError("native load snapshot shape differs from engines")
+    waiting, running, usage, inflight, scores = [], [], [], [], []
+    for engine, row in zip(client.core_engines, client.lb_engines):
+        if len(row) != 3 or any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in row):
+            raise ValueError("invalid native load snapshot")
+        w, r, kv = row
+        count = client.engine_inflight[engine]
+        if kv > 1 or type(count) is not int or count < 0:
+            raise ValueError("invalid native pressure or inflight")
+        waiting.append(w)
+        running.append(r)
+        usage.append(kv)
+        inflight.append(count)
+        score = max(client.client_count * count, w + r)
+        if w:
+            score += w * 6.0 * max(0.0, kv - 0.5)
+        scores.append(score)
+    start = client.eng_start_index % n
+    rank = min(range(n), key=lambda r: (scores[r], (r - start) % n))
+    return dict(rank=rank, scores=scores, waiting=waiting, running=running, kv_usage=usage, inflight=inflight)
+
+
+def affinity_admission(policy, decision, native_view=None):
     """Require relative cache gain; optionally bound the override's request occupancy."""
     cfg = policy.cfg
     if not cfg.affinity_admission_enabled:
@@ -30,6 +58,23 @@ def affinity_admission(policy, decision):
         "candidate_inflight_skew": counts[rank] - min(counts),
         "max_inflight_skew": cfg.affinity_max_inflight_skew,
     }
+    if cfg.affinity_native_pressure_guard:
+        detail["native_lb"] = native_view
+        if native_view is None:
+            return "native_pressure_unavailable", detail
+        native_rank = native_view["rank"]
+        detail["gain_over_native_tokens"] = effective[rank] - effective[native_rank]
+        if rank == native_rank:
+            return "native_already_best", detail
+        if effective[rank] <= effective[native_rank]:
+            return "no_native_cache_advantage", detail
+        if (
+            native_view["waiting"][rank] > 0
+            and native_view["kv_usage"][rank] > 0.5
+            and native_view["scores"][rank] > native_view["scores"][native_rank]
+        ):
+            return "kv_pressure", detail
+        return None, detail
     if effective[rank] <= min(effective):
         return "no_cache_advantage", detail
     if (

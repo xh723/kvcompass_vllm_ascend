@@ -19,6 +19,7 @@ from .active import (
     admission_mode,
     affinity_admission,
     measured_us,
+    native_lb_view,
     validate_options,
 )
 from .events import Discovery, EventSubscriber
@@ -194,8 +195,15 @@ class InProcessRuntime:
             ]
         decision = None
         admission = None
+        native_view = None
         gate = active_guard(self, client, request, bypass) if self.mode == "active" else bypass
         if gate is None:
+            if self.mode == "active":
+                try:
+                    native_view = native_lb_view(client)
+                except (ValueError, TypeError, AttributeError):
+                    # V7 falls back if this optional context is unavailable; never run a selector twice.
+                    pass
             decision = self.policy.decide(request.prompt_token_ids)
             if self.mode == "active":
                 if decision.reason != self.cfg.policy:
@@ -203,7 +211,7 @@ class InProcessRuntime:
                 elif type(decision.rank) is not int or not 0 <= decision.rank < self.cfg.workers:
                     raise ValueError("invalid active rank")
                 else:
-                    gate, admission = affinity_admission(self.policy, decision)
+                    gate, admission = affinity_admission(self.policy, decision, native_view)
         elapsed = measured_us(start)
         override = None
         if self.mode == "active" and gate is None:
@@ -244,6 +252,7 @@ class InProcessRuntime:
                 "metrics_waiting": list(self.policy.waiting),
                 "metrics_fresh": self.policy.metrics_fresh(),
                 "load_model": self.cfg.load_model,
+                "native_lb": native_view,
             },
         }
 
@@ -438,6 +447,7 @@ class InProcessRuntime:
             "load_model": self.cfg.load_model,
             "phase_load_model": self.cfg.phase_load_model,
             "beta_ms_per_token": list(self.cfg.beta_ms_per_token),
+            "cache_pressure": self.policy.cache_pressure.snapshot(),
             "prefill_reservation_release": self.cfg.prefill_reservation_release,
             "affinity_admission": {
                 "mode": admission_mode(self.cfg),

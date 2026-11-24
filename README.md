@@ -1,12 +1,12 @@
 # KVCompass on vLLM Ascend：DP4 × TP2
 
-本目录包含论文与源码解读、面向昇腾 910B4 单机 8 卡的发现与路由实现。已验收路径为 Qwen3.5-9B / DP4×TP2；正式目标迁移至用户 Qwen3.8-27B（所给配置架构为 Qwen3_5ForConditionalGeneration），BF16 DP2×TP4 或实际 W8A8 DP4×TP2 需先验证可部署性。后端仍为 vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
+本目录包含论文与源码解读、面向昇腾 910B4 单机 8 卡的发现与路由实现。Qwen3.5-9B / DP4×TP2 已有业务收益；正式 Qwen3.8-27B-W8A8 / DP4×TP2 已运行，六臂测试尚无整体净收益。两者均为 full+3 个 Mamba 组，不能以混合架构占比解释收益差异。后端仍为 vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
-**当前版本 0.9.3。** V5 实机显示共享 beta 收敛了本次低复用 decode 偏向，但仍未通过高复用吞吐保留门槛。新增 V6 可选 completion 预留：只改变 V5 的 residual 工作量释放时机，首 token 后保持路由估计至请求结束，同时将真实阶段计为 decode。默认仍是原 first_token/V1 行为。启动器和 layout 配置生成器支持更换模型、DP/TP、精度命名空间；不继承 9B 的实测 beta。开发端为 Windows，无 NPU / 远程服务器连接，V6 与 27B 收益待测。
+**当前版本 0.10.0。** 27B 的实际复用约 2%–4%，80% 组大量正声明未兑现，V6 未改善复用。新增 V7 可选原生压力保护、group-aware 容量/指标记录和默认关闭的真实 engine lookup 观测；先区分排队期间失效、checkpoint 不相交与观测差距。旧默认行为和配置 fingerprint 保持不变。开发端为 Windows，无 NPU / 远程服务器连接，新候选收益待测。
 
-**正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [V6 与 27B 手册](docs/23_completion_reservation_and_27b.md)：优先确定可运行的 27B 原生配置；27B 尚未就绪时可只新跑 9B 的 30%/80% V6 作机制验证。完整 TTFT / TPOT / E2E / Output Token Throughput 仍取自 AISBench。
+**正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [27B 缓存压力手册](docs/24_hybrid_cache_pressure.md)：先只读审核已有文件，再做一个 80% 原生 shadow 诊断 epoch，暂不重复六臂。完整 TTFT / TPOT / E2E / Output Token Throughput 仍取自 AISBench。
 
-**A0 按数据集固定复用已验收结果，不因 KVCompass 代码迭代重新测试。** 30% 已由用户指定固定为 `hit30_A0_t03`，80% 为既有 `hit80_A0_t01`；其余组沿用已固定的对应产物。本轮仅执行 KV 候选，模型、后端或测量条件改变时再为新条件建立原生基线。
+**A0 按模型/部署/数据集固定复用，不因 KVCompass 代码迭代重新测试。** 9B 30% 为 `hit30_A0_t03`、80% 为 `hit80_A0_t01`；27B W8A8 DP4×TP2 为 `hit30_27b_A0_t01` / `hit80_27b_A0_t01`。这些 A0 为带观测的原生调度，不称为无插件纯净基线；其余组沿用既有产物。改变 backend/拓扑后再为新条件建立一次基线。
 
 ## 建议阅读顺序
 
@@ -33,6 +33,7 @@
 21. [复用优势门控对照](docs/21_reuse_only_ablation.md)：0.9 校准审核、参数标定与模型训练的区别、不依赖拟合的 V4 及同版测试。
 22. [共享 beta 单因素试验](docs/22_shared_beta_ablation.md)：V4 结果边界、同构先验配置、固定 A0 与最小 V5 测试。
 23. [预留生命周期与 27B 迁移](docs/23_completion_reservation_and_27b.md)：V5 审核、V6 单因素、DP/TP 可配置部署、新模型 layout/校准和性能/精度验收。
+24. [27B 的缓存兑现与压力](docs/24_hybrid_cache_pressure.md)：六臂审核、混合缓存解释纠正、V7、实际 lookup 诊断与容量方案的独立验证。
 
 ## 核心选择
 
@@ -71,11 +72,11 @@ flowchart LR
 | `tests/` | 逻辑、代理、真实上游消息格式和 ZMQ 发布器协议测试 |
 | `evidence/` | 论文全文提取、固定 v0.30.0 上游接口源码及 SHA256 清单 |
 
-本地 **385 项 CPU 测试通过**，新增 completion 的实际选路影响、真实阶段/保留估计分离、finish/abort/error/send/close 结算、两种释放模式 smoke 评估及不同 DP/模型 layout 配置回归。新测试报告与私有机器配置在本地保存，不提交；既有 `results/` 验证文件和交付 manifest 属于历史交付，本轮以 Git 提交和 pytest 结果为准。V6 和 27B 的 NPU 收益待测。
+本地 **406 项 CPU 测试通过**，新增原生压力预测的 400 组一致性、V7 唯一派发/真实反馈结算、lookup 只调用一次及异常保留、group-aware 容量与固定上游函数一致性、缺失/reset 指标和声明兑现对账。新报告与私有机器配置在本地保存，不提交；既有 `results/` 与交付 manifest 属于历史交付，本轮以 Git 提交和 pytest 结果为准。新诊断/V7 的 NPU 收益待测。
 
 ## 最短执行路径
 
-当前业务收益迭代请直接使用 [docs/23](docs/23_completion_reservation_and_27b.md)。以下是从零开始的历史完整路径。
+当前业务收益迭代请直接使用 [docs/24](docs/24_hybrid_cache_pressure.md)。以下是从零开始的历史完整路径。
 
 以下命令在 **910B Linux 服务器的现有 vLLM Python 环境**执行，工作目录是本项目目录。不要用本地 Windows Python 启动 NPU 推理。
 

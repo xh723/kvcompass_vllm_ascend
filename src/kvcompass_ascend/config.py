@@ -48,6 +48,8 @@ class Config:
     affinity_admission_enabled: bool = False
     # None keeps only relative-reuse admission, without a request-count cutoff.
     affinity_max_inflight_skew: int | None = 2
+    # Opt-in V7: compare with the actual native choice and preserve its KV-pressure preference.
+    affinity_native_pressure_guard: bool = False
     lambda_max: float = 8.0
     tau_ms: float = 100.0
     belief_alpha: float = 0.2
@@ -81,6 +83,14 @@ class Config:
             raise ValueError("completion reservation requires the legacy kvcompass policy")
         if type(self.affinity_admission_enabled) is not bool:
             raise ValueError("affinity_admission_enabled must be boolean")
+        if type(self.affinity_native_pressure_guard) is not bool:
+            raise ValueError("affinity_native_pressure_guard must be boolean")
+        if self.affinity_native_pressure_guard and (
+            not self.affinity_admission_enabled
+            or self.affinity_max_inflight_skew is not None
+            or self.prefill_reservation_release != "first_token"
+        ):
+            raise ValueError("native pressure guard requires admission on, skew null and first_token release")
         if self.affinity_max_inflight_skew is not None and (
             type(self.affinity_max_inflight_skew) is not int or self.affinity_max_inflight_skew < 0
         ):
@@ -143,6 +153,8 @@ class Config:
         # Keep canonical fingerprints of existing first-token controls unchanged.
         if self.prefill_reservation_release == "first_token":
             result.pop("prefill_reservation_release")
+        if not self.affinity_native_pressure_guard:
+            result.pop("affinity_native_pressure_guard")
         return result
 
     def fingerprint(self) -> str:
@@ -192,5 +204,18 @@ def with_completion_reservation(cfg: Config) -> Config:
         raise ValueError("completion experiment requires an already shared beta vector")
     candidate = copy.deepcopy(cfg)
     candidate.prefill_reservation_release = "completion"
+    candidate.validate()
+    return candidate
+
+
+def with_native_pressure_guard(cfg: Config) -> Config:
+    """Derive the conservative V7 branch from an unchanged shared-beta V5 control."""
+    with_shared_beta(cfg)
+    if len(set(cfg.beta_ms_per_token)) != 1:
+        raise ValueError("native pressure experiment requires an already shared beta vector")
+    candidate = copy.deepcopy(cfg)
+    candidate.affinity_admission_enabled = True
+    candidate.affinity_max_inflight_skew = None
+    candidate.affinity_native_pressure_guard = True
     candidate.validate()
     return candidate

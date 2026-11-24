@@ -7,6 +7,7 @@ tmp/
 logs/
 results/*.jsonl
 results/preflight.json
+results/27b/
 *_delivery.zip
 configs/*.local.json
 configs/dp4_tp2_phase_*.json

@@ -8,6 +8,15 @@ from pathlib import Path
 
 from kvcompass_ascend.phase_trace import analyze_phase_trace
 
+ADMISSION_REASONS = (
+    "no_cache_advantage",
+    "inflight_skew",
+    "native_already_best",
+    "no_native_cache_advantage",
+    "kv_pressure",
+    "native_pressure_unavailable",
+)
+
 
 def distribution(values):
     values = sorted(v for v in values if isinstance(v, (int, float)) and math.isfinite(v))
@@ -116,18 +125,21 @@ def analyze_inprocess(rows):
         "candidate_cache_locality": locality_profile(dispatches, include_admission_fallbacks=True),
         "phase_pressure": analyze_phase_trace(rows, distribution),
         "reservation_lifecycle": reservation_lifecycle(rows),
+        "native_choice": native_choice_profile(dispatches),
         "admission_outcomes": admission_outcomes(dispatches, finished),
         "admission": {
             "evaluated": sum(r.get("admission") is not None for r in dispatches),
             "fallback_reasons": dict(
                 Counter(
-                    r["fallback_reason"]
-                    for r in dispatches
-                    if r.get("fallback_reason") in ("no_cache_advantage", "inflight_skew")
+                    r["fallback_reason"] for r in dispatches if r.get("fallback_reason") in ADMISSION_REASONS
                 )
             ),
         },
         "backend_visibility": reconcile_visibility(dispatches, finished),
+        "candidate_backend_visibility": reconcile_visibility(
+            dispatches, finished, include_admission_fallbacks=True
+        ),
+        "cache_claim_fulfillment": claim_fulfillment(rows),
         "discovery_invalidations": {
             "events": sum(r.get("type") == "discovery_invalidation" for r in rows),
             "by_reason": dict(
@@ -164,6 +176,81 @@ def reservation_lifecycle(rows):
         "release_reasons": dict(Counter(r.get("reason", "unknown") for r in releases)),
         "scope": "Work proxies in ms, not physical pending prefill or measured decode time; "
         "older journals without release_policy have no lifecycle-policy evidence",
+    }
+
+
+def native_choice_profile(dispatches):
+    pairs = []
+    for row in dispatches:
+        view = row.get("load_snapshot", {}).get("native_lb")
+        if view and not row.get("bypass"):
+            pairs.append((row, view))
+    return {
+        "available": bool(pairs),
+        "comparisons": len(pairs),
+        "active_changed_native_rank": sum(
+            row.get("routing_mode") == "active" and row["dispatch_rank"] != view["rank"]
+            for row, view in pairs
+        ),
+        "active_overrode_higher_kv_pressure": sum(
+            row.get("routing_mode") == "active"
+            and row["dispatch_rank"] != view["rank"]
+            and view["waiting"][row["dispatch_rank"]] > 0
+            and view["kv_usage"][row["dispatch_rank"]] > 0.5
+            and view["scores"][row["dispatch_rank"]] > view["scores"][view["rank"]]
+            for row, view in pairs
+        ),
+        "fallback_native_rank_mismatches": sum(
+            row.get("routing_mode") == "native" and row["dispatch_rank"] != view["rank"]
+            for row, view in pairs
+        ),
+        "scope": "Read-only preview of the audited native selector, not a second dispatch; "
+        "older journals without native_lb cannot establish whether pressure was overridden.",
+    }
+
+
+def claim_fulfillment(rows):
+    grouped = {}
+    for row in rows:
+        if row.get("type") in ("dispatch", "first_token", "finish"):
+            grouped.setdefault((row.get("pid"), row.get("request_id")), {}).setdefault(
+                row["type"], []
+            ).append(row)
+    samples = {"met": [], "shortfall": []}
+    for events in grouped.values():
+        if any(len(events.get(kind, [])) != 1 for kind in ("dispatch", "first_token", "finish")):
+            continue
+        dispatch, first, finish = (events[kind][0] for kind in ("dispatch", "first_token", "finish"))
+        decision, rank, actual = (
+            dispatch.get("decision"),
+            dispatch.get("dispatch_rank"),
+            finish.get("actual_cached_tokens"),
+        )
+        if (
+            not decision
+            or type(rank) is not int
+            or not 0 <= rank < len(decision.get("matches", []))
+            or finish.get("engine_index") != rank
+            or first.get("engine_index") != rank
+            or finish.get("abort_requested")
+            or finish.get("engine_error")
+            or type(actual) is not int
+            or actual < 0
+        ):
+            continue
+        claim = decision["matches"][rank]
+        start, end = dispatch.get("monotonic_ns"), first.get("monotonic_ns")
+        if claim <= 0 or type(start) is not int or type(end) is not int or end < start:
+            continue
+        samples["met" if actual >= claim else "shortfall"].append((claim, actual, (end - start) / 1e6))
+    return {
+        name: dict(
+            requests=len(values),
+            claimed_tokens=distribution([v[0] for v in values]),
+            actual_cached_tokens=distribution([v[1] for v in values]),
+            dispatch_to_first_token_ms=distribution([v[2] for v in values]),
+        )
+        for name, values in samples.items()
     }
 
 
@@ -239,7 +326,7 @@ def locality_profile(dispatches, *, include_admission_fallbacks=False):
         and (
             not r.get("fallback_reason")
             or include_admission_fallbacks
-            and r.get("fallback_reason") in ("no_cache_advantage", "inflight_skew")
+            and r.get("fallback_reason") in ADMISSION_REASONS
         )
         and not r.get("bypass")
         and len(r["decision"].get("matches", [])) >= 2
@@ -302,7 +389,7 @@ def locality_profile(dispatches, *, include_admission_fallbacks=False):
     }
 
 
-def reconcile_visibility(dispatches, finished):
+def reconcile_visibility(dispatches, finished, *, include_admission_fallbacks=False):
     by_id = {}
     for row in finished:
         by_id.setdefault((row.get("pid"), row["request_id"]), []).append(row)
@@ -310,7 +397,12 @@ def reconcile_visibility(dispatches, finished):
     eligible = 0
     for row in dispatches:
         decision = row.get("decision")
-        if not decision or row.get("fallback_reason") or row.get("bypass"):
+        if (
+            not decision
+            or row.get("bypass")
+            or row.get("fallback_reason")
+            and not (include_admission_fallbacks and row["fallback_reason"] in ADMISSION_REASONS)
+        ):
             continue
         eligible += 1
         endings = by_id.get((row.get("pid"), row["request_id"]), [])

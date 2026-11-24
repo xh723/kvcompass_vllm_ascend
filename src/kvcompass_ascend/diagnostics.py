@@ -12,8 +12,9 @@ from vllm.logger import init_logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.kv_cache_interface import get_kv_cache_spec_kind
 
+from .cache_lookup_observer import install_cache_lookup_observer
 from .engine_events import install_pool_event_adapter
-from .layout import resolve_dp_rank
+from .layout import capacity_profile, resolve_dp_rank
 
 
 class InspectAsyncScheduler(AsyncScheduler):
@@ -30,6 +31,12 @@ class InspectAsyncScheduler(AsyncScheduler):
                     "class": type(spec).__name__,
                     "block_size": spec.block_size,
                     "layers": len(group.layer_names),
+                    "page_size_bytes": spec.page_size_bytes,
+                    "dtype": str(spec.dtype) if getattr(spec, "dtype", None) is not None else None,
+                    "state_dtypes": [str(dtype) for dtype in getattr(spec, "dtypes", ())],
+                    "state_content_size_bytes": getattr(spec, "state_content_size_bytes", None),
+                    "prefill_checkpoint_alignment": getattr(spec, "prefill_checkpoint_alignment", None),
+                    "num_prefill_checkpoint_blocks": getattr(spec, "num_prefill_checkpoint_blocks", None),
                 }
             )
         process_name = multiprocessing.current_process().name
@@ -44,10 +51,23 @@ class InspectAsyncScheduler(AsyncScheduler):
             "mamba_cache_mode": self.cache_config.mamba_cache_mode,
             "enable_prefix_caching": self.cache_config.enable_prefix_caching,
             "sparse_event_adapter": True,
+            "mamba_fine_grained_prefix_cache": getattr(self, "mamba_fine_grained_prefix_cache", None),
+            "cache_lookup_trace": os.environ.get("KVCOMPASS_TRACE_CACHE_LOOKUPS", "0") == "1",
         }
+        try:
+            record["capacity"] = capacity_profile(self.kv_cache_config, self.vllm_config)
+        except Exception as exc:
+            record["capacity"] = {"available": False, "error": type(exc).__name__ + ": " + str(exc)}
         pools = {self.kv_cache_manager.block_pool}
         pools.update(manager.block_pool for manager in self.kv_cache_manager.coordinator.single_type_managers)
         checkpoint_groups = [group["group_idx"] for group in groups if group["kind"] == "mamba"]
         for pool in pools:
             install_pool_event_adapter(pool, checkpoint_groups)
+        if os.environ.get("KVCOMPASS_TRACE_CACHE_LOOKUPS", "0") == "1":
+            logger = init_logger("vllm.kvcompass_ascend.cache_lookup")
+            install_cache_lookup_observer(
+                self.kv_cache_manager,
+                rank,
+                lambda detail: logger.info("KVCOMPASS_CACHE_LOOKUP %s", json.dumps(detail)),
+            )
         init_logger("vllm.kvcompass_ascend.diagnostics").info("KVCOMPASS_LAYOUT %s", json.dumps(record))

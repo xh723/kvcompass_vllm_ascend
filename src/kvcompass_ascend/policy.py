@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 
 from prometheus_client.parser import text_string_to_metric_families
 
+from .cache_pressure import PRESSURE_METRICS, CachePressure
 from .index import DRAM, NONE, prefix_keys
 from .load_model import decode_penalty, phase_v2_queue, service_ms
 
@@ -27,11 +28,14 @@ class Decision:
         return asdict(self)
 
 
-def parse_load_metrics(text: str, workers: int) -> tuple[list[float], list[float]]:
+def parse_load_metrics(text: str, workers: int, *, pressure=None) -> tuple[list[float], list[float]]:
     names = ("vllm:num_requests_running", "vllm:num_requests_waiting")
     values: dict[str, dict[int, float]] = {name: {} for name in names}
+    optional = []
     for family in text_string_to_metric_families(text):
         for sample in family.samples:
+            if pressure is not None and sample.name in PRESSURE_METRICS:
+                optional.append(sample)
             if sample.name not in values:
                 continue
             # An aggregated metric without engine labels is not per-rank telemetry.
@@ -43,6 +47,8 @@ def parse_load_metrics(text: str, workers: int) -> tuple[list[float], list[float
             values[sample.name][rank] = sample.value
     if any(set(v) != set(range(workers)) for v in values.values()):
         raise ValueError("metrics must expose running and waiting for every DP engine")
+    if pressure is not None:
+        pressure.observe(optional)
     return tuple([values[name][i] for i in range(workers)] for name in names)
 
 
@@ -53,6 +59,7 @@ class RouterPolicy:
         self.waiting = [0.0] * cfg.workers
         self.metrics_at = 0.0
         self.metrics_error: str | None = "not yet scraped"
+        self.cache_pressure = CachePressure(cfg.workers)
         self.belief = [1.0] * cfg.workers
         self.reservations: dict[str, tuple[int, float]] = {}
         self.inflight_floor_ms = [0.0] * cfg.workers
@@ -71,7 +78,7 @@ class RouterPolicy:
         self.lookup_timing_us = {}
 
     def update_metrics(self, text: str) -> None:
-        self.running, self.waiting = parse_load_metrics(text, self.cfg.workers)
+        self.running, self.waiting = parse_load_metrics(text, self.cfg.workers, pressure=self.cache_pressure)
         self.metrics_at = time.monotonic()
         self.metrics_error = None
         for r in range(self.cfg.workers):

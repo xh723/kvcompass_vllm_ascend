@@ -47,7 +47,12 @@ for option in --kv-events-config --enable-prompt-tokens-details --mamba-cache-mo
 done
 execution=()
 case "$EXECUTION_MODE" in
-    graph) execution+=(--compilation-config '{"cudagraph_capture_sizes":[1,4,8,12,16,24,32,48,56,64,72,84,96,108,112,128],"cudagraph_mode":"FULL_DECODE_ONLY"}') ;;
+    graph)
+        if [[ -n "${COMPILATION_CONFIG:-}" ]]; then
+            execution+=(--compilation-config "$COMPILATION_CONFIG")
+        else
+            execution+=(--compilation-config '{"cudagraph_capture_sizes":[1,4,8,12,16,24,32,48,56,64,72,84,96,108,112,128],"cudagraph_mode":"FULL_DECODE_ONLY"}')
+        fi ;;
     eager) execution+=(--enforce-eager) ;;
     *) echo "EXECUTION_MODE must be graph or eager" >&2; exit 1 ;;
 esac

@@ -1,6 +1,8 @@
 """CPU-only helpers for engine identities and old/new startup-log layouts."""
 
+import copy
 import json
+import math
 import re
 
 
@@ -45,3 +47,39 @@ def parse_layouts(text: str, workers: int) -> dict[int, dict]:
     if set(layouts) != set(range(workers)):
         raise ValueError("need KVCOMPASS_LAYOUT from every DP rank")
     return layouts
+
+
+def capacity_profile(kv_cache_config, vllm_config, contexts=(33280, 41472, 49664, 65536)):
+    """Group-aware no-sharing capacity using the specs' own memory functions, without changing config."""
+    maximum = vllm_config.model_config.max_model_len
+    lengths = sorted({n for n in (*contexts, maximum) if 0 < n <= maximum})
+    profiles = []
+    for length in lengths:
+        view = copy.copy(vllm_config)
+        view.model_config = copy.copy(vllm_config.model_config)
+        view.model_config.max_model_len = length
+        device, host = 0, 0
+        per_group = []
+        for index, group in enumerate(kv_cache_config.kv_cache_groups):
+            spec = group.kv_cache_spec
+            blocks = math.ceil(spec.max_memory_usage_bytes(view) / spec.page_size_bytes)
+            resident = bool(getattr(group, "host_resident", False))
+            host += blocks if resident else 0
+            device += 0 if resident else blocks
+            per_group.append(dict(group_idx=index, required_blocks=blocks, host_resident=resident))
+        if device <= 0 or kv_cache_config.num_blocks <= 0:
+            raise ValueError("no positive device cache capacity")
+        limits = [kv_cache_config.num_blocks / device]
+        if host:
+            host_blocks = getattr(kv_cache_config, "hisparse_host_num_blocks", None)
+            if not host_blocks:
+                raise ValueError("host group capacity unavailable")
+            limits.append(host_blocks / host)
+        profiles.append(dict(context_tokens=length, nominal_concurrency=min(limits), group_blocks=per_group))
+    return dict(
+        available=True,
+        num_blocks=kv_cache_config.num_blocks,
+        contexts=profiles,
+        scope="Nominal no-sharing group-aware capacity, matching upstream memory/page accounting; "
+        "not free tokens, measured active concurrency, or a guarantee against eviction/preemption.",
+    )
