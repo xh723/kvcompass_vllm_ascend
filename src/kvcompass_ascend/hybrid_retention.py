@@ -8,19 +8,27 @@ import textwrap
 from pathlib import Path
 
 RETENTION_CONTRACT = {
-    "coordinator.cache_blocks": "8090201151610f17dca127b50b7b158847df348788aa89d317c12d26be354d6c",
+    "coordinator.cache_blocks": "d1985bdebd22fc210e80df3c409854140967fed7cca13cfb6af2b35e1bb5d4c2",
+    "coordinator._align_cacheable": "14c636244a9b3f3771e8f50063892314675715ca579f61610d4f1437421a29af",
     "coordinator.get_replay_boundaries": "8cab680a16e624646f20f6d5403fc50c5487800603ba0d9b7d57b7a16843d7bf",
     "base.cache_blocks": "ff24d35352f43b2e80f238f44c9a009078da02d39ca2013ebc7b255d7e71ceb5",
     "mamba.cache_blocks": "31534c1380eab926cd1bcc7e8844e7c24d99ad6c72d3f975a736879bbe88203c",
+    "mamba._cache_partial_tail_block": "a83e5b33fd9d28c68dc59c644eedcb46cb759d739bd66073f0e41f69e874cd8c",
     "mamba.reachable_block_mask": "4a68e223bdae145d806c60fb8305cead6b73a2bce745e8cada0fd8b67ca58af3",
     "pool.free_blocks": "2a45ca69358c473be4c0e1a45b0257d16f48d92213247cbf3a2091207ca35388",
 }
+RETENTION_CONTRACT_REVISION = 2
 
 
 def retention_source_audit(vllm_root):
     """Check shipped source without importing torch/vllm or creating an engine."""
     targets = {
-        "coordinator.cache_blocks": ("kv_cache_coordinator.py", "KVCacheCoordinator", "cache_blocks"),
+        "coordinator.cache_blocks": ("kv_cache_coordinator.py", "HybridKVCacheCoordinator", "cache_blocks"),
+        "coordinator._align_cacheable": (
+            "kv_cache_coordinator.py",
+            "HybridKVCacheCoordinator",
+            "_align_cacheable",
+        ),
         "coordinator.get_replay_boundaries": (
             "kv_cache_coordinator.py",
             "KVCacheCoordinator",
@@ -28,6 +36,11 @@ def retention_source_audit(vllm_root):
         ),
         "base.cache_blocks": ("single_type_kv_cache_manager.py", "SingleTypeKVCacheManager", "cache_blocks"),
         "mamba.cache_blocks": ("single_type_kv_cache_manager.py", "MambaManager", "cache_blocks"),
+        "mamba._cache_partial_tail_block": (
+            "single_type_kv_cache_manager.py",
+            "MambaManager",
+            "_cache_partial_tail_block",
+        ),
         "mamba.reachable_block_mask": (
             "single_type_kv_cache_manager.py",
             "MambaManager",
@@ -50,12 +63,16 @@ def retention_source_audit(vllm_root):
             digest = hashlib.sha256(ast.dump(node, include_attributes=False).encode()).hexdigest()
             methods[name] = {
                 "path": str(path),
+                "source_owner": f"{class_name}.{method_name}",
+                "expected_ast_sha256": RETENTION_CONTRACT[name],
                 "ast_sha256": digest,
                 "matches": digest == RETENTION_CONTRACT[name],
             }
         except (OSError, SyntaxError, StopIteration) as exc:
             methods[name] = {"path": str(path), "matches": False, "error": type(exc).__name__}
     return {
+        "contract_revision": RETENTION_CONTRACT_REVISION,
+        "coordinator_profile": "HybridKVCacheCoordinator with inherited replay boundaries",
         "methods": methods,
         "matches_pinned_contract": all(m["matches"] for m in methods.values()),
         "scope": "Static source precheck; runtime bridge separately checks the actual bound methods.",
@@ -69,8 +86,15 @@ def _audit(method, name):
     node = ast.parse(textwrap.dedent(source)).body[0]
     digest = hashlib.sha256(ast.dump(node, include_attributes=False).encode()).hexdigest()
     if digest != RETENTION_CONTRACT[name]:
-        raise ValueError(f"unsupported retention method: {name}")
-    return {"source_file": inspect.getfile(method), "ast_sha256": digest}
+        raise ValueError(
+            f"unsupported retention method: {name}; bound={method.__qualname__}; "
+            f"expected={RETENTION_CONTRACT[name]}; actual={digest}; source={inspect.getfile(method)}"
+        )
+    return {
+        "source_file": inspect.getfile(method),
+        "bound_qualname": method.__qualname__,
+        "ast_sha256": digest,
+    }
 
 
 def configure_retention(scheduler, groups, mode="observe"):
@@ -83,6 +107,7 @@ def configure_retention(scheduler, groups, mode="observe"):
     resolved = getattr(coordinator.kv_cache_config, "prefix_cache_retention_interval", "missing")
     effective = getattr(coordinator, "retention_interval", "missing")
     report = {
+        "contract_revision": RETENTION_CONTRACT_REVISION,
         "mode": mode,
         "configured_interval": configured,
         "resolved_interval": resolved,
@@ -124,7 +149,11 @@ def configure_retention(scheduler, groups, mode="observe"):
         raise ValueError("cache groups and managers differ")
     audit = {
         key: _audit(getattr(coordinator, key.split(".")[1]), key)
-        for key in ("coordinator.cache_blocks", "coordinator.get_replay_boundaries")
+        for key in (
+            "coordinator.cache_blocks",
+            "coordinator._align_cacheable",
+            "coordinator.get_replay_boundaries",
+        )
     }
     audit["pool.free_blocks"] = _audit(coordinator.block_pool.free_blocks, "pool.free_blocks")
     for manager, group in zip(managers, groups):
@@ -143,7 +172,7 @@ def configure_retention(scheduler, groups, mode="observe"):
             raise ValueError("unsupported Mamba manager inheritance")
         prefix = f"group_{group['group_idx']}."
         audit[prefix + "base.cache_blocks"] = _audit(base.cache_blocks, "base.cache_blocks")
-        for name in ("cache_blocks", "reachable_block_mask"):
+        for name in ("cache_blocks", "_cache_partial_tail_block", "reachable_block_mask"):
             audit[prefix + name] = _audit(getattr(manager, name), "mamba." + name)
     # Last operation, before scheduling starts. No changes survive a failed audit.
     coordinator.retention_interval = 0

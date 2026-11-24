@@ -2,7 +2,7 @@
 
 本目录包含论文与源码解读、面向昇腾 910B4 单机 8 卡的发现与路由实现。Qwen3.5-9B / DP4×TP2 已有业务收益；正式 Qwen3.8-27B-W8A8 / DP4×TP2 已运行，六臂测试尚无整体净收益。两者均为 full+3 个 Mamba 组，不能以混合架构占比解释收益差异。后端仍为 vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
-**当前版本 0.11.0。** 27B shadow 已确认百秒排队和混合组命中不一致；服务器还确认 Ascend 的 retention 旧 env 属性未注册，配置传递失效。新增默认关闭、带源码契约的语义 checkpoint 兼容修复，以及单点上游补丁备选；不改权重/算子/安装文件。旧默认行为和配置 fingerprint 保持不变。修复能否恢复业务缓存与收益，仍需 NPU 验证。
+**当前版本 0.11.1。** 0.11.0 在实际 hybrid coordinator 的契约检查处拒绝，未改变缓存策略、未产生新 trial。此次修正契约覆盖：核查实际 `HybridKVCacheCoordinator.cache_blocks`、对齐、继承的 replay 方法及 Mamba partial-tail 保留路径，并执行真实混合类方法回归。默认仍只观察；兼容修复需显式启用，不改权重/算子/安装文件。27B 缓存与性能能否恢复，仍需 NPU 验证。
 
 **正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [语义 checkpoint 修复手册](docs/25_semantic_checkpoint_repair.md)：只做一次 80% 修复诊断，不改变 engine 并发/graph，不启动 V7，也不重跑六臂。完整 TTFT / TPOT / E2E / Output Token Throughput 仍取自 AISBench。
 
@@ -73,7 +73,7 @@ flowchart LR
 | `tests/` | 逻辑、代理、真实上游消息格式和 ZMQ 发布器协议测试 |
 | `evidence/` | 论文全文提取、固定 v0.30.0 上游接口源码及 SHA256 清单 |
 
-本地 **423 项 CPU 测试通过**，新增实际 mask/free-queue 源码、retention 源码契约/拒绝分支、无额外查询的分组 trace、静态预检查与事件/hash 单位回归。新报告与私有机器配置在本地保存，不提交；既有 `results/` 与交付 manifest 属于历史交付，本轮以 Git 提交和 pytest 结果为准。新修复/V7 的 NPU 收益待测。
+本地 **436 项 CPU 测试通过**，包含真实 hybrid/Mamba 继承调用、分块 prefill、共享 junction、整块 prompt 的 replay 边界、临时 checkpoint、依赖漂移拒绝及静态预检查回归。新报告与私有机器配置在本地保存，不提交；既有 `results/` 与交付 manifest 属于历史交付，本轮以 Git 提交和 pytest 结果为准。新修复/V7 的 NPU 收益待测。
 
 ## 最短执行路径
 

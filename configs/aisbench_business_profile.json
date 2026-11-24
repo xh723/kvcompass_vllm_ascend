@@ -33,6 +33,7 @@
   "beta_recipe": "Use the arithmetic mean of the existing measured V1 beta vector for all homogeneous workers",
   "prefill_reservation_release": "first_token",
   "checkpoint_retention_recipe": "KVCOMPASS_HYBRID_RETENTION=semantic restores resolved interval 0 only if the audited coordinator incorrectly has None; default observe changes no policy",
+  "checkpoint_retention_contract_revision": 2,
   "migration_target": "Qwen3.8-27B-w8a8/ascend quantization on DP4xTP2 is running; kernel/state dtypes must be read from the actual backend",
   "model_migration_policy": "Fresh namespace, observed cache layout and measured beta for each weights/precision/topology combination; establish its own fixed A0. Existing 9B baselines apply only to 9B",
   "backend_epoch": "Independent full API and EngineCore restart for each newly executed KV arm; reuse the existing A0 epoch",

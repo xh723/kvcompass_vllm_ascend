@@ -2,7 +2,7 @@
 
 本次在当前目录实际创建了 Python 项目、部署脚本、协议适配和测试。工作空间为 Windows AMD64 / Python 3.12，未连接目标 910B4 服务器。以下区分源代码完成、本地验证与真实设备验收。
 
-最新 0.10 诊断确认约 108s API→lookup、正声明未兑现、混合组边界不一致；服务器进一步确认 Ascend 读取未注册旧 env，使 retention 配置失效。0.11 提供默认关闭的语义保留桥接与单点源码补丁备选，CPU 原始源码测试通过，NPU 收益待验收。按 [修复手册](25_semantic_checkpoint_repair.md) 只新做一次 80% shadow 修复诊断，暂不改并发/graph 或启动 V7。旧 A0 分开保留；缓存策略变更的路由归因需新条件下的一次匹配原生对照。AISBench、原始语料、512、C64 和 CANN 9.2.1 不变。
+0.11.0 的桥接因误 pin 基类 cache_blocks、实际绑定 hybrid 实现而在四 rank 拒绝，未发生策略修改或新 trial。0.11.1 契约 revision=2 覆盖实际 hybrid cache/_align_cacheable、继承的 replay 方法、Mamba partial-tail 路径，并执行真实继承方法的 CPU 回归；默认仍只观察。按 [修复手册](25_semantic_checkpoint_repair.md) 只新做一次 80% shadow 修复诊断，暂不改并发/graph 或启动 V7。旧 A0 分开保留；缓存策略变更的路由归因需新条件下的一次匹配原生对照。AISBench、原始语料、512、C64 和 CANN 9.2.1 不变。
 
 ## 已实现的主路径
 
@@ -37,7 +37,7 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 
 ## 本地实际执行结果
 
-0.11.0 本地 423 项 CPU 测试及 Ruff 检查通过；生成报告不再提交。历史 0.8.0 结构化记录：[local_verification.json](../results/local_verification.json)；逐用例记录：[local_pytest.xml](../results/local_pytest.xml)。
+0.11.1 本地 436 项 CPU 测试及 Ruff 检查通过；生成报告不再提交。历史 0.8.0 结构化记录：[local_verification.json](../results/local_verification.json)；逐用例记录：[local_pytest.xml](../results/local_pytest.xml)。
 
 - **0.8.0 共 302 项本地 CPU 测试通过**；新增 25 项准入、原生生命周期、实际 token 计数、67 切点及时间线证据回归。真实 C++ / NPU 验收来自用户反馈，开发端未代跑新版本。
 - Ruff 静态检查和格式检查通过。
