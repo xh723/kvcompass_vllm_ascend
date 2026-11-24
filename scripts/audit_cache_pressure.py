@@ -24,15 +24,24 @@ def capacity_assessment(layouts, context_tokens, concurrency):
             "lower_context_point": lower[-1] if lower else None,
             "upper_context_point": upper[0] if upper else None,
         }
+    upper_points = [v["upper_context_point"] for v in result.values() if v["available"]]
+    slots = (
+        sum(int(p["nominal_concurrency"]) for p in upper_points)
+        if len(upper_points) == len(layouts)
+        else None
+    )
     return {
         "per_rank": result,
+        "nominal_independent_full_request_slots_at_upper_context": slots,
+        "client_window_to_nominal_slots": concurrency / slots if slots else None,
         "scope": "Context points bracket a scenario, not measured residency. Client inflight includes "
         "queued requests; sharing and partial prefill change physical demand. "
-        "Full-trial input sum is not a working set.",
+        "Full-trial input sum is not a working set. Window/slots is not an instability test "
+        "and reducing engine max_num_seqs does not guarantee shorter end-to-end waiting.",
     }
 
 
-def lookup_assessment(text, rows):
+def lookup_assessment(text, rows, group_kinds=None):
     lookups = []
     for line in text.splitlines():
         if "KVCOMPASS_CACHE_LOOKUP " in line:
@@ -70,6 +79,30 @@ def lookup_assessment(text, rows):
                 maximum_shared_prefix_boundary=max(event["shared_prefix_boundary"] for event in events),
             )
         )
+    group_calls = {}
+    blocked_by_checkpoint = set()
+    for event in lookups:
+        frames = event.get("group_lookups") or []
+        full_positive, checkpoint_zero = False, False
+        for frame in frames:
+            if "error" in frame:
+                continue
+            ids = frame["group_ids"]
+            key = f"rank{event['rank']}:groups" + ",".join(map(str, ids))
+            entry = group_calls.setdefault(
+                key, {"hit_tokens": [], "max_length": [], "manager_class": frame["manager_class"]}
+            )
+            entry["hit_tokens"].append(frame["hit_tokens"])
+            entry["max_length"].append(frame["max_length"])
+            kinds = {group_kinds.get(i) for i in ids} if group_kinds else set()
+            full_positive |= kinds == {"full_attention"} and frame["hit_tokens"] > 0
+            checkpoint_zero |= kinds == {"mamba"} and frame["max_length"] > 0 and frame["hit_tokens"] == 0
+        if full_positive and checkpoint_zero and event["cached_tokens"] == 0:
+            blocked_by_checkpoint.add(event["request_id"])
+    for entry in group_calls.values():
+        entry["finder_calls_in_emitted_records"] = len(entry["hit_tokens"])
+        entry["hit_tokens"] = distribution(entry["hit_tokens"])
+        entry["max_length"] = distribution(entry["max_length"])
     return {
         "available": bool(lookups),
         "observations": len(lookups),
@@ -86,9 +119,18 @@ def lookup_assessment(text, rows):
         "group_divergence_observations": sum(
             row["shared_prefix_boundary"] > row["cached_tokens"] for row in lookups
         ),
+        "group_divergence_requests": len(
+            {row["request_id"] for row in lookups if row["shared_prefix_boundary"] > row["cached_tokens"]}
+        ),
+        "group_finder_calls": group_calls,
+        "full_positive_checkpoint_zero_requests": len(blocked_by_checkpoint)
+        if group_kinds and group_calls
+        else None,
         "samples": samples,
         "scope": "Same-host API dispatch vs actual engine lookup, possibly retried before allocation. "
-        "Unchanged retries are suppressed; this is not another lookup or independent per-group hit oracle.",
+        "Unchanged retries are suppressed, so observations are not total attempts. Shared boundary is "
+        "a longest single-group hint, not a jointly usable prefix. A grouped finder may require multiple "
+        "group IDs together; no additional independent lookup is issued.",
     }
 
 
@@ -98,11 +140,17 @@ def run(args):
     result = {"input_valid": True, "inference_executed": False}
     backend_text = ""
     rows = []
+    group_kinds = None
     if args.layout_log:
         backend_text = Path(args.layout_log).read_text(encoding="utf-8")
         if "KVCOMPASS_LAYOUT " in backend_text:
             layouts = parse_layouts(backend_text, args.workers)
             result["layouts"] = layouts
+            result["checkpoint_retention"] = {
+                str(rank): layout.get("checkpoint_retention", {"available": False, "reason": "older layout"})
+                for rank, layout in layouts.items()
+            }
+            group_kinds = {g["group_idx"]: g["kind"] for g in layouts[0]["groups"]}
             result["capacity"] = capacity_assessment(
                 layouts, args.prompt_tokens + args.output_tokens, args.concurrency
             )
@@ -149,7 +197,7 @@ def run(args):
             )
         }
     if backend_text:
-        result["engine_lookup"] = lookup_assessment(backend_text, rows)
+        result["engine_lookup"] = lookup_assessment(backend_text, rows, group_kinds)
     result["interpretation"] = (
         "Low actual reuse alone does not distinguish capacity eviction, checkpoint geometry, discovery loss "
         "or a workload without surviving asymmetric prefixes. No automatic root-cause or performance verdict."

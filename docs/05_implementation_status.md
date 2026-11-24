@@ -2,7 +2,7 @@
 
 本次在当前目录实际创建了 Python 项目、部署脚本、协议适配和测试。工作空间为 Windows AMD64 / Python 3.12，未连接目标 910B4 服务器。以下区分源代码完成、本地验证与真实设备验收。
 
-最新 0.9.3 服务器反馈：27B W8A8 DP4×TP2 已运行，V5/V6 六臂没有整体净收益。80% 的大量正声明落空且基本无抢占，不能归为“持续抢占”或“线性层不可复用”；9B 与 27B 均 full+3 个 Mamba 组。0.10.0 新增 V7 可选原生压力保护与实际 engine lookup/容量诊断，默认行为不变。按 [27B 压力手册](24_hybrid_cache_pressure.md) 优先一个 native shadow 诊断，不先重跑六臂。新/旧模型固定 A0 分开复用，A0 实际为带观测的原生调度；AISBench、原始语料、512 输出、C64 和 CANN 9.2.1 不变。
+最新 0.10 诊断确认约 108s API→lookup、正声明未兑现、混合组边界不一致；服务器进一步确认 Ascend 读取未注册旧 env，使 retention 配置失效。0.11 提供默认关闭的语义保留桥接与单点源码补丁备选，CPU 原始源码测试通过，NPU 收益待验收。按 [修复手册](25_semantic_checkpoint_repair.md) 只新做一次 80% shadow 修复诊断，暂不改并发/graph 或启动 V7。旧 A0 分开保留；缓存策略变更的路由归因需新条件下的一次匹配原生对照。AISBench、原始语料、512、C64 和 CANN 9.2.1 不变。
 
 ## 已实现的主路径
 
@@ -26,6 +26,8 @@
 | 原生压力准入 | 0.10.0 可选 V7，相对实际 native rank 比较复用优势并保留其 KV 压力偏好；CPU 唯一派发验证通过，收益待测 |
 | 模型/拓扑配置 | 按实际 layout 重建 1..16 worker 配置与 beta；27B W8A8 DP4×TP2 已运行，其他组合待验证 |
 | 缓存压力诊断 | 实际 specs 的容量、同次 scrape 的 KV/抢占/cache counters；可选真实 lookup 时间和返回值，只观察一次，不改变分配或张量 |
+| 语义保留兼容修复 | 0.11 可选，在配置和 resolved 均为 0、有效值为 None 且源码契约通过时恢复 0；默认只观察，未改原安装文件 |
+| 混合组 trace | 只包装原 coordinator 已调用的 finder，记录 full/Mamba bundle 命中；不额外发起独立查询，不冒充逐组 oracle |
 | 阶段竞争诊断 | 单 PID 的 monotonic 时间线、逐 rank 时间加权占用和混合阶段暴露；缺失/重复/坏时钟显式标记，不冒充 GPU 时间 |
 | 业务日志阶段模型 | 0.9.0 独立验证未通过，未启用 V3；代码作为可选实验保留，不作为当前性能试验前置 |
 | 收益工具 | 同一 2411 的 A0–A4 启动开关、实际 rank/cache 关联、SLO goodput、分组计时、重启/cold-warmup 记录和 seed 配对比较 |
@@ -35,7 +37,7 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 
 ## 本地实际执行结果
 
-0.10.0 本地 406 项 CPU 测试及 Ruff 检查通过；生成报告不再提交。历史 0.8.0 结构化记录：[local_verification.json](../results/local_verification.json)；逐用例记录：[local_pytest.xml](../results/local_pytest.xml)。
+0.11.0 本地 423 项 CPU 测试及 Ruff 检查通过；生成报告不再提交。历史 0.8.0 结构化记录：[local_verification.json](../results/local_verification.json)；逐用例记录：[local_pytest.xml](../results/local_pytest.xml)。
 
 - **0.8.0 共 302 项本地 CPU 测试通过**；新增 25 项准入、原生生命周期、实际 token 计数、67 切点及时间线证据回归。真实 C++ / NPU 验收来自用户反馈，开发端未代跑新版本。
 - Ruff 静态检查和格式检查通过。
@@ -65,7 +67,7 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 | CPU DRAM | host KV 内存、真实 NPU copy 完成事件、所有 hybrid groups、TP2 一致性、gamma 和 graph 组合验收 |
 | 主动副本 | 当前为默认关闭的 streaming prompt-shipping 实验；尚无副本落 DRAM 或 tensor 迁移实现 |
 
-因此，**9B 的业务收益不能外推到已运行但无净收益的 27B。** 当前按 [27B 压力手册](24_hybrid_cache_pressure.md) 验证缓存主张兑现，WAN、DRAM 与复制场景仍未完整复现，不为追求倍数同时修改多个条件。
+因此，**9B 的业务收益不能外推到已运行但无净收益的 27B。** 当前按 [语义保留修复手册](25_semantic_checkpoint_repair.md) 验证已发现的配置传递缺陷；WAN、DRAM 与复制仍未完整复现，不为追求倍数同时修改多个条件。
 
 当前顺序为：API 内 exact shadow → active → 原始/观测/shadow/exact/native 的公平主测 → 第二拓扑与独立 CPU/offload。2410 仍可用于开销定位。observed 需要测量目录与查询长度数。native 缺 binding 或旧 revision 时启动失败；运行中 CP/DP 应用失败会禁用亲和并暴露错误，不切换 exact 冒充 native。
 

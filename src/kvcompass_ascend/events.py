@@ -66,6 +66,7 @@ class Discovery:
         self.on_invalidate = on_invalidate
         self.invalidations = [Counter() for _ in range(cfg.workers)]
         self.last_invalidations = [None] * cfg.workers
+        self.event_hash_observations = [defaultdict(Counter) for _ in range(cfg.workers)]
 
     def clear_rank(self, rank: int, reason: str = "clear") -> None:
         state = self.ranks[rank]
@@ -148,6 +149,7 @@ class Discovery:
             self.counters["unsupported_medium"] += 1
             return
         if kind == "BlockRemoved":
+            self.event_hash_observations[rank][group]["removed_hashes"] += len(event["block_hashes"])
             for raw_hash in event["block_hashes"]:
                 ident = (group, hash_id(raw_hash))
                 if ident in state.nodes:
@@ -168,6 +170,7 @@ class Discovery:
         if type(size) is not int or size <= 0 or len(tokens) != len(hashes) * size:
             raise ValueError("BlockStored token count does not match its blocks")
         token_bytes(tokens)  # Validate before mutating any evidence.
+        self.event_hash_observations[rank][group]["stored_hashes"] += len(hashes)
         parent = hash_id(event.get("parent_block_hash"))
         for i, raw_hash in enumerate(hashes):
             name = hash_id(raw_hash)
@@ -311,6 +314,12 @@ class Discovery:
             "configured_cuts": self.cfg.cuts,
             "indexed_depths": sorted(self.depth_holders),
             "counters": dict(self.counters),
+            "event_hash_observations": [
+                {str(group): dict(counts) for group, counts in groups.items()}
+                for groups in self.event_hash_observations
+            ],
+            "event_count_scope": "Observed hashes are not unique physical allocations or an eviction rate. "
+            "stored events may batch hashes or re-advertise an existing prefix.",
             "observed_groups": self.observed_groups,
             "ranks": [
                 {

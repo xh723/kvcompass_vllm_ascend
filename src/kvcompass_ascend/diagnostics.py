@@ -14,6 +14,7 @@ from vllm.v1.kv_cache_interface import get_kv_cache_spec_kind
 
 from .cache_lookup_observer import install_cache_lookup_observer
 from .engine_events import install_pool_event_adapter
+from .hybrid_retention import configure_retention
 from .layout import capacity_profile, resolve_dp_rank
 
 
@@ -53,7 +54,11 @@ class InspectAsyncScheduler(AsyncScheduler):
             "sparse_event_adapter": True,
             "mamba_fine_grained_prefix_cache": getattr(self, "mamba_fine_grained_prefix_cache", None),
             "cache_lookup_trace": os.environ.get("KVCOMPASS_TRACE_CACHE_LOOKUPS", "0") == "1",
+            "cache_group_trace": os.environ.get("KVCOMPASS_TRACE_CACHE_GROUPS", "0") == "1",
         }
+        record["checkpoint_retention"] = configure_retention(
+            self, groups, os.environ.get("KVCOMPASS_HYBRID_RETENTION", "observe")
+        )
         try:
             record["capacity"] = capacity_profile(self.kv_cache_config, self.vllm_config)
         except Exception as exc:
@@ -69,5 +74,6 @@ class InspectAsyncScheduler(AsyncScheduler):
                 self.kv_cache_manager,
                 rank,
                 lambda detail: logger.info("KVCOMPASS_CACHE_LOOKUP %s", json.dumps(detail)),
+                group_trace=record["cache_group_trace"],
             )
         init_logger("vllm.kvcompass_ascend.diagnostics").info("KVCOMPASS_LAYOUT %s", json.dumps(record))
