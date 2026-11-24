@@ -11,6 +11,7 @@ def install_checkpoint_observer(scheduler, rank, engine_epoch, groups, emit, *, 
         return
     pool = scheduler.kv_cache_manager.block_pool
     allocate = scheduler.kv_cache_manager.allocate_slots
+    original_free = pool.free_blocks
     split, cache, evict = (
         scheduler._mamba_block_aligned_split,
         pool.cache_full_blocks,
@@ -134,12 +135,27 @@ def install_checkpoint_observer(scheduler, rank, engine_epoch, groups, emit, *, 
                 prompt_tokens=request.num_prompt_tokens,
                 start_monotonic_ns=started,
                 allocated=result is not None,
+                cache_replacement=pool._kvcompass_replacement.snapshot()
+                if getattr(pool, "_kvcompass_replacement", None) is not None
+                else None,
             )
         except Exception:
             failure()
         return result
 
     scheduler._mamba_block_aligned_split = observed_split
+
+    @wraps(original_free)
+    def observed_free(blocks):
+        result = original_free(blocks)
+        if getattr(pool, "_kvcompass_replacement", None) is not None:
+            try:
+                send("release", cache_replacement=pool._kvcompass_replacement.snapshot())
+            except Exception:
+                failure()
+        return result
+
+    pool.free_blocks = observed_free
     scheduler.kv_cache_manager.allocate_slots = observed_allocate
     pool.cache_full_blocks, pool._maybe_evict_cached_block = observed_cache, observed_evict
     scheduler._kvcompass_checkpoint_trace = state

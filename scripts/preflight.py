@@ -10,6 +10,7 @@ import platform
 import subprocess
 from pathlib import Path
 
+from kvcompass_ascend.cache_replacement import replacement_source_audit
 from kvcompass_ascend.hybrid_retention import retention_source_audit
 
 
@@ -47,6 +48,7 @@ def main():
     if spec and spec.origin:
         root = Path(spec.origin).parent
         result["retention_source_contract"] = retention_source_audit(root)
+        result["replacement_source_contract"] = replacement_source_audit(root)
         source_checks = {
             "entrypoints/generate/base/serving.py": ["X-data-parallel-rank"],
             "distributed/kv_events.py": ["group_idx", "offset_endpoint_port", "END_SEQ"],

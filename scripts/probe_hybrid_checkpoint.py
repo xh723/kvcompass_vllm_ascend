@@ -48,11 +48,38 @@ def assess(records, families, output_tokens):
     )
     for family in families:
         steps = family["steps"]
+
+        def text_matches(first, second):
+            a, b = steps.get(first, {}), steps.get(second, {})
+            if (
+                not a.get("failed", True)
+                and not b.get("failed", True)
+                and a.get("output_sha256")
+                and b.get("output_sha256")
+            ):
+                return a["output_sha256"] == b["output_sha256"]
+            return None
+
+        family["output_text_checks"] = {
+            "A_replay_matches": text_matches("A", "replay"),
+            "C_idle_matches": text_matches("C", "idle_replay_C"),
+            "C_after_fill_matches": text_matches("C", "after_fill_C"),
+            "scope": "Text equality signal under deterministic sampling; "
+            "not a labeled task-accuracy benchmark",
+        }
         family["mechanism"] = {
             "A_was_cold": steps["A"]["cached_tokens"] == 0,
             "identical_replay_hit": (steps["replay"]["cached_tokens"] or 0) >= family["junction_tokens"],
             "B_discovered_new_junction": steps["B"]["cached_tokens"] == 0,
             "C_reused_junction": (steps["C"]["cached_tokens"] or 0) >= family["junction_tokens"],
+            "idle_replay_retained": (steps["idle_replay_C"]["cached_tokens"] or 0)
+            >= family.get("replay_endpoint", family["junction_tokens"])
+            if "idle_replay_C" in steps
+            else None,
+            "after_fill_junction_retained": (steps["after_fill_C"]["cached_tokens"] or 0)
+            >= family["junction_tokens"]
+            if "after_fill_C" in steps
+            else None,
         }
     return {
         "protocol_valid": transport,
@@ -91,6 +118,7 @@ def run(args, result):
         scope="Serial explicit-rank diagnostic; original business files are untouched",
     )
     args.ignore_eos = True
+    args.output_digest = True
     with httpx.Client(base_url=args.url, timeout=args.timeout, trust_env=False) as client:
 
         def tokenize(text):
@@ -109,6 +137,7 @@ def run(args, result):
                 family=index,
                 junction_tokens=junction,
                 prompt_tokens=len(prompts["A"]),
+                replay_endpoint=(len(prompts["A"]) - 1) // alignment * alignment,
                 steps={},
                 prefix_signature=hashlib.sha256(json.dumps(prompts["A"][:junction]).encode()).hexdigest(),
             )
@@ -172,6 +201,19 @@ def run(args, result):
         and f["mechanism"]["identical_replay_hit"]
         and f["mechanism"]["C_reused_junction"]
         for f in result["families"]
+    )
+    result["immediate_mechanism_recovered"] = result["mechanism_recovered"]
+    result["residency_checks_performed"] = bool(args.idle_seconds or args.filler_requests)
+    result["residency_preserved"] = (
+        result["mechanism_recovered"]
+        and all(
+            f["mechanism"][key]
+            for f in result["families"]
+            for key in ("idle_replay_retained", "after_fill_junction_retained")
+            if f["mechanism"][key] is not None
+        )
+        if result["residency_checks_performed"]
+        else None
     )
 
 

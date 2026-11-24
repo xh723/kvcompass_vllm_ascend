@@ -135,7 +135,9 @@ def observer_runtime(emit, limit=20000):
         calls.append("split")
         return count // 896 * 896
 
-    pool = SimpleNamespace(cache_full_blocks=cache, _maybe_evict_cached_block=evict)
+    pool = SimpleNamespace(
+        cache_full_blocks=cache, _maybe_evict_cached_block=evict, free_blocks=lambda blocks: None
+    )
 
     def allocate(request, *args, **kwargs):
         calls.append("allocate")
@@ -281,8 +283,9 @@ def test_checkpoint_audit_links_published_junction_and_later_unpublication_befor
     assert sample["C_first_lookup_observed"]
 
 
+@pytest.mark.parametrize("after_fill_cached", [None, 0, 33152])
 def test_pinned_probe_runs_streaming_requests_with_real_usage_and_unique_journal_pairing(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, after_fill_cached
 ):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     probe = script("probe_hybrid_checkpoint")
@@ -312,7 +315,10 @@ def test_pinned_probe_runs_streaming_requests_with_real_usage_and_unique_journal
             return httpx.Response(200, json={"tokens": tokens})
         assert request.headers["X-data-parallel-rank"] == "0" and payload["ignore_eos"] is True
         assert payload["max_tokens"] == 512
-        cached = [0, 40320, 0, 33152][len(generated)]
+        cache_sequence = [0, 40320, 0, 33152] + (
+            [0, after_fill_cached] if after_fill_cached is not None else []
+        )
+        cached = cache_sequence[len(generated)]
         rid = payload["request_id"]
         generated.append(rid)
         log.extend(
@@ -368,12 +374,16 @@ def test_pinned_probe_runs_streaming_requests_with_real_usage_and_unique_journal
         output=str(tmp_path / "probe.json"),
         journal=str(journal),
         idle_seconds=0,
-        filler_requests=0,
+        filler_requests=int(after_fill_cached is not None),
     )
     result = {}
     probe.run(args, result)
     assert result["protocol_valid"] and result["mechanism_recovered"]
-    assert len(generated) == len(set(generated)) == 4
+    assert len(generated) == len(set(generated)) == (4 if after_fill_cached is None else 6)
+    assert result["residency_preserved"] == (
+        None if after_fill_cached is None else after_fill_cached >= 33152
+    )
+    assert result["families"][0]["output_text_checks"]["A_replay_matches"] is True
 
 
 @pytest.mark.parametrize("retention, first_fork_hit", [(None, 39424), (0, 0)])
@@ -457,3 +467,79 @@ def test_preflight_keeps_nested_recurrent_state_dtype_separate_from_weight_quant
     assert result["model"]["dtype"] == "bfloat16" and result["model"]["mamba_ssm_dtype"] == "float32"
     assert result["model"]["linear_conv_kernel_dim"] == 4
     assert result["quantization_config"] == {"quant_method": "ascend"}
+
+
+def test_checkpoint_audit_uses_after_fill_lookup_as_its_target_instead_of_first_C(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    audit = script("audit_cache_pressure")
+    rows, lookup, layouts = joined()
+    rows[0]["external_request_id"] = "client-B"
+    for identity, client_id, start, end in (
+        ("c", "client-C", 11000, 20000),
+        ("after", "client-after", 25000, 40000),
+    ):
+        rows.extend(
+            [
+                {**rows[0], "request_id": identity, "external_request_id": client_id, "monotonic_ns": start},
+                {**rows[1], "request_id": identity, "monotonic_ns": end},
+            ]
+        )
+    publication = {
+        **lookup,
+        "kind": "publication",
+        "group": 1,
+        "slots": [dict(end_tokens=35840, is_null=False, allowed=True, hash_signature="sig", block_id=1)],
+    }
+    removed = dict(
+        kind="hash_removed_or_replaced",
+        rank=2,
+        pid=20,
+        engine_epoch="epoch",
+        hash_signature="sig",
+        monotonic_ns=22000,
+    )
+    text = "\n".join(
+        ["KVCOMPASS_CHECKPOINT_TRACE " + json.dumps(r) for r in (publication, removed)]
+        + [
+            "KVCOMPASS_CACHE_LOOKUP "
+            + json.dumps(
+                {**lookup, "request_id": identity, "start_monotonic_ns": start, "monotonic_ns": start + 1000}
+            )
+            for identity, start in (("c", 14000), ("after", 30000))
+        ]
+    )
+    probe = {
+        "families": [
+            dict(
+                family=0,
+                junction_tokens=35840,
+                steps={
+                    "B": {"client_request_id": "client-B"},
+                    "C": {"client_request_id": "client-C"},
+                    "after_fill_C": {"client_request_id": "client-after"},
+                },
+            )
+        ]
+    }
+    before = audit.checkpoint_assessment(text, rows, layouts, probe)
+    after = audit.checkpoint_assessment(text, rows, layouts, probe, target_case="after_fill_C")
+
+    def endpoint(result):
+        return next(r for r in result["samples"] if r["case"] == "B")["groups"]["1"]["published_endpoints"][0]
+
+    assert endpoint(before)["hash_unpublication_observed_before_target_lookup"] is False
+    assert endpoint(after)["hash_unpublication_observed_before_target_lookup"] is True
+    assert "hash_unpublication_observed_before_C_lookup" not in endpoint(after)
+
+
+def test_generated_text_digest_is_independent_of_sse_and_utf8_chunk_boundaries(monkeypatch):
+    import hashlib
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    probe = script("probe_cache_locality")
+    digest = probe.DigestObserver()
+    for text in ("天", "地"):
+        frame = ("data: " + json.dumps({"choices": [{"text": text}]}, ensure_ascii=False) + "\n\n").encode()
+        for byte in frame:
+            digest.feed(bytes([byte]))
+    assert digest.output_digest.hexdigest() == hashlib.sha256("天地".encode()).hexdigest()

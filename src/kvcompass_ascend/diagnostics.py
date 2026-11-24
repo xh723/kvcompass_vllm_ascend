@@ -15,6 +15,7 @@ from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.kv_cache_interface import get_kv_cache_spec_kind
 
 from .cache_lookup_observer import install_cache_lookup_observer
+from .cache_replacement import configure_cache_replacement
 from .checkpoint_observer import install_checkpoint_observer
 from .engine_events import install_pool_event_adapter
 from .hybrid_retention import configure_retention
@@ -77,6 +78,12 @@ class InspectAsyncScheduler(AsyncScheduler):
         }
         record["checkpoint_retention"] = configure_retention(
             self, groups, os.environ.get("KVCOMPASS_HYBRID_RETENTION", "observe")
+        )
+        record["cache_replacement"] = configure_cache_replacement(
+            self,
+            groups,
+            os.environ.get("KVCOMPASS_CACHE_REPLACEMENT", "native"),
+            float(os.environ.get("KVCOMPASS_CACHE_PROTECTED_FRACTION", "0.2")),
         )
         try:
             record["capacity"] = capacity_profile(self.kv_cache_config, self.vllm_config)

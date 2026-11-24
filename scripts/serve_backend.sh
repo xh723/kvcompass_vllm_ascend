@@ -34,6 +34,19 @@ case "$KVCOMPASS_OBSERVE_EVENTS" in
     0|1) ;;
     *) echo "KVCOMPASS_OBSERVE_EVENTS must be 0 or 1" >&2; exit 1 ;;
 esac
+case "${KVCOMPASS_CACHE_REPLACEMENT:-native}" in
+    native|reuse_priority) ;;
+    *) echo "KVCOMPASS_CACHE_REPLACEMENT must be native or reuse_priority" >&2; exit 1 ;;
+esac
+protected_fraction="${KVCOMPASS_CACHE_PROTECTED_FRACTION:-0.2}"
+if ! [[ "$protected_fraction" =~ ^0?\.([0-4][0-9]*|50*)$ ]] || [[ "$protected_fraction" =~ ^0?\.0+$ ]]; then
+    echo "KVCOMPASS_CACHE_PROTECTED_FRACTION must be a decimal in (0, 0.5]" >&2
+    exit 1
+fi
+if [[ "$KVCOMPASS_OBSERVE_EVENTS" == 0 && "${KVCOMPASS_CACHE_REPLACEMENT:-native}" != native ]]; then
+    echo "Cache replacement candidate requires KVCOMPASS_OBSERVE_EVENTS=1" >&2
+    exit 1
+fi
 case "${KVCOMPASS_HYBRID_RETENTION:-observe}" in
     observe|semantic) ;;
     *) echo "KVCOMPASS_HYBRID_RETENTION must be observe or semantic" >&2; exit 1 ;;

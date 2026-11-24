@@ -2,9 +2,9 @@
 
 本目录包含论文与源码解读、面向昇腾 910B4 单机 8 卡的发现与路由实现。Qwen3.5-9B / DP4×TP2 已有业务收益；正式 Qwen3.8-27B-W8A8 / DP4×TP2 已运行，六臂测试尚无整体净收益。两者均为 full+3 个 Mamba 组，不能以混合架构占比解释收益差异。后端仍为 vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
-**当前版本 0.12.0。** 0.11.1 四 rank 语义保留修复已生效，真实命中仍约 3.07%，未恢复业务收益。新增默认关闭的 chunk/状态发布/hash 撤销/分配观测、严格同 epoch 审计和同 rank A/replay/B/C 功能探针，用于区分未知分叉、状态未物化、保留过滤和替换。额外 prefill checkpoint 数为 0 不等于没有粗粒度 chunk-end 状态。本轮不改权重/算子/安装文件，不宣称性能已恢复。
+**当前版本 0.13.0。** 0.12 实机已验证即时/空等复用正常、冷填充后 junction 三组 hash 被撤销。新增默认关闭的有界复用优先替换候选：原生真实缓存命中的块进入优先队列，冷填充先用普通队列，所有 free 块仍可分配，无 pin 或额外引用。已有 27B 业务收益仍未恢复，新替换策略的 NPU 效果待测；不改权重、算子或安装文件。
 
-**正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [checkpoint 因果诊断手册](docs/26_checkpoint_causality.md)：先只读复核旧产物，再在独立功能 epoch 以四个显式 rank 请求定位状态路径。它不替代业务数据，不作为吞吐比较；暂不新跑 AISBench、V7 或六臂。完整业务 TTFT / TPOT / E2E / Output Token Throughput 仍取自 AISBench。
+**正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [有界替换手册](docs/27_bounded_reuse_priority.md)：先在一个独立功能 epoch 验证十四请求抗填充 gate，成功后才以同缓存策略的新 R0 与 V5 做 80% 业务对照。功能探针不替代业务数据；原 A0 保留。完整业务 TTFT / TPOT / E2E / Output Token Throughput 仍取自 AISBench。
 
 **A0 按模型/部署/数据集固定复用，不因 KVCompass 代码迭代重新测试。** 9B 30% 为 `hit30_A0_t03`、80% 为 `hit80_A0_t01`；27B W8A8 DP4×TP2 为 `hit30_27b_A0_t01` / `hit80_27b_A0_t01`。这些 A0 为带观测的原生调度，不称为无插件纯净基线；其余组沿用既有产物。改变 backend/拓扑后再为新条件建立一次基线。
 
@@ -36,6 +36,7 @@
 24. [27B 的缓存兑现与压力](docs/24_hybrid_cache_pressure.md)：六臂审核、混合缓存解释纠正、V7、实际 lookup 诊断与容量方案的独立验证。
 25. [语义 checkpoint 兼容修复](docs/25_semantic_checkpoint_repair.md)：0.10 诊断审核、失效 env 读取链、运行时桥接/源码补丁和一次 80% 验证。
 26. [checkpoint 因果诊断](docs/26_checkpoint_causality.md)：严格同 epoch 关联、额外 checkpoint 的含义、分叉学习、发布/撤销和最小功能验证。
+27. [有界复用优先替换](docs/27_bounded_reuse_priority.md)：实际命中提升、所有 free 块可分配、抗冷填充 gate、after-fill 目标审计与收益分离。
 
 ## 核心选择
 
@@ -74,11 +75,11 @@ flowchart LR
 | `tests/` | 逻辑、代理、真实上游消息格式和 ZMQ 发布器协议测试 |
 | `evidence/` | 论文全文提取、固定 v0.30.0 上游接口源码及 SHA256 清单 |
 
-本地 **458 项 CPU 测试通过**，新增跨进程/重复/迟到样本隔离、原调用不变的 checkpoint 观测、真实分叉 admission/finder、无额外 checkpoint 的 chunk 止点、完整 SSE/usage/派发对账、权重与 recurrent state dtype 分别采集。新报告与私有机器配置在本地保存，不提交；既有 `results/` 与交付 manifest 属于历史交付，本轮以 Git 提交和 pytest 结果为准。新诊断未在开发机运行 NPU。
+本地 **482 项 CPU 测试通过**，新增实际链表/BlockPool 的抗冷填充、全 free 分配、共享引用/null padding/reset/回调、2,000 步随机操作、源码契约及抗填充独立判定、目标 lookup 审计和文本摘要回归。新报告与私有机器配置在本地保存，不提交；既有 `results/` 与交付 manifest 属于历史交付，本轮以 Git 提交和 pytest 结果为准。候选未在开发机运行 NPU。
 
 ## 最短执行路径
 
-当前迭代请直接使用 [docs/26](docs/26_checkpoint_causality.md)。以下是从零开始的历史完整路径。
+当前迭代请直接使用 [docs/27](docs/27_bounded_reuse_priority.md)。以下是从零开始的历史完整路径。
 
 以下命令在 **910B Linux 服务器的现有 vLLM Python 环境**执行，工作目录是本项目目录。不要用本地 Windows Python 启动 NPU 推理。
 

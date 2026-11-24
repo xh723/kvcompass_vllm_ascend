@@ -15,6 +15,21 @@ from benchmark import TimedObserver, correlate, local_status, percentile
 from kvcompass_ascend.native_build import save_progress
 
 
+class DigestObserver(TimedObserver):
+    """Compare concatenated completion text without retaining generated content."""
+
+    def __init__(self):
+        super().__init__()
+        self.output_digest = hashlib.sha256()
+
+    def object(self, obj):
+        super().object(obj)
+        if isinstance(obj, dict):
+            for choice in obj.get("choices") or []:
+                if choice.get("index", 0) == 0 and isinstance(choice.get("text"), str):
+                    self.output_digest.update(choice["text"].encode("utf-8"))
+
+
 def complete(client, args, tokens, rank, name, records):
     row = {
         "case": name,
@@ -25,7 +40,7 @@ def complete(client, args, tokens, rank, name, records):
         "ttft_ms": None,
     }
     records.append(row)  # Retain failed attempts; never silently retry a cold sample.
-    observer = TimedObserver()
+    observer = DigestObserver() if getattr(args, "output_digest", False) else TimedObserver()
     started = time.perf_counter()
     try:
         with client.stream(
@@ -55,6 +70,9 @@ def complete(client, args, tokens, rank, name, records):
             cached_tokens=observer.cached,
             usage=observer.usage,
             complete_stream=observer.saw_done,
+            output_sha256=observer.output_digest.hexdigest()
+            if isinstance(observer, DigestObserver)
+            else None,
         )
         if (
             type(observer.cached) is not int

@@ -153,7 +153,7 @@ def lookup_assessment(text, rows, group_kinds=None, layouts=None):
     }
 
 
-def checkpoint_assessment(text, rows, layouts, probe):
+def checkpoint_assessment(text, rows, layouts, probe, target_case="C"):
     raw = trace_records(text, "KVCOMPASS_CHECKPOINT_TRACE ")
     request_records = [r for r in raw if r.get("request_id")]
     pairs, accepted, exclusions = correlate_engine_records(request_records, rows, layouts)
@@ -170,7 +170,9 @@ def checkpoint_assessment(text, rows, layouts, probe):
     samples = []
     for family in probe.get("families", []):
         junction = family["junction_tokens"]
-        c_client = family["steps"]["C"]["client_request_id"]
+        if target_case not in family["steps"]:
+            raise ValueError(f"checkpoint target {target_case} absent from probe family")
+        c_client = family["steps"][target_case]["client_request_id"]
         c_ids = [
             identity
             for identity, record in accepted.items()
@@ -216,7 +218,12 @@ def checkpoint_assessment(text, rows, layouts, probe):
                             dict(
                                 end_tokens=slot["end_tokens"],
                                 hash_signature=slot["hash_signature"],
-                                hash_unpublication_observed_before_C_lookup=removed,
+                                hash_unpublication_observed_before_target_lookup=removed,
+                                **(
+                                    {"hash_unpublication_observed_before_C_lookup": removed}
+                                    if target_case == "C"
+                                    else {}
+                                ),
                             )
                         )
             samples.append(
@@ -234,7 +241,9 @@ def checkpoint_assessment(text, rows, layouts, probe):
                     / 1e6
                     if allocations and first_lookup
                     else None,
-                    C_first_lookup_observed=c_time is not None,
+                    **({"C_first_lookup_observed": c_time is not None} if target_case == "C" else {}),
+                    target_case=target_case,
+                    target_first_lookup_observed=c_time is not None,
                 )
             )
     return dict(
@@ -242,6 +251,17 @@ def checkpoint_assessment(text, rows, layouts, probe):
         excluded_observations=exclusions,
         samples=samples,
         trace_errors_or_limits=[r for r in valid_global if r["kind"] in ("trace_error", "trace_limit")],
+        latest_replacement_by_rank={
+            str(rank): next(
+                (
+                    r["cache_replacement"]
+                    for r in reversed(valid_global)
+                    if r["rank"] == rank and r.get("cache_replacement")
+                ),
+                None,
+            )
+            for rank in (layouts or {})
+        },
         scope="CPU publication metadata, not proof of correct device state. Removal is hash unpublication, "
         "not necessarily physical eviction. A/B/C is an isolated functional oracle, "
         "not a business benchmark. No removal observation does not prove current residency.",
@@ -264,6 +284,9 @@ def run(args):
             result["checkpoint_retention"] = {
                 str(rank): layout.get("checkpoint_retention", {"available": False, "reason": "older layout"})
                 for rank, layout in layouts.items()
+            }
+            result["cache_replacement"] = {
+                str(rank): layout.get("cache_replacement") for rank, layout in layouts.items()
             }
             group_kinds = {g["group_idx"]: g["kind"] for g in layouts[0]["groups"]}
             result["capacity"] = capacity_assessment(
@@ -319,6 +342,7 @@ def run(args):
                 rows,
                 layouts,
                 json.loads(Path(args.checkpoint_probe).read_text(encoding="utf-8")),
+                getattr(args, "checkpoint_target", "C"),
             )
     result["interpretation"] = (
         "Low actual reuse alone does not distinguish capacity eviction, checkpoint geometry, discovery loss "
@@ -332,6 +356,7 @@ def main():
     for flag in ("layout-log", "metrics-before", "metrics-after", "journal", "status", "checkpoint-probe"):
         parser.add_argument("--" + flag)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--checkpoint-target", choices=("C", "idle_replay_C", "after_fill_C"), default="C")
     parser.add_argument("--prompt-tokens", type=int, default=32768)
     parser.add_argument("--output-tokens", type=int, default=512)
     parser.add_argument("--concurrency", type=int, default=64)
