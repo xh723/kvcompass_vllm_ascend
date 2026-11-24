@@ -115,6 +115,7 @@ def analyze_inprocess(rows):
         "cache_locality": locality_profile(dispatches),
         "candidate_cache_locality": locality_profile(dispatches, include_admission_fallbacks=True),
         "phase_pressure": analyze_phase_trace(rows, distribution),
+        "reservation_lifecycle": reservation_lifecycle(rows),
         "admission_outcomes": admission_outcomes(dispatches, finished),
         "admission": {
             "evaluated": sum(r.get("admission") is not None for r in dispatches),
@@ -147,6 +148,22 @@ def analyze_inprocess(rows):
             "Stage timings measure request identity/lookup/scoring, not asynchronous directory construction. "
             "Activation does not prove causal benefit."
         ),
+    }
+
+
+def reservation_lifecycle(rows):
+    """Keep reservation work proxies separate from the real first-token phase timeline."""
+    phases = [r for r in rows if r.get("type") == "phase" and r.get("release_policy")]
+    releases = [r for r in rows if r.get("type") == "release" and r.get("release_policy")]
+    return {
+        "available": bool(phases or releases),
+        "transition_policies": dict(Counter(r["release_policy"] for r in phases)),
+        "retained_prefill_ms_at_first_token": distribution([r.get("retained_prefill_ms") for r in phases]),
+        "released_prefill_ms_at_first_token": distribution([r.get("released_prefill_ms") for r in phases]),
+        "retained_prefill_ms_at_release": distribution([r.get("retained_prefill_ms") for r in releases]),
+        "release_reasons": dict(Counter(r.get("reason", "unknown") for r in releases)),
+        "scope": "Work proxies in ms, not physical pending prefill or measured decode time; "
+        "older journals without release_policy have no lifecycle-policy evidence",
     }
 
 

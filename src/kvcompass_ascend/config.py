@@ -40,6 +40,8 @@ class Config:
     network_ms: list[float] = field(default_factory=lambda: [0.0] * 4)
     queue_ms_per_request: float = 10.0
     running_ms_per_request: float = 1.0
+    # Experimental API-local legacy workload proxy; phase counts remain physical.
+    prefill_reservation_release: str = "first_token"
     load_model: str = "legacy"
     phase_load_model: dict | None = None
     # Experimental admission for the API-local legacy policy; native owns fallback.
@@ -71,6 +73,12 @@ class Config:
         from .load_model import validate_model
 
         validate_model(self)
+        if self.prefill_reservation_release not in ("first_token", "completion"):
+            raise ValueError("prefill_reservation_release must be first_token or completion")
+        if self.prefill_reservation_release == "completion" and (
+            self.load_model != "legacy" or self.policy != "kvcompass"
+        ):
+            raise ValueError("completion reservation requires the legacy kvcompass policy")
         if type(self.affinity_admission_enabled) is not bool:
             raise ValueError("affinity_admission_enabled must be boolean")
         if self.affinity_max_inflight_skew is not None and (
@@ -131,7 +139,11 @@ class Config:
             raise ValueError("upstream must be an HTTP URL")
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        result = asdict(self)
+        # Keep canonical fingerprints of existing first-token controls unchanged.
+        if self.prefill_reservation_release == "first_token":
+            result.pop("prefill_reservation_release")
+        return result
 
     def fingerprint(self) -> str:
         return hashlib.sha256(json.dumps(self.to_dict(), sort_keys=True).encode()).hexdigest()
@@ -158,6 +170,7 @@ def with_shared_beta(cfg: Config) -> Config:
         and cfg.policy == "kvcompass"
         and cfg.index_backend == "exact"
         and cfg.affinity_enabled
+        and cfg.prefill_reservation_release == "first_token"
         and not cfg.affinity_admission_enabled
         and not cfg.cpu_enabled
         and not cfg.migration_enabled
@@ -166,5 +179,18 @@ def with_shared_beta(cfg: Config) -> Config:
     candidate = copy.deepcopy(cfg)
     mean = math.fsum(cfg.beta_ms_per_token) / cfg.workers
     candidate.beta_ms_per_token = [mean] * cfg.workers
+    candidate.validate()
+    return candidate
+
+
+def with_completion_reservation(cfg: Config) -> Config:
+    """Change only reservation lifetime from an already shared-beta V5 control."""
+    cfg.validate()
+    # Reuse the V5 scope checks without silently pooling another beta vector.
+    with_shared_beta(cfg)
+    if len(set(cfg.beta_ms_per_token)) != 1:
+        raise ValueError("completion experiment requires an already shared beta vector")
+    candidate = copy.deepcopy(cfg)
+    candidate.prefill_reservation_release = "completion"
     candidate.validate()
     return candidate

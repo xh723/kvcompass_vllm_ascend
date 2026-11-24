@@ -12,5 +12,6 @@ configs/*.local.json
 configs/dp4_tp2_phase_*.json
 configs/dp4_tp2_reuse_*.json
 configs/dp4_tp2_shared_beta_*.json
+configs/dp4_tp2_completion_*.json
 results/phase_fit_*.json
 results/*_admission_audit.json

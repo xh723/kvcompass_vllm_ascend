@@ -60,6 +60,7 @@ class PhaseReservations:
             "prefill_ms": prefill,
             "prefill_work_ms": work,
             "decode_ms": decode,
+            "retained_prefill_ms": 0.0,
             "in_scope": in_scope(cfg, prompt_tokens)
             and (
                 cfg.load_model != "calibrated_phase"
@@ -76,9 +77,19 @@ class PhaseReservations:
         if entry is None or entry["phase"] != "prefill":
             return None
         before = self.policy.reservations[request_id][1]
+        retained = entry["prefill_ms"] if self.policy.cfg.prefill_reservation_release == "completion" else 0.0
         entry.update(phase="decode", prefill_ms=0.0, prefill_work_ms=0.0)
-        self.policy.reservations[request_id] = (entry["rank"], entry["decode_ms"])
-        return {"before_ms": before, "after_ms": entry["decode_ms"], **entry}
+        # Retained work is a routing proxy, not unfinished physical prefill work.
+        entry["retained_prefill_ms"] = retained
+        after = retained + entry["decode_ms"]
+        self.policy.reservations[request_id] = (entry["rank"], after)
+        return {
+            "before_ms": before,
+            "after_ms": after,
+            "released_prefill_ms": max(0.0, before - after),
+            "release_policy": self.policy.cfg.prefill_reservation_release,
+            **entry,
+        }
 
     def release(self, request_id):
         self.policy.reservations.pop(request_id, None)
@@ -88,15 +99,18 @@ class PhaseReservations:
         workers = self.policy.cfg.workers
         costs, prefills, decodes = [0.0] * workers, [0] * workers, [0] * workers
         work = [0.0] * workers
+        retained = [0.0] * workers
         for rid, entry in self.entries.items():
             rank = entry["rank"]
             costs[rank] += self.policy.reservations[rid][1]
             work[rank] += entry["prefill_work_ms"]
+            retained[rank] += entry["retained_prefill_ms"]
             (prefills if entry["phase"] == "prefill" else decodes)[rank] += 1
         return {
             "count": len(self.entries),
             "cost_ms": costs,
             "prefill_work_ms": work,
+            "retained_prefill_ms": retained,
             "prefill_counts": prefills,
             "decode_counts": decodes,
             "out_of_scope": sum(not e["in_scope"] for e in self.entries.values()),

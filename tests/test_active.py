@@ -259,9 +259,14 @@ async def test_unsuccessful_requests_do_not_poison_cache_belief(cfg, tmp_path, f
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("completion", [False, True])
 async def test_server_r3_assessment_requires_real_lifecycle_and_rejects_broken_evidence(
-    cfg, tmp_path, monkeypatch
+    cfg, tmp_path, monkeypatch, completion
 ):
+    if completion:
+        from kvcompass_ascend.config import with_completion_reservation
+
+        cfg = with_completion_reservation(cfg)
     scripts = Path(__file__).resolve().parents[1] / "scripts"
     monkeypatch.syspath_prepend(str(scripts))
     spec = importlib.util.spec_from_file_location("smoke_active", scripts / "smoke_active.py")
@@ -297,10 +302,23 @@ async def test_server_r3_assessment_requires_real_lifecycle_and_rejects_broken_e
     await done("disabled")
     state.active_disabled_by_file = False
     await done("resumed")
-    args = SimpleNamespace(workers=2, busy_requests=1, warm_rank=1, minimum_hit=4)
+    args = SimpleNamespace(
+        workers=2,
+        busy_requests=1,
+        warm_rank=1,
+        minimum_hit=4,
+        expect_reservation_release=cfg.prefill_reservation_release,
+    )
     rows, status = list(state.rows), state.snapshot()
     result = smoke.assess(rows, status, cases, args, state.started_at, True)
     assert result["passed"], result["checks"]
+    if completion:
+        assert not smoke.assess(
+            rows, {**status, "prefill_reservation_release": "first_token"}, cases, args, 0, True
+        )["passed"]
+        broken = copy.deepcopy(rows)
+        next(r for r in broken if r["type"] == "phase")["after_ms"] = 0
+        assert not smoke.assess(broken, status, cases, args, 0, True)["passed"]
     assert not smoke.assess([], {}, [], args, 0, False)["passed"]
     for field, value, check in (
         ("engine_index", 9, "actual_engines_match_dispatch"),

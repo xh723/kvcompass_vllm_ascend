@@ -1,12 +1,39 @@
 """Create a separate affinity configuration from actual startup cache-group layouts."""
 
 import argparse
+import copy
 import json
 import math
 from pathlib import Path
 
 from kvcompass_ascend.config import Config
 from kvcompass_ascend.layout import parse_layouts
+
+
+def retarget_base(cfg, *, workers, served_model, namespace):
+    """Create an uncalibrated base for another model/topology, never inherit a fitted 9B prior."""
+    cfg.validate()
+    if type(workers) is not int or not 1 <= workers <= 16:
+        raise ValueError("retarget workers must be an integer in 1..16")
+    if (
+        cfg.affinity_enabled
+        or cfg.group_modes
+        or cfg.load_model != "legacy"
+        or cfg.phase_load_model is not None
+        or cfg.affinity_admission_enabled
+        or cfg.prefill_reservation_release != "first_token"
+        or cfg.cpu_enabled
+        or cfg.migration_enabled
+    ):
+        raise ValueError("retarget requires an unbound base with no verified groups or other experiments")
+    if not served_model.strip() or not namespace.strip() or namespace == cfg.namespace:
+        raise ValueError("retarget requires a served model and a new model/topology/precision namespace")
+    candidate = copy.deepcopy(cfg)
+    candidate.workers, candidate.served_model, candidate.namespace = workers, served_model, namespace
+    candidate.beta_ms_per_token = [0.1] * workers  # Explicit placeholder; measure on the new backend.
+    candidate.network_ms = [0.0] * workers
+    candidate.validate()
+    return candidate
 
 
 def generate_config(cfg, text):
@@ -50,10 +77,27 @@ if __name__ == "__main__":
     parser.add_argument("--log", default="logs/dp4_tp2_events.log")
     parser.add_argument("--output", default="configs/dp4_tp2_affinity.json")
     parser.add_argument("--cut-mode", choices=("fixed", "observed"), help="override hybrid-aware default")
+    parser.add_argument("--workers", type=int, help="new topology; requires --served-model and --namespace")
+    parser.add_argument("--served-model", help="new server alias; requires --workers and --namespace")
+    parser.add_argument(
+        "--namespace", help="new model/topology/precision identity; requires both other overrides"
+    )
     args = parser.parse_args()
-    config = generate_config(Config.load(args.config), Path(args.log).read_text(encoding="utf-8"))
+    config = Config.load(args.config)
+    overrides = (args.workers, args.served_model, args.namespace)
+    retargeting = any(value is not None for value in overrides)
+    if retargeting:
+        if any(value is None for value in overrides):
+            parser.error("set --workers, --served-model and --namespace together")
+        config = retarget_base(
+            config, workers=args.workers, served_model=args.served_model, namespace=args.namespace
+        )
+        if Path(args.output).exists():
+            parser.error("retarget output already exists; choose a new model-specific output path")
+    config = generate_config(config, Path(args.log).read_text(encoding="utf-8"))
     if args.cut_mode:
         config.cut_mode = args.cut_mode
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.output).write_text(json.dumps(config.to_dict(), indent=2), encoding="utf-8")
+    with Path(args.output).open("x" if retargeting else "w", encoding="utf-8") as stream:
+        stream.write(json.dumps(config.to_dict(), indent=2))
     print(args.output)

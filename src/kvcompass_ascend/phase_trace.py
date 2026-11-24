@@ -160,6 +160,14 @@ def analyze_phase_trace(rows, distribution):
             "mean_await_first_requests_during_decode": distribution(overlaps),
             "mean_other_decodes_during_decode": distribution(competitors),
             "dispatch_inflight_skew": distribution(skew),
+            "dispatch_retained_prefill_ms": distribution(
+                [
+                    values[rank]
+                    for r in subset
+                    if len(values := r["dispatch"].get("load_snapshot", {}).get("retained_prefill_ms", []))
+                    > rank
+                ]
+            ),
             "api_observed_decode_ms_per_output_gap": distribution(normalized),
             "first_token_prediction_error_ms": distribution(forecast_errors),
             "first_token_abs_prediction_error_ms": distribution([abs(v) for v in forecast_errors]),

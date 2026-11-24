@@ -3,6 +3,31 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 mkdir -p logs results
 MODEL_PATH="${MODEL_PATH:-/softwarePlatform/models_directory/qwen3.5-9b/}"
+SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-qwen3.8}"
+DP_SIZE="${DP_SIZE:-4}"
+TP_SIZE="${TP_SIZE:-2}"
+DEVICE_IDS="${DEVICE_IDS:-0,1,2,3,4,5,6,7}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
+MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-128}"
+GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.9}"
+if ! [[ "$DP_SIZE" =~ ^[1-9][0-9]*$ && "$TP_SIZE" =~ ^[1-9][0-9]*$ && "$DEVICE_IDS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+    echo "DP_SIZE/TP_SIZE must be positive integers; DEVICE_IDS must be comma-separated integers" >&2
+    exit 1
+fi
+IFS=',' read -r -a devices <<< "$DEVICE_IDS"
+if (( DP_SIZE > 16 || DP_SIZE * TP_SIZE != ${#devices[@]} )); then
+    echo "Single-host DP_SIZE * TP_SIZE must equal the number of DEVICE_IDS, with DP_SIZE <= 16" >&2
+    exit 1
+fi
+declare -A used_devices=()
+for device in "${devices[@]}"; do
+    if [[ -v "used_devices[$device]" ]]; then
+        echo "DEVICE_IDS must be unique" >&2
+        exit 1
+    fi
+    used_devices[$device]=1
+done
 EXECUTION_MODE="${EXECUTION_MODE:-graph}"
 KVCOMPASS_OBSERVE_EVENTS="${KVCOMPASS_OBSERVE_EVENTS:-1}"
 case "$KVCOMPASS_OBSERVE_EVENTS" in
@@ -27,15 +52,23 @@ case "$EXECUTION_MODE" in
     *) echo "EXECUTION_MODE must be graph or eager" >&2; exit 1 ;;
 esac
 cmd=(vllm serve "$MODEL_PATH"
-    --served-model-name qwen3.8 --host 0.0.0.0 --port 2411
+    --served-model-name "$SERVED_MODEL_NAME" --host 0.0.0.0 --port 2411
     --api-server-count 1 --distributed-executor-backend mp
-    --data-parallel-size 4 --data-parallel-size-local 4 --tensor-parallel-size 2
-    --device-ids 0,1,2,3,4,5,6,7 --max-model-len 262144
-    --max-num-batched-tokens 4096 --max-num-seqs 128 --gpu-memory-utilization 0.9
+    --data-parallel-size "$DP_SIZE" --data-parallel-size-local "$DP_SIZE" --tensor-parallel-size "$TP_SIZE"
+    --device-ids "$DEVICE_IDS" --max-model-len "$MAX_MODEL_LEN"
+    --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" --max-num-seqs "$MAX_NUM_SEQS"
+    --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION"
     --enable-prefix-caching --mamba-cache-mode align
     --enable-prompt-tokens-details
     --generation-config vllm --trust-remote-code --async-scheduling)
 cmd+=("${execution[@]}")
+if [[ -n "${QUANTIZATION:-}" ]]; then
+    if ! [[ "$help_text" == *"--quantization"* ]]; then
+        echo "Installed vLLM lacks --quantization" >&2
+        exit 1
+    fi
+    cmd+=(--quantization "$QUANTIZATION")
+fi
 if [[ "$KVCOMPASS_OBSERVE_EVENTS" == 1 ]]; then
     cmd+=(--scheduler-cls kvcompass_ascend.diagnostics.InspectAsyncScheduler
         --kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:6557","topic":"kvcompass","buffer_steps":10000}')

@@ -47,6 +47,8 @@ def assess(rows, status, cases, args, since, busy_observed):
     counters = status.get("counters", {})
     ranks = status.get("discovery", {}).get("ranks", [])
     case_map = {c["case"]: c for c in cases}
+    release_policy = getattr(args, "expect_reservation_release", "first_token")
+    completion = release_policy == "completion"
     checks = {
         "fresh_active_status": status.get("mode") == "active" and status.get("updated_at", 0) >= since,
         "expected_index": status.get("index_backend") == getattr(args, "expect_index", "exact-reference")
@@ -85,9 +87,21 @@ def assess(rows, status, cases, args, since, busy_observed):
         and busy[0].get("routing_mode") == "active"
         and busy[0]["dispatch_rank"] != args.warm_rank
         and busy[0]["decision"]["matches"][args.warm_rank] >= args.minimum_hit,
-        "prefill_transitions_release_work": bool(phases)
-        and any(r["before_ms"] > r["after_ms"] > 0 for r in phases)
+        "prefill_transitions_retain_work" if completion else "prefill_transitions_release_work": bool(phases)
+        and (
+            any(r.get("retained_prefill_ms", 0) > 0 for r in phases)
+            and all(
+                r.get("release_policy") == "completion"
+                and r["before_ms"] == r["after_ms"]
+                and r["after_ms"] == r.get("retained_prefill_ms", 0) + r["decode_ms"]
+                for r in phases
+            )
+            if completion
+            else any(r["before_ms"] > r["after_ms"] > 0 for r in phases)
+        )
         and all(r["phase"] == "decode" and r["prefill_ms"] == 0 for r in phases),
+        "expected_reservation_release": status.get("prefill_reservation_release", "first_token")
+        == release_policy,
         "explicit_ranks_preserved": single
         and all(
             by_case.get(f"explicit_{rank}", [{}])[0].get("dispatch_rank") == rank
@@ -107,6 +121,7 @@ def assess(rows, status, cases, args, since, busy_observed):
         "tracking_and_reservations_drained": status.get("pending_tracking") == 0
         and status.get("reservation_count") == 0
         and status.get("phase_reservations", {}).get("count") == 0
+        and not any(status.get("phase_reservations", {}).get("retained_prefill_ms", []))
         and counters.get("reservation_created", 0) == counters.get("reservation_released", -1),
         "native_inflight_drained": status.get("native_pending_last_observed") == 0
         and not any(status.get("native_engine_inflight_last_observed", [1]))
@@ -335,6 +350,9 @@ def main():
     parser.add_argument("--wait", type=float, default=60)
     parser.add_argument(
         "--expect-index", choices=("exact-reference", "native-ludo"), default="exact-reference"
+    )
+    parser.add_argument(
+        "--expect-reservation-release", choices=("first_token", "completion"), default="first_token"
     )
     parser.add_argument("--journal", default="logs/inprocess_active.jsonl")
     parser.add_argument("--status", default="logs/inprocess_active.status.json")

@@ -76,6 +76,8 @@ class InProcessRuntime:
             raise ValueError("calibrated phase model requires in-process active lifecycle tracking")
         if cfg.affinity_admission_enabled and mode != "active":
             raise ValueError("affinity admission requires in-process active mode")
+        if cfg.prefill_reservation_release == "completion" and mode != "active":
+            raise ValueError("completion reservation requires in-process active mode")
         validate_options(budget_ms, max_prompt_tokens, max_query_cuts)
         self.mode = mode
         self.budget_ms, self.max_prompt_tokens, self.max_query_cuts = (
@@ -335,7 +337,12 @@ class InProcessRuntime:
                 record["first_token_seen"] = True
                 phase = self.phases.first_token(output.request_id)
                 if phase:
-                    self.counters["prefill_released_on_first_token"] += 1
+                    counter = (
+                        "prefill_retained_on_first_token"
+                        if self.cfg.prefill_reservation_release == "completion"
+                        else "prefill_released_on_first_token"
+                    )
+                    self.counters[counter] += 1
                     self.emit("phase", request_id=output.request_id, **phase)
                 self.counters["first_tokens"] += 1
                 self.emit(
@@ -431,6 +438,7 @@ class InProcessRuntime:
             "load_model": self.cfg.load_model,
             "phase_load_model": self.cfg.phase_load_model,
             "beta_ms_per_token": list(self.cfg.beta_ms_per_token),
+            "prefill_reservation_release": self.cfg.prefill_reservation_release,
             "affinity_admission": {
                 "mode": admission_mode(self.cfg),
                 "enabled": self.cfg.affinity_admission_enabled,
@@ -471,9 +479,16 @@ class InProcessRuntime:
         self.flush()
 
     def release(self, request_id, reason):
-        if self.phases.release(request_id) is not None:
+        entry = self.phases.release(request_id)
+        if entry is not None:
             self.counters["reservation_released"] += 1
-            self.emit("release", request_id=request_id, reason=reason)
+            self.emit(
+                "release",
+                request_id=request_id,
+                reason=reason,
+                retained_prefill_ms=entry["retained_prefill_ms"],
+                release_policy=self.cfg.prefill_reservation_release,
+            )
 
     def poll_control(self):
         disabled = bool(self.disable_file and self.disable_file.is_file())

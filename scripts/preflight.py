@@ -85,6 +85,11 @@ def main():
             "linear_value_head_dim",
         )
         result["model"] = {k: text[k] for k in fields if k in text}
+        result["model_container"] = {
+            k: raw[k] for k in ("architectures", "model_type", "language_model_only") if k in raw
+        }
+        result["model_config_path"] = str(model_config.resolve())
+        result["quantization_config"] = raw.get("quantization_config", text.get("quantization_config"))
         result["model_config_sha256"] = hashlib.sha256(model_config.read_bytes()).hexdigest()
     else:
         result["model"] = {"exists": False}
