@@ -148,18 +148,34 @@ def test_offline_engine_lookup_correlation_separates_delay_and_group_divergence(
     import json
 
     dispatch = dict(
-        type="dispatch", request_id="r", dispatch_rank=1, monotonic_ns=1000, decision={"matches": [0, 35840]}
+        type="dispatch",
+        request_id="r",
+        pid=7,
+        prompt_tokens=40000,
+        dispatch_rank=1,
+        monotonic_ns=1000,
+        decision={"matches": [0, 35840]},
     )
-    first = dict(request_id="r", rank=1, monotonic_ns=101000, cached_tokens=35840, shared_prefix_boundary=0)
+    first = dict(
+        request_id="r",
+        rank=1,
+        pid=9,
+        prompt_tokens=40000,
+        monotonic_ns=101000,
+        cached_tokens=35840,
+        shared_prefix_boundary=0,
+    )
+    finish = dict(type="finish", request_id="r", pid=7, engine_index=1, monotonic_ns=200001000)
+    rows, layouts = [dispatch, finish], {1: {"pid": 9}}
     last = {**first, "monotonic_ns": 100001000, "cached_tokens": 0, "shared_prefix_boundary": 35840}
     text = "\n".join("KVCOMPASS_CACHE_LOOKUP " + json.dumps(r) for r in (first, last))
-    result = audit.lookup_assessment(text, [dispatch])
+    result = audit.lookup_assessment(text, rows, layouts=layouts)
     assert result["paired_requests"] == 1 and result["rank_mismatches"] == 0
     assert result["positive_first_lookup_became_zero"] == 1
     assert result["group_divergence_observations"] == 1
     assert result["samples"][0]["api_to_first_lookup_ms"] == pytest.approx(0.1)
     bad = audit.lookup_assessment(
-        "KVCOMPASS_CACHE_LOOKUP " + json.dumps({**first, "monotonic_ns": 1}), [dispatch]
+        "KVCOMPASS_CACHE_LOOKUP " + json.dumps({**first, "monotonic_ns": 1}), rows, layouts=layouts
     )
     assert bad["paired_requests"] == 0 and bad["invalid_clock_or_order"] == 1
 

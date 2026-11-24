@@ -8,6 +8,7 @@ from analyze_router_log import analyze, distribution
 
 from kvcompass_ascend.cache_pressure import metrics_pair
 from kvcompass_ascend.layout import parse_layouts
+from kvcompass_ascend.trace_correlation import correlate_engine_records
 
 
 def capacity_assessment(layouts, context_tokens, concurrency):
@@ -41,31 +42,23 @@ def capacity_assessment(layouts, context_tokens, concurrency):
     }
 
 
-def lookup_assessment(text, rows, group_kinds=None):
-    lookups = []
+def trace_records(text, marker):
+    records = []
     for line in text.splitlines():
-        if "KVCOMPASS_CACHE_LOOKUP " in line:
-            row, _ = json.JSONDecoder().raw_decode(line.split("KVCOMPASS_CACHE_LOOKUP ", 1)[1])
-            lookups.append(row)
-    dispatches = {r["request_id"]: r for r in rows if r.get("type") == "dispatch"}
-    pairs, mismatches, invalid_order = {}, 0, 0
-    for lookup in lookups:
-        dispatch = dispatches.get(lookup.get("request_id"))
-        if not dispatch:
-            continue
-        if lookup.get("rank") != dispatch.get("dispatch_rank"):
-            mismatches += 1
-            continue
-        if type(lookup.get("monotonic_ns")) is not int or lookup["monotonic_ns"] < dispatch.get(
-            "monotonic_ns", 0
-        ):
-            invalid_order += 1
-            continue
-        pairs.setdefault(lookup["request_id"], []).append(lookup)
+        if marker in line:
+            row, _ = json.JSONDecoder().raw_decode(line.split(marker, 1)[1])
+            records.append(row)
+    return records
+
+
+def lookup_assessment(text, rows, group_kinds=None, layouts=None):
+    raw = trace_records(text, "KVCOMPASS_CACHE_LOOKUP ")
+    pairs, accepted, exclusions = correlate_engine_records(raw, rows, layouts)
+    lookups = [event for events in pairs.values() for event in events]
     samples = []
     for identity, events in pairs.items():
-        events.sort(key=lambda row: row["monotonic_ns"])
-        dispatch, first, last = dispatches[identity], events[0], events[-1]
+        dispatch, finish = accepted[identity]["dispatch"], accepted[identity]["finish"]
+        first, last = events[0], events[-1]
         matches = (dispatch.get("decision") or {}).get("matches", [])
         rank = dispatch["dispatch_rank"]
         samples.append(
@@ -73,9 +66,13 @@ def lookup_assessment(text, rows, group_kinds=None):
                 request_id=identity,
                 rank=rank,
                 claimed_tokens=matches[rank] if len(matches) > rank else None,
+                engine_pid=first["pid"],
+                api_to_first_lookup_start_ms=(first["start_monotonic_ns"] - dispatch["monotonic_ns"]) / 1e6,
                 api_to_first_lookup_ms=(first["monotonic_ns"] - dispatch["monotonic_ns"]) / 1e6,
+                first_lookup_us=(first["monotonic_ns"] - first["start_monotonic_ns"]) / 1000,
                 first_cached_tokens=first["cached_tokens"],
                 last_cached_tokens=last["cached_tokens"],
+                final_actual_local_cached_tokens=finish.get("actual_local_cached_tokens"),
                 maximum_shared_prefix_boundary=max(event["shared_prefix_boundary"] for event in events),
             )
         )
@@ -104,12 +101,30 @@ def lookup_assessment(text, rows, group_kinds=None):
         entry["hit_tokens"] = distribution(entry["hit_tokens"])
         entry["max_length"] = distribution(entry["max_length"])
     return {
-        "available": bool(lookups),
+        "available": bool(raw),
+        "association_revision": 2,
+        "raw_observations": len(raw),
         "observations": len(lookups),
+        "excluded_observations": exclusions,
         "paired_requests": len(samples),
-        "rank_mismatches": mismatches,
-        "invalid_clock_or_order": invalid_order,
+        "journal_dispatches": sum(r.get("type") == "dispatch" for r in rows),
+        "raw_records_all_associated": bool(raw) and not exclusions,
+        "rank_mismatches": exclusions.get("rank_mismatch", 0),
+        "invalid_clock_or_order": exclusions.get("invalid_clock_or_order", 0),
         "api_to_first_lookup_ms": distribution([r["api_to_first_lookup_ms"] for r in samples]),
+        "api_to_first_lookup_start_ms": distribution([r["api_to_first_lookup_start_ms"] for r in samples]),
+        "first_lookup_us": distribution([r["first_lookup_us"] for r in samples]),
+        "claim_first_lookup": {
+            "all_paired_requests": len(samples),
+            "positive_claim_requests": sum((r["claimed_tokens"] or 0) > 0 for r in samples),
+            "zero": sum((r["claimed_tokens"] or 0) > 0 and r["first_cached_tokens"] == 0 for r in samples),
+            "partial": sum(0 < r["first_cached_tokens"] < (r["claimed_tokens"] or 0) for r in samples),
+            "met": sum(
+                (r["claimed_tokens"] or 0) > 0 and r["first_cached_tokens"] >= r["claimed_tokens"]
+                for r in samples
+            ),
+            "scope": "First lookup only; final EngineCore feedback is a separate measurement",
+        },
         "claimed_but_first_lookup_zero": sum(
             (r["claimed_tokens"] or 0) > 0 and r["first_cached_tokens"] == 0 for r in samples
         ),
@@ -123,15 +138,114 @@ def lookup_assessment(text, rows, group_kinds=None):
             {row["request_id"] for row in lookups if row["shared_prefix_boundary"] > row["cached_tokens"]}
         ),
         "group_finder_calls": group_calls,
+        "group_frames_missing_or_not_invoked": sum(not r.get("group_lookups") for r in lookups),
         "full_positive_checkpoint_zero_requests": len(blocked_by_checkpoint)
         if group_kinds and group_calls
         else None,
         "samples": samples,
-        "scope": "Same-host API dispatch vs actual engine lookup, possibly retried before allocation. "
+        "scope": "Only unique dispatch/finish pairs, matched API PID, layout engine PID/epoch, rank, "
+        "prompt length "
+        "and dispatch <= lookup start <= lookup end <= finish enter every distribution and group count. "
+        "Older logs without engine_epoch use their layout PID and request window. "
         "Unchanged retries are suppressed, so observations are not total attempts. Shared boundary is "
         "a longest single-group hint, not a jointly usable prefix. A grouped finder may require multiple "
         "group IDs together; no additional independent lookup is issued.",
     }
+
+
+def checkpoint_assessment(text, rows, layouts, probe):
+    raw = trace_records(text, "KVCOMPASS_CHECKPOINT_TRACE ")
+    request_records = [r for r in raw if r.get("request_id")]
+    pairs, accepted, exclusions = correlate_engine_records(request_records, rows, layouts)
+    lookup_pairs, lookup_accepted, _ = correlate_engine_records(
+        trace_records(text, "KVCOMPASS_CACHE_LOOKUP "), rows, layouts
+    )
+    accepted = {**lookup_accepted, **accepted}
+    valid_global = [
+        r
+        for r in raw
+        if (layouts or {}).get(r.get("rank"), {}).get("pid") == r.get("pid")
+        and (layouts or {}).get(r.get("rank"), {}).get("engine_epoch") == r.get("engine_epoch")
+    ]
+    samples = []
+    for family in probe.get("families", []):
+        junction = family["junction_tokens"]
+        c_client = family["steps"]["C"]["client_request_id"]
+        c_ids = [
+            identity
+            for identity, record in accepted.items()
+            if c_client in str(record["dispatch"].get("external_request_id"))
+        ]
+        c_lookup = lookup_pairs.get(c_ids[0], []) if len(c_ids) == 1 else []
+        c_time = c_lookup[0]["start_monotonic_ns"] if c_lookup else None
+        for case, row in family["steps"].items():
+            ids = [
+                identity
+                for identity, record in accepted.items()
+                if row["client_request_id"] in str(record["dispatch"].get("external_request_id"))
+            ]
+            if len(ids) != 1:
+                samples.append(dict(family=family["family"], case=case, available=False))
+                continue
+            events = pairs.get(ids[0], [])
+            first_lookup = lookup_pairs.get(ids[0], [])
+            allocations = [event for event in events if event["kind"] == "allocation" and event["allocated"]]
+            groups = {}
+            for event in events:
+                if event["kind"] != "publication":
+                    continue
+                group = groups.setdefault(
+                    str(event["group"]), {"slots_at_junction": [], "published_endpoints": []}
+                )
+                for slot in event["slots"]:
+                    if slot["end_tokens"] == junction:
+                        group["slots_at_junction"].append(slot)
+                    if not slot["is_null"] and slot["allowed"] and slot["hash_signature"] is not None:
+                        removed = (
+                            None
+                            if c_time is None
+                            else any(
+                                r["kind"] == "hash_removed_or_replaced"
+                                and r["pid"] == event["pid"]
+                                and r["hash_signature"] == slot["hash_signature"]
+                                and event["monotonic_ns"] <= r["monotonic_ns"] < c_time
+                                for r in valid_global
+                            )
+                        )
+                        group["published_endpoints"].append(
+                            dict(
+                                end_tokens=slot["end_tokens"],
+                                hash_signature=slot["hash_signature"],
+                                hash_unpublication_observed_before_C_lookup=removed,
+                            )
+                        )
+            samples.append(
+                dict(
+                    family=family["family"],
+                    case=case,
+                    available=True,
+                    request_id=ids[0],
+                    junction_tokens=junction,
+                    groups=groups,
+                    chunk_ends=[r["scheduled_end"] for r in events if r["kind"] == "chunk"],
+                    lookup_to_first_successful_allocation_ms=(
+                        allocations[0]["monotonic_ns"] - first_lookup[0]["monotonic_ns"]
+                    )
+                    / 1e6
+                    if allocations and first_lookup
+                    else None,
+                    C_first_lookup_observed=c_time is not None,
+                )
+            )
+    return dict(
+        available=bool(raw),
+        excluded_observations=exclusions,
+        samples=samples,
+        trace_errors_or_limits=[r for r in valid_global if r["kind"] in ("trace_error", "trace_limit")],
+        scope="CPU publication metadata, not proof of correct device state. Removal is hash unpublication, "
+        "not necessarily physical eviction. A/B/C is an isolated functional oracle, "
+        "not a business benchmark. No removal observation does not prove current residency.",
+    )
 
 
 def run(args):
@@ -141,6 +255,7 @@ def run(args):
     backend_text = ""
     rows = []
     group_kinds = None
+    layouts = None
     if args.layout_log:
         backend_text = Path(args.layout_log).read_text(encoding="utf-8")
         if "KVCOMPASS_LAYOUT " in backend_text:
@@ -197,7 +312,14 @@ def run(args):
             )
         }
     if backend_text:
-        result["engine_lookup"] = lookup_assessment(backend_text, rows, group_kinds)
+        result["engine_lookup"] = lookup_assessment(backend_text, rows, group_kinds, layouts)
+        if getattr(args, "checkpoint_probe", None):
+            result["checkpoint_probe"] = checkpoint_assessment(
+                backend_text,
+                rows,
+                layouts,
+                json.loads(Path(args.checkpoint_probe).read_text(encoding="utf-8")),
+            )
     result["interpretation"] = (
         "Low actual reuse alone does not distinguish capacity eviction, checkpoint geometry, discovery loss "
         "or a workload without surviving asymmetric prefixes. No automatic root-cause or performance verdict."
@@ -207,7 +329,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("layout-log", "metrics-before", "metrics-after", "journal", "status"):
+    for flag in ("layout-log", "metrics-before", "metrics-after", "journal", "status", "checkpoint-probe"):
         parser.add_argument("--" + flag)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--prompt-tokens", type=int, default=32768)

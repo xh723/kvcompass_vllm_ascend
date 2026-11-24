@@ -86,6 +86,9 @@ def main():
             "linear_num_key_heads",
             "linear_key_head_dim",
             "linear_value_head_dim",
+            "linear_conv_kernel_dim",
+            "mamba_ssm_dtype",
+            "mtp_num_hidden_layers",
         )
         result["model"] = {k: text[k] for k in fields if k in text}
         result["model_container"] = {

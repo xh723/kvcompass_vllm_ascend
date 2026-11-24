@@ -2,9 +2,9 @@
 
 本目录包含论文与源码解读、面向昇腾 910B4 单机 8 卡的发现与路由实现。Qwen3.5-9B / DP4×TP2 已有业务收益；正式 Qwen3.8-27B-W8A8 / DP4×TP2 已运行，六臂测试尚无整体净收益。两者均为 full+3 个 Mamba 组，不能以混合架构占比解释收益差异。后端仍为 vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
-**当前版本 0.11.1。** 0.11.0 在实际 hybrid coordinator 的契约检查处拒绝，未改变缓存策略、未产生新 trial。此次修正契约覆盖：核查实际 `HybridKVCacheCoordinator.cache_blocks`、对齐、继承的 replay 方法及 Mamba partial-tail 保留路径，并执行真实混合类方法回归。默认仍只观察；兼容修复需显式启用，不改权重/算子/安装文件。27B 缓存与性能能否恢复，仍需 NPU 验证。
+**当前版本 0.12.0。** 0.11.1 四 rank 语义保留修复已生效，真实命中仍约 3.07%，未恢复业务收益。新增默认关闭的 chunk/状态发布/hash 撤销/分配观测、严格同 epoch 审计和同 rank A/replay/B/C 功能探针，用于区分未知分叉、状态未物化、保留过滤和替换。额外 prefill checkpoint 数为 0 不等于没有粗粒度 chunk-end 状态。本轮不改权重/算子/安装文件，不宣称性能已恢复。
 
-**正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [语义 checkpoint 修复手册](docs/25_semantic_checkpoint_repair.md)：只做一次 80% 修复诊断，不改变 engine 并发/graph，不启动 V7，也不重跑六臂。完整 TTFT / TPOT / E2E / Output Token Throughput 仍取自 AISBench。
+**正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [checkpoint 因果诊断手册](docs/26_checkpoint_causality.md)：先只读复核旧产物，再在独立功能 epoch 以四个显式 rank 请求定位状态路径。它不替代业务数据，不作为吞吐比较；暂不新跑 AISBench、V7 或六臂。完整业务 TTFT / TPOT / E2E / Output Token Throughput 仍取自 AISBench。
 
 **A0 按模型/部署/数据集固定复用，不因 KVCompass 代码迭代重新测试。** 9B 30% 为 `hit30_A0_t03`、80% 为 `hit80_A0_t01`；27B W8A8 DP4×TP2 为 `hit30_27b_A0_t01` / `hit80_27b_A0_t01`。这些 A0 为带观测的原生调度，不称为无插件纯净基线；其余组沿用既有产物。改变 backend/拓扑后再为新条件建立一次基线。
 
@@ -35,6 +35,7 @@
 23. [预留生命周期与 27B 迁移](docs/23_completion_reservation_and_27b.md)：V5 审核、V6 单因素、DP/TP 可配置部署、新模型 layout/校准和性能/精度验收。
 24. [27B 的缓存兑现与压力](docs/24_hybrid_cache_pressure.md)：六臂审核、混合缓存解释纠正、V7、实际 lookup 诊断与容量方案的独立验证。
 25. [语义 checkpoint 兼容修复](docs/25_semantic_checkpoint_repair.md)：0.10 诊断审核、失效 env 读取链、运行时桥接/源码补丁和一次 80% 验证。
+26. [checkpoint 因果诊断](docs/26_checkpoint_causality.md)：严格同 epoch 关联、额外 checkpoint 的含义、分叉学习、发布/撤销和最小功能验证。
 
 ## 核心选择
 
@@ -73,11 +74,11 @@ flowchart LR
 | `tests/` | 逻辑、代理、真实上游消息格式和 ZMQ 发布器协议测试 |
 | `evidence/` | 论文全文提取、固定 v0.30.0 上游接口源码及 SHA256 清单 |
 
-本地 **436 项 CPU 测试通过**，包含真实 hybrid/Mamba 继承调用、分块 prefill、共享 junction、整块 prompt 的 replay 边界、临时 checkpoint、依赖漂移拒绝及静态预检查回归。新报告与私有机器配置在本地保存，不提交；既有 `results/` 与交付 manifest 属于历史交付，本轮以 Git 提交和 pytest 结果为准。新修复/V7 的 NPU 收益待测。
+本地 **458 项 CPU 测试通过**，新增跨进程/重复/迟到样本隔离、原调用不变的 checkpoint 观测、真实分叉 admission/finder、无额外 checkpoint 的 chunk 止点、完整 SSE/usage/派发对账、权重与 recurrent state dtype 分别采集。新报告与私有机器配置在本地保存，不提交；既有 `results/` 与交付 manifest 属于历史交付，本轮以 Git 提交和 pytest 结果为准。新诊断未在开发机运行 NPU。
 
 ## 最短执行路径
 
-当前业务收益迭代请直接使用 [docs/25](docs/25_semantic_checkpoint_repair.md)。以下是从零开始的历史完整路径。
+当前迭代请直接使用 [docs/26](docs/26_checkpoint_causality.md)。以下是从零开始的历史完整路径。
 
 以下命令在 **910B Linux 服务器的现有 vLLM Python 环境**执行，工作目录是本项目目录。不要用本地 Windows Python 启动 NPU 推理。
 

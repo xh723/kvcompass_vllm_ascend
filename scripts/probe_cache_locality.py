@@ -37,6 +37,7 @@ def complete(client, args, tokens, rank, name, records):
                 "prompt": tokens,
                 "max_tokens": args.output_tokens,
                 "temperature": 0,
+                **({"ignore_eos": True} if getattr(args, "ignore_eos", False) else {}),
                 "stream": True,
                 "stream_options": {"include_usage": True},
                 "request_id": row["client_request_id"],

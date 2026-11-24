@@ -94,14 +94,22 @@ def test_group_trace_preserves_native_reconciliation_and_calls_each_original_fin
     audit = script("audit_cache_pressure")
     dispatch = dict(
         type="dispatch",
+        pid=7,
+        prompt_tokens=request.num_prompt_tokens,
         request_id="r",
         dispatch_rank=2,
-        monotonic_ns=rows[0]["monotonic_ns"] - 1000,
+        monotonic_ns=rows[0]["start_monotonic_ns"] - 1000,
         decision={"matches": [0, 0, 40320, 0]},
     )
     text = "KVCOMPASS_CACHE_LOOKUP " + json.dumps(rows[0])
+    finish = dict(
+        type="finish", request_id="r", pid=7, engine_index=2, monotonic_ns=rows[0]["monotonic_ns"] + 1000
+    )
     result = audit.lookup_assessment(
-        text, [dispatch], {0: "full_attention", 1: "mamba", 2: "mamba", 3: "mamba"}
+        text,
+        [dispatch, finish],
+        {0: "full_attention", 1: "mamba", 2: "mamba", 3: "mamba"},
+        {2: {"pid": rows[0]["pid"]}},
     )
     assert result["group_divergence_requests"] == result["full_positive_checkpoint_zero_requests"] == 1
     assert result["group_finder_calls"]["rank2:groups1,2,3"]["hit_tokens"]["max"] == 0

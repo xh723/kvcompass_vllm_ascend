@@ -38,14 +38,14 @@ case "${KVCOMPASS_HYBRID_RETENTION:-observe}" in
     observe|semantic) ;;
     *) echo "KVCOMPASS_HYBRID_RETENTION must be observe or semantic" >&2; exit 1 ;;
 esac
-for trace_flag in "${KVCOMPASS_TRACE_CACHE_LOOKUPS:-0}" "${KVCOMPASS_TRACE_CACHE_GROUPS:-0}"; do
+for trace_flag in "${KVCOMPASS_TRACE_CACHE_LOOKUPS:-0}" "${KVCOMPASS_TRACE_CACHE_GROUPS:-0}" "${KVCOMPASS_TRACE_CHECKPOINTS:-0}"; do
     [[ "$trace_flag" == 0 || "$trace_flag" == 1 ]] || { echo "Cache trace flags must be 0 or 1" >&2; exit 1; }
 done
 if [[ "${KVCOMPASS_TRACE_CACHE_GROUPS:-0}" == 1 && "${KVCOMPASS_TRACE_CACHE_LOOKUPS:-0}" != 1 ]]; then
     echo "Group tracing requires KVCOMPASS_TRACE_CACHE_LOOKUPS=1" >&2
     exit 1
 fi
-if [[ "$KVCOMPASS_OBSERVE_EVENTS" == 0 && ( "${KVCOMPASS_HYBRID_RETENTION:-observe}" == semantic || "${KVCOMPASS_TRACE_CACHE_LOOKUPS:-0}" == 1 ) ]]; then
+if [[ "$KVCOMPASS_OBSERVE_EVENTS" == 0 && ( "${KVCOMPASS_HYBRID_RETENTION:-observe}" == semantic || "${KVCOMPASS_TRACE_CACHE_LOOKUPS:-0}" == 1 || "${KVCOMPASS_TRACE_CHECKPOINTS:-0}" == 1 ) ]]; then
     echo "Retention bridge/cache tracing requires the inspection scheduler (KVCOMPASS_OBSERVE_EVENTS=1)" >&2
     exit 1
 fi

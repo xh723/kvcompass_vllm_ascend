@@ -45,7 +45,9 @@ def _group_observers(coordinator, capture):
     coordinator.attention_groups = replacement
 
 
-def install_cache_lookup_observer(manager, rank, emit, *, capacity=4096, group_trace=False):
+def install_cache_lookup_observer(
+    manager, rank, emit, *, capacity=4096, group_trace=False, engine_epoch=None
+):
     if getattr(manager, "_kvcompass_lookup_observer", False):
         return
     original = manager.get_computed_blocks
@@ -80,8 +82,10 @@ def install_cache_lookup_observer(manager, rank, emit, *, capacity=4096, group_t
                         request_id=identity,
                         rank=rank,
                         pid=os.getpid(),
+                        engine_epoch=engine_epoch,
                         time=time.time(),
                         monotonic_ns=end,
+                        start_monotonic_ns=start,
                         lookup_us=(end - start) / 1000,
                         prompt_tokens=request.num_prompt_tokens,
                         num_computed_tokens=request.num_computed_tokens,

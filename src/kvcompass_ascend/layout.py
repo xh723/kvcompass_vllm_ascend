@@ -43,6 +43,11 @@ def parse_layouts(text: str, workers: int) -> dict[int, dict]:
         if type(rank) is not int or rank not in range(workers):
             raise ValueError("layout rank outside configured DP workers")
         value = {**value, "reported_rank": value["rank"], "rank": rank}
+        if rank in layouts and (value.get("pid"), value.get("engine_epoch")) != (
+            layouts[rank].get("pid"),
+            layouts[rank].get("engine_epoch"),
+        ):
+            raise ValueError("multiple EngineCore epochs in one layout log; select one backend run")
         layouts[rank] = value
     if set(layouts) != set(range(workers)):
         raise ValueError("need KVCOMPASS_LAYOUT from every DP rank")

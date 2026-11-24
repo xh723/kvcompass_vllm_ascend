@@ -7,12 +7,15 @@ This module is imported only by the vLLM engine, never by the CPU router.
 import json
 import multiprocessing
 import os
+import time
+import uuid
 
 from vllm.logger import init_logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.kv_cache_interface import get_kv_cache_spec_kind
 
 from .cache_lookup_observer import install_cache_lookup_observer
+from .checkpoint_observer import install_checkpoint_observer
 from .engine_events import install_pool_event_adapter
 from .hybrid_retention import configure_retention
 from .layout import capacity_profile, resolve_dp_rank
@@ -43,6 +46,8 @@ class InspectAsyncScheduler(AsyncScheduler):
         process_name = multiprocessing.current_process().name
         rank, rank_source = resolve_dp_rank(self.parallel_config, process_name)
         record = {
+            "engine_epoch": uuid.uuid4().hex,
+            "engine_started_monotonic_ns": time.monotonic_ns(),
             "rank": rank,
             "rank_source": rank_source,
             "configured_rank": self.parallel_config.data_parallel_rank,
@@ -55,6 +60,20 @@ class InspectAsyncScheduler(AsyncScheduler):
             "mamba_fine_grained_prefix_cache": getattr(self, "mamba_fine_grained_prefix_cache", None),
             "cache_lookup_trace": os.environ.get("KVCOMPASS_TRACE_CACHE_LOOKUPS", "0") == "1",
             "cache_group_trace": os.environ.get("KVCOMPASS_TRACE_CACHE_GROUPS", "0") == "1",
+            "checkpoint_trace": os.environ.get("KVCOMPASS_TRACE_CHECKPOINTS", "0") == "1",
+            "cache_geometry": {
+                "hash_block_size": self.kv_cache_manager.block_pool.hash_block_size,
+                "scheduler_block_size": self.kv_cache_manager.coordinator.scheduler_block_size,
+                "hit_alignment_tokens": getattr(
+                    self.kv_cache_manager.coordinator, "_cache_hit_alignment_tokens", None
+                ),
+                "max_num_batched_tokens": self.scheduler_config.max_num_batched_tokens,
+                "manager_classes": [
+                    type(m).__name__ for m in self.kv_cache_manager.coordinator.single_type_managers
+                ],
+                "internal_prefill_checkpoint_scope": "Extra checkpoints inside a chunk; "
+                "zero does not disable chunk-end Mamba states",
+            },
         }
         record["checkpoint_retention"] = configure_retention(
             self, groups, os.environ.get("KVCOMPASS_HYBRID_RETENTION", "observe")
@@ -68,6 +87,15 @@ class InspectAsyncScheduler(AsyncScheduler):
         checkpoint_groups = [group["group_idx"] for group in groups if group["kind"] == "mamba"]
         for pool in pools:
             install_pool_event_adapter(pool, checkpoint_groups)
+        if record["checkpoint_trace"]:
+            trace_logger = init_logger("vllm.kvcompass_ascend.checkpoint")
+            install_checkpoint_observer(
+                self,
+                rank,
+                record["engine_epoch"],
+                groups,
+                lambda detail: trace_logger.info("KVCOMPASS_CHECKPOINT_TRACE %s", json.dumps(detail)),
+            )
         if os.environ.get("KVCOMPASS_TRACE_CACHE_LOOKUPS", "0") == "1":
             logger = init_logger("vllm.kvcompass_ascend.cache_lookup")
             install_cache_lookup_observer(
@@ -75,5 +103,6 @@ class InspectAsyncScheduler(AsyncScheduler):
                 rank,
                 lambda detail: logger.info("KVCOMPASS_CACHE_LOOKUP %s", json.dumps(detail)),
                 group_trace=record["cache_group_trace"],
+                engine_epoch=record["engine_epoch"],
             )
         init_logger("vllm.kvcompass_ascend.diagnostics").info("KVCOMPASS_LAYOUT %s", json.dumps(record))
