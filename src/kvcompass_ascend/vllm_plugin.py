@@ -164,6 +164,8 @@ def register():
                 disable_file=os.environ.get("KVCOMPASS_ACTIVE_DISABLE_FILE", "logs/active.disable"),
                 passthrough=passthrough == "1",
                 prefix_audit_alignment=int(os.environ.get("KVCOMPASS_PREFIX_AUDIT_ALIGNMENT", "0")),
+                prefix_learning_mode=os.environ.get("KVCOMPASS_PREFIX_LEARNING", "off"),
+                prefix_learning_alignment=int(os.environ.get("KVCOMPASS_PREFIX_LEARNING_ALIGNMENT", "0")),
             )
             state.start()
             return state

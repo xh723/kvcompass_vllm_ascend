@@ -2,9 +2,9 @@
 
 本目录包含论文与源码解读、面向昇腾 910B4 单机 8 卡的发现与路由实现。Qwen3.5-9B / DP4×TP2 已有业务收益；Qwen3.8-27B-W8A8 改为 DP2×TP4 后，80% 数据集 V5 对同条件 native 的单轮输出吞吐 +145.1%，50%/30% 未取得净收益。BF16 DP2×TP4 已有两次 80% 配对，均无路由收益，当前命中与驻留不足。后端仍为 vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
-**当前版本 0.15.0。** V8 防退化未通过；暂不继续调准入参数。新增完整 active 生命周期但强制零改派的 passthrough 控制、可选真实渲染 token 前缀签名、observer/flush/loop lag 计时和抢占计数时序，区分文本机会、状态驻留与执行开销。支持显式缩池对照；非终止输出帧不再重复复制在途向量。80% V5 和默认配置指纹保留，不改权重、算子或安装文件。
+**当前版本 0.16.0。** 缩池实机已证实容量减少足以破坏W8A8缓存闭环；hit50约50%文本重叠，不能再归因于缺少文本共享。新增默认关闭的前缀学习亲和：仅在真实joint缓存全空、已观察到前驱首token且不劣于原生负载/压力时尝试同实例执行，不等待、不虚报命中。补齐API派发/首token/finish/实际lookup时间审计，并提供BF16裁图启动与实际池预算。原80% V5及配置指纹保留，不改权重、算子或安装文件。
 
-**正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [容量与执行对照](docs/29_capacity_and_execution_controls.md)：旧 V8 算术审核、一次 hit50 原生派发/前缀诊断、一次 W8A8 hit80 仅缩池至 846 块的对照。lookup trace=1、group/checkpoint trace=0；不再跑普通 BF16 配对或扫描 β/λ。完整业务 TTFT / TPOT / E2E / Output Token Throughput 仍取自 AISBench。
+**正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [前缀学习与内存恢复](docs/30_prefix_learning_and_bf16_budget.md)：只读筛查旧hit50，资格满足后先五请求功能验证，再决定一次新hit50候选；BF16仅裁图启动读实际池。0.15两诊断和固定原生基线不重跑，不扫β/λ。lookup trace=1、group/checkpoint trace=0；完整性能指标仍取自AISBench。
 
 **A0 按模型/部署/数据集固定复用，不因 KVCompass 代码迭代重新测试。** 9B 30% 为 `hit30_A0_t03`、80% 为 `hit80_A0_t01`；27B W8A8 DP4×TP2 为 `hit30_27b_A0_t01` / `hit80_27b_A0_t01`；W8A8 DP2×TP4 复用 `outputs/hit{80,50,30}_27b_dp2tp4_native_t01/`；BF16 DP2×TP4 为 `outputs/hit80_27b_bf16_dp2tp4_native_t02/`。这些 A0 为带观测的原生调度；诊断控制不冒充新的纯净 A0。
 
@@ -39,6 +39,7 @@
 27. [有界复用优先替换](docs/27_bounded_reuse_priority.md)：实际命中提升、所有 free 块可分配、抗冷填充 gate、after-fill 目标审计与收益分离。
 28. [DP2 收益与原生相对准入](docs/28_dp2_benefit_and_native_gain.md)：W8A8 高复用收益、50% 机会/声明审查、默认关闭的 V8 和 BF16 最小业务配对。
 29. [容量与执行控制](docs/29_capacity_and_execution_controls.md)：V8 失败审核、真实 token 前缀、完整 active 零改派、抢占时序与 W8A8 缩池对照。
+30. [前缀学习与 BF16 内存恢复](docs/30_prefix_learning_and_bf16_budget.md)：阶段口径纠正、不冒充缓存的同实例学习候选、真实功能探针与裁图预算。
 
 ## 核心选择
 
@@ -77,11 +78,11 @@ flowchart LR
 | `tests/` | 逻辑、代理、真实上游消息格式和 ZMQ 发布器协议测试 |
 | `evidence/` | 论文全文提取、固定 v0.30.0 上游接口源码及 SHA256 清单 |
 
-本地 **518 项 CPU 测试通过**，新增零改派与固定原生状态逐步一致、输出生命周期优化、前缀到达/完成顺序、准入算术及容量控制审计回归。新报告与私有机器配置在本地保存，不提交；既有 `results/` 与交付 manifest 属于历史交付，本轮以 Git 提交和 pytest 结果为准。候选未在开发机运行 NPU。
+本地 **542 项 CPU 测试通过**，新增前缀线索/真实缓存分离、四项压力守卫、原生生命周期、首token与lookup时序、实际内存预算和功能探针判定回归。新报告与私有机器配置在本地保存，不提交；既有 `results/` 与交付 manifest 属于历史交付，本轮以 Git 提交和 pytest 结果为准。候选未在开发机运行 NPU。
 
 ## 最短执行路径
 
-当前迭代请直接使用 [docs/29](docs/29_capacity_and_execution_controls.md)。以下是从零开始的历史完整路径。
+当前迭代请直接使用 [docs/30](docs/30_prefix_learning_and_bf16_budget.md)。以下是从零开始的历史完整路径。
 
 以下命令在 **910B Linux 服务器的现有 vLLM Python 环境**执行，工作目录是本项目目录。不要用本地 Windows Python 启动 NPU 推理。
 

@@ -71,6 +71,9 @@ def correlate(records, journal, pid):
                 seen[rid] += 1
                 decision = event.get("decision") or {}
                 row.update(
+                    engine_request_id=event["request_id"],
+                    prefix_learning=event.get("prefix_learning"),
+                    native_lb=event.get("load_snapshot", {}).get("native_lb"),
                     dp_rank=event["dispatch_rank"],
                     routing_mode=event.get("routing_mode"),
                     fallback_reason=event.get("fallback_reason"),

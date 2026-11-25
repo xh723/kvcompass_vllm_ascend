@@ -17,6 +17,12 @@ ADMISSION_REASONS = (
     "native_pressure_unavailable",
     "no_native_latency_advantage",
     "native_gain_unavailable",
+    "prefix_learning_no_ready_shared_peer",
+    "prefix_learning_native_pressure_preferred",
+    "prefix_learning_native_already_colocated",
+    "prefix_learning_eligible",
+    "prefix_learning_prefix_unavailable",
+    "prefix_learning_native_preview_unavailable",
 )
 
 
@@ -129,6 +135,17 @@ def analyze_inprocess(rows):
         "reservation_lifecycle": reservation_lifecycle(rows),
         "native_choice": native_choice_profile(dispatches),
         "admission_outcomes": admission_outcomes(dispatches, finished),
+        "prefix_learning": {
+            "evaluated": sum(r.get("prefix_learning") is not None for r in dispatches),
+            "reasons": dict(
+                Counter(r["prefix_learning"]["reason"] for r in dispatches if r.get("prefix_learning"))
+            ),
+            "hint_overrides": sum(
+                r.get("override_rank") is not None
+                and (r.get("prefix_learning") or {}).get("reason") == "eligible"
+                for r in dispatches
+            ),
+        },
         "admission": {
             "evaluated": sum(r.get("admission") is not None for r in dispatches),
             "fallback_reasons": dict(

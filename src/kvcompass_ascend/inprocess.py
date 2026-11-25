@@ -26,6 +26,7 @@ from .events import Discovery, EventSubscriber
 from .index import make_index
 from .native_build import save_progress
 from .policy import RouterPolicy
+from .prefix_learning import PrefixLearning
 from .prefix_opportunity import sketch
 from .runtime_probe import RuntimeTimings
 
@@ -69,6 +70,8 @@ class InProcessRuntime:
         disable_file=None,
         passthrough=False,
         prefix_audit_alignment=0,
+        prefix_learning_mode="off",
+        prefix_learning_alignment=0,
     ):
         cfg.validate()
         if cfg.cpu_enabled or cfg.migration_enabled:
@@ -91,12 +94,41 @@ class InProcessRuntime:
             raise ValueError("affinity admission requires in-process active mode")
         if cfg.prefill_reservation_release == "completion" and mode != "active":
             raise ValueError("completion reservation requires in-process active mode")
+        if prefix_learning_mode not in ("off", "observe", "active"):
+            raise ValueError("prefix learning accepts off/observe/active")
+        if prefix_learning_mode != "off" and not (
+            mode == "active"
+            and cfg.workers >= 2
+            and not passthrough
+            and prefix_audit_alignment == 0
+            and cfg.policy == "kvcompass"
+            and cfg.load_model == "legacy"
+            and cfg.phase_load_model is None
+            and len(set(cfg.beta_ms_per_token)) == 1
+            and cfg.index_backend == "exact"
+            and cfg.affinity_enabled
+            and not cfg.affinity_admission_enabled
+            and cfg.prefill_reservation_release == "first_token"
+            and "checkpoint" in cfg.group_modes.values()
+            and type(prefix_learning_alignment) is int
+            and prefix_learning_alignment > 0
+        ):
+            raise ValueError("prefix learning requires active legacy exact hybrid V5 and explicit alignment")
+        if prefix_learning_mode == "off" and prefix_learning_alignment != 0:
+            raise ValueError("prefix learning alignment requires observe/active mode")
         validate_options(budget_ms, max_prompt_tokens, max_query_cuts)
         self.mode = mode
         self.passthrough = passthrough
         self.prefix_audit_alignment = prefix_audit_alignment
         self.timings = RuntimeTimings()
         self.preemption_counts = None
+        self.preemption_scrape_start_ns = None
+        self.prefix_learning_mode = prefix_learning_mode
+        self.prefix_learning = (
+            PrefixLearning(cfg.workers, prefix_learning_alignment, ttl_s=cfg.metadata_ttl_s)
+            if prefix_learning_mode != "off"
+            else None
+        )
         self.budget_ms, self.max_prompt_tokens, self.max_query_cuts = (
             budget_ms,
             max_prompt_tokens,
@@ -130,6 +162,8 @@ class InProcessRuntime:
             audit=audit,
             passthrough=passthrough,
             prefix_audit_alignment=prefix_audit_alignment,
+            prefix_learning_mode=prefix_learning_mode,
+            prefix_learning_alignment=prefix_learning_alignment,
         )
 
     def emit(self, kind, **fields):
@@ -166,24 +200,33 @@ class InProcessRuntime:
         async with httpx.AsyncClient(base_url=self.cfg.upstream, trust_env=False, timeout=2) as client:
             while True:
                 try:
+                    scrape_start_ns = time.monotonic_ns()
                     response = await client.get("/metrics")
                     response.raise_for_status()
                     self.policy.update_metrics(response.text)
-                    self.observe_preemptions()
+                    self.observe_preemptions(scrape_start_ns)
                 except (httpx.HTTPError, ValueError, KeyError) as exc:
                     self.policy.metrics_error = type(exc).__name__ + ": " + str(exc)
                 wake = time.monotonic() + self.cfg.metrics_period_s
                 await asyncio.sleep(self.cfg.metrics_period_s)
                 self.timings.record("metrics_loop_wakeup_lag", max(0, time.monotonic() - wake) * 1e6)
 
-    def observe_preemptions(self):
+    def observe_preemptions(self, scrape_start_ns=None):
         tracker = self.policy.cache_pressure
         if "preemptions" in tracker.errors or "preemptions" not in tracker.states:
             return
         latest = list(tracker.states["preemptions"]["latest"])
         if latest != self.preemption_counts:
-            self.emit("preemption_sample", previous=self.preemption_counts, counts=latest)
+            self.emit(
+                "preemption_sample",
+                previous=self.preemption_counts,
+                counts=latest,
+                previous_scrape_start_ns=self.preemption_scrape_start_ns,
+            )
             self.preemption_counts = latest
+        self.preemption_scrape_start_ns = (
+            scrape_start_ns if scrape_start_ns is not None else time.monotonic_ns()
+        )
 
     async def _maintenance(self):
         while True:
@@ -221,9 +264,12 @@ class InProcessRuntime:
         bypass = supported_request(request)
         text_eligible = supported_request(request, ignore_explicit=True) is None
         prefix_sketch = None
-        if text_eligible and self.prefix_audit_alignment:
+        alignment = self.prefix_audit_alignment or (
+            self.prefix_learning.alignment if self.prefix_learning else 0
+        )
+        if text_eligible and alignment:
             sketch_started = time.perf_counter_ns()
-            prefix_sketch = sketch(request.prompt_token_ids, self.cfg.namespace, self.prefix_audit_alignment)
+            prefix_sketch = sketch(request.prompt_token_ids, self.cfg.namespace, alignment)
             self.timings.record("prefix_sketch", (time.perf_counter_ns() - sketch_started) / 1000)
         if self.mode == "active":
             self.policy.native_inflight = [max(0, client.engine_inflight[e]) for e in client.core_engines]
@@ -235,6 +281,8 @@ class InProcessRuntime:
         decision = None
         admission = None
         native_view = None
+        learning = None
+        learning_override = None
         gate = active_guard(self, client, request, bypass) if self.mode == "active" else bypass
         if gate is None:
             if self.mode == "active":
@@ -253,13 +301,20 @@ class InProcessRuntime:
                     gate, admission = affinity_admission(
                         self.policy, decision, native_view, len(request.prompt_token_ids)
                     )
+                    if self.prefix_learning and not any(decision.matches):
+                        learning = self.prefix_learning.recommend(
+                            prefix_sketch, native_view, time.monotonic()
+                        )
+                        gate = "prefix_learning_" + learning["reason"]
+                        if learning["reason"] == "eligible" and self.prefix_learning_mode == "active":
+                            learning_override, gate = learning["candidate_rank"], None
         elapsed = measured_us(start)
         override = None
         if self.mode == "active" and gate is None:
             if elapsed > self.budget_ms * 1000:
                 gate = "time_budget"
             else:
-                override = decision.rank
+                override = learning_override if learning_override is not None else decision.rank
         candidate_override = override
         if self.passthrough and override is not None:
             override, gate = None, "passthrough"
@@ -274,6 +329,7 @@ class InProcessRuntime:
             "override_rank": override,
             "candidate_override_rank": candidate_override,
             "prefix_sketch": prefix_sketch,
+            "prefix_learning": learning,
             "decision": decision,
             "admission": admission,
             "shadow_us": elapsed,
@@ -344,6 +400,7 @@ class InProcessRuntime:
             override_rank=record["override_rank"],
             candidate_override_rank=record["candidate_override_rank"],
             prefix_sketch=record["prefix_sketch"],
+            prefix_learning=record["prefix_learning"],
             request_rank_restored=request.data_parallel_rank == record["explicit_rank"],
             dispatch_rank=rank,
             recommended_rank=decision.rank if decision else None,
@@ -359,6 +416,8 @@ class InProcessRuntime:
             self.counters["tracking_overflow_or_duplicate"] += 1
             return
         self.pending[request.request_id] = record
+        if self.prefix_learning and record["text_eligible"]:
+            self.prefix_learning.note(request.request_id, rank, record["prefix_sketch"], time.monotonic())
         if self.mode == "active" and record["text_eligible"]:
             # Fallbacks use cold work when no safe decision exists; explicit text also counts.
             estimate = self.phases.reserve(
@@ -394,6 +453,8 @@ class InProcessRuntime:
                         record[target] = value
             if output.new_token_ids and not record["first_token_seen"]:
                 record["first_token_seen"] = True
+                if self.prefix_learning:
+                    self.prefix_learning.first_token(output.request_id, time.monotonic())
                 phase = self.phases.first_token(output.request_id)
                 if phase:
                     counter = (
@@ -490,6 +551,9 @@ class InProcessRuntime:
             "active_options": {
                 "passthrough": self.passthrough,
                 "prefix_audit_alignment": self.prefix_audit_alignment,
+                "prefix_learning_mode": self.prefix_learning_mode,
+                "prefix_learning_alignment": self.prefix_learning.alignment if self.prefix_learning else 0,
+                "prefix_learning_entries": len(self.prefix_learning.entries) if self.prefix_learning else 0,
                 "budget_ms": self.budget_ms,
                 "max_prompt_tokens": self.max_prompt_tokens,
                 "max_query_cuts": self.max_query_cuts,
@@ -544,6 +608,8 @@ class InProcessRuntime:
         self.flush()
 
     def release(self, request_id, reason):
+        if self.prefix_learning:
+            self.prefix_learning.remove(request_id)
         entry = self.phases.release(request_id)
         if entry is not None:
             self.counters["reservation_released"] += 1

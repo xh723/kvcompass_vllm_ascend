@@ -27,6 +27,20 @@ if ! [[ "${KVCOMPASS_PREFIX_AUDIT_ALIGNMENT:-0}" =~ ^(0|[1-9][0-9]*)$ ]] ||
     echo "KVCOMPASS_PREFIX_AUDIT_ALIGNMENT must be nonnegative; nonzero requires active passthrough" >&2
     exit 1
 fi
+case "${KVCOMPASS_PREFIX_LEARNING:-off}" in
+    off) [[ "${KVCOMPASS_PREFIX_LEARNING_ALIGNMENT:-0}" == 0 ]] || {
+        echo "Prefix learning alignment requires observe/active mode" >&2; exit 1;
+    } ;;
+    observe|active)
+        [[ "${KVCOMPASS_INPROCESS_MODE:-off}" == active &&
+           "${KVCOMPASS_ACTIVE_PASSTHROUGH:-0}" == 0 &&
+           "${KVCOMPASS_PREFIX_AUDIT_ALIGNMENT:-0}" == 0 &&
+           "${KVCOMPASS_PREFIX_LEARNING_ALIGNMENT:-0}" =~ ^[1-9][0-9]*$ ]] || {
+            echo "Prefix learning requires active mode, passthrough/audit off and positive alignment" >&2
+            exit 1
+        } ;;
+    *) echo "KVCOMPASS_PREFIX_LEARNING must be off/observe/active" >&2; exit 1 ;;
+esac
 if ! [[ "$DP_SIZE" =~ ^[1-9][0-9]*$ && "$TP_SIZE" =~ ^[1-9][0-9]*$ && "$DEVICE_IDS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
     echo "DP_SIZE/TP_SIZE must be positive integers; DEVICE_IDS must be comma-separated integers" >&2
     exit 1

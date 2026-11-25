@@ -71,7 +71,8 @@ def assess(cfg, rows, status, require_passthrough=False):
             for rank, (before, after) in enumerate(zip(previous["counts"], row["counts"])):
                 if after == before:
                     continue
-                lo, hi = previous["monotonic_ns"], row["monotonic_ns"]
+                lo = row.get("previous_scrape_start_ns") or previous["monotonic_ns"]
+                hi = row["monotonic_ns"]
                 timeline.append(
                     dict(
                         rank=rank,
@@ -79,6 +80,9 @@ def assess(cfg, rows, status, require_passthrough=False):
                         interval_end_ns=hi,
                         delta=after - before if after >= before else None,
                         counter_reset=after < before,
+                        lower_bound_source="previous_scrape_start"
+                        if row.get("previous_scrape_start_ns")
+                        else "legacy_last_counter_change_record",
                         overrides_before_interval=sum(r["monotonic_ns"] <= lo for r in overrides),
                         overrides_inside_interval=sum(lo < r["monotonic_ns"] <= hi for r in overrides),
                     )

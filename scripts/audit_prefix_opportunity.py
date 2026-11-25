@@ -5,8 +5,10 @@ import json
 from collections import Counter
 from pathlib import Path
 
+from kvcompass_ascend.prefix_timing import augment
 
-def assess(cfg, rows):
+
+def assess(cfg, rows, backend_text=None):
     starts = [r for r in rows if r.get("type") == "start"]
     if len(starts) != 1 or len({r.get("pid") for r in rows}) != 1:
         raise ValueError("select one API epoch")
@@ -32,7 +34,7 @@ def assess(cfg, rows):
             continue
         if value.get("scheme") != "namespace-sha256-u32le-cumulative-v1":
             raise ValueError("unsupported prefix signature")
-        alignment = starts[0].get("prefix_audit_alignment")
+        alignment = starts[0].get("prefix_audit_alignment") or starts[0].get("prefix_learning_alignment")
         if type(alignment) is not int or alignment <= 0 or value.get("alignment") != alignment:
             raise ValueError("prefix alignment differs within epoch")
         prefixes = [tuple(p) for p in value["prefixes"]]
@@ -65,7 +67,7 @@ def assess(cfg, rows):
             finish, rank = fs[0], row["dispatch_rank"]
             if finish.get("engine_index") == rank and finish["monotonic_ns"] >= ns:
                 pending.append((finish["monotonic_ns"], rank, prefixes))
-    return dict(
+    report = dict(
         dispatches=len(dispatches),
         observed=len(samples),
         unavailable=missing,
@@ -88,6 +90,7 @@ def assess(cfg, rows):
         "Neither history evicts: this measures potential text overlap, not live cache or materialized Mamba "
         "checkpoints, and cannot predict a routing speedup. Unavailable samples are not cold requests.",
     )
+    return augment(report, cfg, rows, backend_text)
 
 
 if __name__ == "__main__":
@@ -96,9 +99,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("config", "journal", "output"):
         parser.add_argument("--" + flag, required=True)
+    parser.add_argument("--backend-log", help="same epoch layout and actual cache lookup traces")
     args = parser.parse_args()
     rows = [json.loads(r) for r in Path(args.journal).read_text(encoding="utf-8").splitlines() if r.strip()]
-    report = assess(Config.load(args.config), rows)
+    report = assess(
+        Config.load(args.config),
+        rows,
+        Path(args.backend_log).read_text(encoding="utf-8") if args.backend_log else None,
+    )
     target = Path(args.output)
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("x", encoding="utf-8") as stream:
