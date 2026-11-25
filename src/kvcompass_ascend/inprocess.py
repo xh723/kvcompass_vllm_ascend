@@ -26,6 +26,8 @@ from .events import Discovery, EventSubscriber
 from .index import make_index
 from .native_build import save_progress
 from .policy import RouterPolicy
+from .prefix_opportunity import sketch
+from .runtime_probe import RuntimeTimings
 
 LOG = logging.getLogger(__name__)
 
@@ -65,6 +67,8 @@ class InProcessRuntime:
         max_prompt_tokens=262144,
         max_query_cuts=DEFAULT_MAX_QUERY_CUTS,
         disable_file=None,
+        passthrough=False,
+        prefix_audit_alignment=0,
     ):
         cfg.validate()
         if cfg.cpu_enabled or cfg.migration_enabled:
@@ -73,6 +77,14 @@ class InProcessRuntime:
             raise ValueError("use off/shadow for the native baseline; active requires a selection policy")
         if mode not in ("shadow", "active"):
             raise ValueError("runtime mode must be shadow or active")
+        if type(passthrough) is not bool or (passthrough and mode != "active"):
+            raise ValueError("passthrough must be boolean and requires active lifecycle")
+        if (
+            type(prefix_audit_alignment) is not int
+            or prefix_audit_alignment < 0
+            or (prefix_audit_alignment and not passthrough)
+        ):
+            raise ValueError("prefix audit requires nonnegative integer alignment and passthrough")
         if cfg.load_model == "calibrated_phase" and mode != "active":
             raise ValueError("calibrated phase model requires in-process active lifecycle tracking")
         if cfg.affinity_admission_enabled and mode != "active":
@@ -81,6 +93,10 @@ class InProcessRuntime:
             raise ValueError("completion reservation requires in-process active mode")
         validate_options(budget_ms, max_prompt_tokens, max_query_cuts)
         self.mode = mode
+        self.passthrough = passthrough
+        self.prefix_audit_alignment = prefix_audit_alignment
+        self.timings = RuntimeTimings()
+        self.preemption_counts = None
         self.budget_ms, self.max_prompt_tokens, self.max_query_cuts = (
             budget_ms,
             max_prompt_tokens,
@@ -108,7 +124,13 @@ class InProcessRuntime:
         self.native_pending = 0
         self.native_engine_inflight = []
         self.closed = False
-        self.emit("start", config_sha256=cfg.fingerprint(), audit=audit)
+        self.emit(
+            "start",
+            config_sha256=cfg.fingerprint(),
+            audit=audit,
+            passthrough=passthrough,
+            prefix_audit_alignment=prefix_audit_alignment,
+        )
 
     def emit(self, kind, **fields):
         if len(self.rows) >= self.journal_capacity:
@@ -147,9 +169,21 @@ class InProcessRuntime:
                     response = await client.get("/metrics")
                     response.raise_for_status()
                     self.policy.update_metrics(response.text)
+                    self.observe_preemptions()
                 except (httpx.HTTPError, ValueError, KeyError) as exc:
                     self.policy.metrics_error = type(exc).__name__ + ": " + str(exc)
+                wake = time.monotonic() + self.cfg.metrics_period_s
                 await asyncio.sleep(self.cfg.metrics_period_s)
+                self.timings.record("metrics_loop_wakeup_lag", max(0, time.monotonic() - wake) * 1e6)
+
+    def observe_preemptions(self):
+        tracker = self.policy.cache_pressure
+        if "preemptions" in tracker.errors or "preemptions" not in tracker.states:
+            return
+        latest = list(tracker.states["preemptions"]["latest"])
+        if latest != self.preemption_counts:
+            self.emit("preemption_sample", previous=self.preemption_counts, counts=latest)
+            self.preemption_counts = latest
 
     async def _maintenance(self):
         while True:
@@ -186,6 +220,11 @@ class InProcessRuntime:
         start = time.perf_counter_ns()
         bypass = supported_request(request)
         text_eligible = supported_request(request, ignore_explicit=True) is None
+        prefix_sketch = None
+        if text_eligible and self.prefix_audit_alignment:
+            sketch_started = time.perf_counter_ns()
+            prefix_sketch = sketch(request.prompt_token_ids, self.cfg.namespace, self.prefix_audit_alignment)
+            self.timings.record("prefix_sketch", (time.perf_counter_ns() - sketch_started) / 1000)
         if self.mode == "active":
             self.policy.native_inflight = [max(0, client.engine_inflight[e]) for e in client.core_engines]
             self.policy.phase_load = self.phases.snapshot()
@@ -221,6 +260,9 @@ class InProcessRuntime:
                 gate = "time_budget"
             else:
                 override = decision.rank
+        candidate_override = override
+        if self.passthrough and override is not None:
+            override, gate = None, "passthrough"
         return {
             "request_id": request.request_id,
             "external_request_id": getattr(request, "external_req_id", None),
@@ -230,6 +272,8 @@ class InProcessRuntime:
             "text_eligible": text_eligible,
             "fallback_reason": gate if self.mode == "active" else None,
             "override_rank": override,
+            "candidate_override_rank": candidate_override,
+            "prefix_sketch": prefix_sketch,
             "decision": decision,
             "admission": admission,
             "shadow_us": elapsed,
@@ -298,6 +342,8 @@ class InProcessRuntime:
             routing_mode=routing_mode,
             fallback_reason=record["fallback_reason"],
             override_rank=record["override_rank"],
+            candidate_override_rank=record["candidate_override_rank"],
+            prefix_sketch=record["prefix_sketch"],
             request_rank_restored=request.data_parallel_rank == record["explicit_rank"],
             dispatch_rank=rank,
             recommended_rank=decision.rank if decision else None,
@@ -326,7 +372,9 @@ class InProcessRuntime:
             self.emit("reserve", request_id=request.request_id, **estimate)
 
     def outputs(self, client, outputs):
-        self._native_counts(client)  # Native completion handler has already run.
+        # The pinned native handler changes inflight counts only for finished_requests.
+        if outputs.finished_requests:
+            self._native_counts(client)
         rank = outputs.engine_index
         finished = set(outputs.finished_requests or ())
         for output in outputs.outputs:
@@ -440,6 +488,8 @@ class InProcessRuntime:
             "native_inflight_floor_ms": self.policy.inflight_floor_ms,
             "active_disabled_by_file": self.active_disabled_by_file,
             "active_options": {
+                "passthrough": self.passthrough,
+                "prefix_audit_alignment": self.prefix_audit_alignment,
                 "budget_ms": self.budget_ms,
                 "max_prompt_tokens": self.max_prompt_tokens,
                 "max_query_cuts": self.max_query_cuts,
@@ -468,16 +518,19 @@ class InProcessRuntime:
             "discovery": self.discovery.snapshot(),
             "journal_queued": len(self.rows),
             "last_error": self.last_error,
+            "observer_timings": self.timings.snapshot(),
             "closed": self.closed,
         }
 
     def flush(self):
+        started = time.perf_counter_ns()
         self.journal.parent.mkdir(parents=True, exist_ok=True)
         with self.journal.open("a", encoding="utf-8") as stream:
             while self.rows:
                 stream.write(json.dumps(self.rows[0]) + "\n")
                 self.rows.popleft()
         save_progress(self.status_path, self.snapshot())
+        self.timings.record("flush", (time.perf_counter_ns() - started) / 1000)
 
     def close(self):
         if self.closed:

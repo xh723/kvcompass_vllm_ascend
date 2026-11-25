@@ -1,5 +1,7 @@
 # 0.14.0：保留高复用收益、相对原生准入与 BF16 最小业务验证
 
+后续结果：V8 防退化未通过，BF16 已有两次无收益配对。本页保留实验定义，当前执行 [0.15 因果诊断](29_capacity_and_execution_controls.md)，不再重复普通 BF16 配对或扫 gate 参数。
+
 ## 1. 结果审核与现状
 
 本轮六臂的请求数×512/耗时与吞吐吻合，平均 TTFT+511×平均 TPOT 与平均 E2E 在汇总舍入精度内一致，rank 请求数也分别合计 228/233/190；用户报告全部零失败、计数结清。补充确认六臂均为 0814338、max_model_len=262144、lookup trace=1、group/checkpoint trace=0、semantic retention revision 2、native 替换、各自独立重启。原始产物在服务器，本次是汇总和源码机制审核，开发端未代跑 NPU。不同 epoch 的耗时接近不能单独测出 trace 的净开销。

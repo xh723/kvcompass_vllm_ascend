@@ -11,6 +11,22 @@ MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-128}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.9}"
+if [[ -n "${NUM_GPU_BLOCKS_OVERRIDE:-}" ]] && ! [[ "$NUM_GPU_BLOCKS_OVERRIDE" =~ ^[1-9][0-9]*$ ]]; then
+    echo "NUM_GPU_BLOCKS_OVERRIDE must be a positive integer or unset" >&2
+    exit 1
+fi
+case "${KVCOMPASS_ACTIVE_PASSTHROUGH:-0}" in
+    0) ;;
+    1) [[ "${KVCOMPASS_INPROCESS_MODE:-off}" == active ]] || {
+        echo "KVCOMPASS_ACTIVE_PASSTHROUGH=1 requires active mode" >&2; exit 1;
+    } ;;
+    *) echo "KVCOMPASS_ACTIVE_PASSTHROUGH must be 0 or 1" >&2; exit 1 ;;
+esac
+if ! [[ "${KVCOMPASS_PREFIX_AUDIT_ALIGNMENT:-0}" =~ ^(0|[1-9][0-9]*)$ ]] ||
+   [[ "${KVCOMPASS_PREFIX_AUDIT_ALIGNMENT:-0}" != 0 && "${KVCOMPASS_ACTIVE_PASSTHROUGH:-0}" != 1 ]]; then
+    echo "KVCOMPASS_PREFIX_AUDIT_ALIGNMENT must be nonnegative; nonzero requires active passthrough" >&2
+    exit 1
+fi
 if ! [[ "$DP_SIZE" =~ ^[1-9][0-9]*$ && "$TP_SIZE" =~ ^[1-9][0-9]*$ && "$DEVICE_IDS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
     echo "DP_SIZE/TP_SIZE must be positive integers; DEVICE_IDS must be comma-separated integers" >&2
     exit 1
@@ -95,6 +111,12 @@ cmd=(vllm serve "$MODEL_PATH"
     --enable-prompt-tokens-details
     --generation-config vllm --trust-remote-code --async-scheduling)
 cmd+=("${execution[@]}")
+if [[ -n "${NUM_GPU_BLOCKS_OVERRIDE:-}" ]]; then
+    [[ "$help_text" == *"--num-gpu-blocks-override"* ]] || {
+        echo "Installed vLLM lacks --num-gpu-blocks-override" >&2; exit 1;
+    }
+    cmd+=(--num-gpu-blocks-override "$NUM_GPU_BLOCKS_OVERRIDE")
+fi
 if [[ -n "${QUANTIZATION:-}" ]]; then
     if ! [[ "$help_text" == *"--quantization"* ]]; then
         echo "Installed vLLM lacks --quantization" >&2

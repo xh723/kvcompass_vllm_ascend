@@ -34,11 +34,14 @@ def audit_client(cls):
 
 
 def observe(runtime, method, *args):
+    started = time.perf_counter_ns()
     try:
         return getattr(runtime, method)(*args)
     except Exception as exc:
         runtime.error(method, exc)
         return None
+    finally:
+        runtime.timings.record(method, (time.perf_counter_ns() - started) / 1000)
 
 
 def install(cls, factory):
@@ -137,6 +140,10 @@ def register():
     if mode not in ("shadow", "active"):
         LOG.error("KVCOMPASS disabled: accepts off/shadow/active, received %r", mode)
         return
+    passthrough = os.environ.get("KVCOMPASS_ACTIVE_PASSTHROUGH", "0")
+    if passthrough not in ("0", "1") or (passthrough == "1" and mode != "active"):
+        LOG.error("KVCOMPASS disabled: passthrough accepts 0/1 and requires active mode")
+        return
     try:
         from vllm.v1.engine.core_client import DPLBAsyncMPClient
 
@@ -155,6 +162,8 @@ def register():
                 max_prompt_tokens=int(os.environ.get("KVCOMPASS_MAX_PROMPT_TOKENS", "262144")),
                 max_query_cuts=int(os.environ.get("KVCOMPASS_MAX_QUERY_CUTS", "512")),
                 disable_file=os.environ.get("KVCOMPASS_ACTIVE_DISABLE_FILE", "logs/active.disable"),
+                passthrough=passthrough == "1",
+                prefix_audit_alignment=int(os.environ.get("KVCOMPASS_PREFIX_AUDIT_ALIGNMENT", "0")),
             )
             state.start()
             return state
