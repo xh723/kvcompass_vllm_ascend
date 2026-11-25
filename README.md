@@ -1,12 +1,12 @@
-# KVCompass on vLLM Ascend：DP4 × TP2
+# KVCompass on vLLM Ascend：单机多实例
 
-本目录包含论文与源码解读、面向昇腾 910B4 单机 8 卡的发现与路由实现。Qwen3.5-9B / DP4×TP2 已有业务收益；正式 Qwen3.8-27B-W8A8 / DP4×TP2 已运行，六臂测试尚无整体净收益。两者均为 full+3 个 Mamba 组，不能以混合架构占比解释收益差异。后端仍为 vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
+本目录包含论文与源码解读、面向昇腾 910B4 单机 8 卡的发现与路由实现。Qwen3.5-9B / DP4×TP2 已有业务收益；Qwen3.8-27B-W8A8 改为 DP2×TP4 后，80% 数据集 V5 对同条件 native 的单轮输出吞吐 +145.1%，50%/30% 未取得净收益。BF16 DP2×TP4 已启动，尚无业务性能对照。后端仍为 vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
-**当前版本 0.13.0。** 0.12 实机已验证即时/空等复用正常、冷填充后 junction 三组 hash 被撤销。新增默认关闭的有界复用优先替换候选：原生真实缓存命中的块进入优先队列，冷填充先用普通队列，所有 free 块仍可分配，无 pin 或额外引用。已有 27B 业务收益仍未恢复，新替换策略的 NPU 效果待测；不改权重、算子或安装文件。
+**当前版本 0.14.0。** 保留 80% V5，新增默认关闭的 V8 原生相对准入：仅当比原生候选多复用缓存、且估算 prefill 节省覆盖额外等待时改派；容量价格不当作实际时延节省。提供旧 V5 journal 的只读筛查，默认行为与旧配置指纹不变。50% 几乎全冷且正声明多落空，候选首先用于减少无证据改派，不能保证创造缓存机会。不改权重、算子或安装文件。
 
-**正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [有界替换手册](docs/27_bounded_reuse_priority.md)：先在一个独立功能 epoch 验证十四请求抗填充 gate，成功后才以同缓存策略的新 R0 与 V5 做 80% 业务对照。功能探针不替代业务数据；原 A0 保留。完整业务 TTFT / TPOT / E2E / Output Token Throughput 仍取自 AISBench。
+**正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [DP2 收益与下一步](docs/28_dp2_benefit_and_native_gain.md)：只读审核 50% 后决定是否执行一次 V8；BF16 独立校准后仅做 80% native/V5 最小配对。W8A8 六臂的 lookup trace=1、group/checkpoint trace=0，候选保持一致；本轮不叠加替换策略。完整业务 TTFT / TPOT / E2E / Output Token Throughput 仍取自 AISBench。
 
-**A0 按模型/部署/数据集固定复用，不因 KVCompass 代码迭代重新测试。** 9B 30% 为 `hit30_A0_t03`、80% 为 `hit80_A0_t01`；27B W8A8 DP4×TP2 为 `hit30_27b_A0_t01` / `hit80_27b_A0_t01`。这些 A0 为带观测的原生调度，不称为无插件纯净基线；其余组沿用既有产物。改变 backend/拓扑后再为新条件建立一次基线。
+**A0 按模型/部署/数据集固定复用，不因 KVCompass 代码迭代重新测试。** 9B 30% 为 `hit30_A0_t03`、80% 为 `hit80_A0_t01`；27B W8A8 DP4×TP2 为 `hit30_27b_A0_t01` / `hit80_27b_A0_t01`；W8A8 DP2×TP4 复用 `outputs/hit{80,50,30}_27b_dp2tp4_native_t01/`。这些 A0 为带观测的原生调度；BF16 需为其精度/拓扑建立一次自己的 native 基线。
 
 ## 建议阅读顺序
 
@@ -37,10 +37,11 @@
 25. [语义 checkpoint 兼容修复](docs/25_semantic_checkpoint_repair.md)：0.10 诊断审核、失效 env 读取链、运行时桥接/源码补丁和一次 80% 验证。
 26. [checkpoint 因果诊断](docs/26_checkpoint_causality.md)：严格同 epoch 关联、额外 checkpoint 的含义、分叉学习、发布/撤销和最小功能验证。
 27. [有界复用优先替换](docs/27_bounded_reuse_priority.md)：实际命中提升、所有 free 块可分配、抗冷填充 gate、after-fill 目标审计与收益分离。
+28. [DP2 收益与原生相对准入](docs/28_dp2_benefit_and_native_gain.md)：W8A8 高复用收益、50% 机会/声明审查、默认关闭的 V8 和 BF16 最小业务配对。
 
 ## 核心选择
 
-保留 `vllm serve ... --data-parallel-size 4 --tensor-parallel-size 2 --port 2411`。已验证的代理入口 2410 仍用于诊断与对照；新路径直接进入 2411，使用已渲染 tokens，active 提供 rank、原 selector 负责唯一派发登记，shadow 只观察。TP 内部的 2 张卡共同组成一个缓存持有者，8 张卡不能被当成 8 个独立持有者。下图展示此前已验收的 2410 代理路径。
+当前 27B 使用 `vllm serve ... --data-parallel-size 2 --tensor-parallel-size 4 --port 2411`。已验证的代理入口 2410 仍用于诊断与对照；新路径直接进入 2411，使用已渲染 tokens，active 提供 rank、原 selector 负责唯一派发登记，shadow 只观察。一个 TP 组组成一个缓存持有者，8 张卡不能被当成 8 个独立持有者。下图展示此前 DP4×TP2 的 2410 代理路径。
 
 ```mermaid
 flowchart LR
@@ -75,11 +76,11 @@ flowchart LR
 | `tests/` | 逻辑、代理、真实上游消息格式和 ZMQ 发布器协议测试 |
 | `evidence/` | 论文全文提取、固定 v0.30.0 上游接口源码及 SHA256 清单 |
 
-本地 **482 项 CPU 测试通过**，新增实际链表/BlockPool 的抗冷填充、全 free 分配、共享引用/null padding/reset/回调、2,000 步随机操作、源码契约及抗填充独立判定、目标 lookup 审计和文本摘要回归。新报告与私有机器配置在本地保存，不提交；既有 `results/` 与交付 manifest 属于历史交付，本轮以 Git 提交和 pytest 结果为准。候选未在开发机运行 NPU。
+本地 **498 项 CPU 测试通过**，新增原生相对净收益准入、唯一派发/rank 恢复/预留结清、默认指纹兼容及只读审核回归。新报告与私有机器配置在本地保存，不提交；既有 `results/` 与交付 manifest 属于历史交付，本轮以 Git 提交和 pytest 结果为准。候选未在开发机运行 NPU。
 
 ## 最短执行路径
 
-当前迭代请直接使用 [docs/27](docs/27_bounded_reuse_priority.md)。以下是从零开始的历史完整路径。
+当前迭代请直接使用 [docs/28](docs/28_dp2_benefit_and_native_gain.md)。以下是从零开始的历史完整路径。
 
 以下命令在 **910B Linux 服务器的现有 vLLM Python 环境**执行，工作目录是本项目目录。不要用本地 Windows Python 启动 NPU 推理。
 
@@ -111,4 +112,4 @@ kvcompass-ascend --config configs/dp4_tp2_calibrated.json --port 2410 --log-file
 - 实际 cache groups：group 0 为 8 层 full attention，group 1/2/3 各为 8 层 Mamba；四组 block_size 均为 **640**。各 rank 的 cold=0、repeat=7680/8193，DP 定向和 APC 已获实机反馈支持。
 - 新提供的 `runtime-v9.2.1` 目录内实际为 `runtime-9.2.0`，组件 `version.cmake` 写 9.2.0。它用于 Runtime 接口参考，不覆盖容器已确认的 9.2.1。旧 devkit 9.1.0 留作历史证据，不再作为部署约束。
 
-`qwen3.8` 在当前命令中是 API 模型别名；这里的模型架构与缓存语义仍依据磁盘上的 **Qwen3.5-9B**。
+`qwen3.8` 是 API 模型别名；历史 9B 与当前 27B 的权重、精度、layout 和 namespace 必须分别记录，不能凭服务别名判断模型架构。

@@ -2,7 +2,7 @@
 
 本次在当前目录实际创建了 Python 项目、部署脚本、协议适配和测试。工作空间为 Windows AMD64 / Python 3.12，未连接目标 910B4 服务器。以下区分源代码完成、本地验证与真实设备验收。
 
-0.12 已实机确认即时/空等复用正常、同 rank 冷填充后 junction 三组 hash 撤销。0.13 提供默认关闭、经源码契约核查的有界复用优先替换候选，优先保留实际复用块，所有 free 块仍可分配。按 [替换候选手册](27_bounded_reuse_priority.md) 先跑一个十四请求功能 gate，成功后再做新缓存策略下的 R0/V5 业务对照。旧 A0 保留；没有新增 NPU 收益结论。
+0.13 实机报告显示 W8A8 DP2×TP4 的 80% V5 对 native 输出吞吐 +145.1%、TTFT P99 −28.4%；50%/30% 未取得净收益。BF16 DP2×TP4 已启动，业务收益未知。0.14 保留 80% V5，新增默认关闭的 V8 原生相对净收益准入及只读筛查；按 [当前手册](28_dp2_benefit_and_native_gain.md) 审核 50% 并开展 BF16 最小配对。本轮不叠加替换候选，原基线固定复用。
 
 ## 已实现的主路径
 
@@ -24,11 +24,12 @@
 | 共享 beta 配置 | 0.9.2 可选同构先验，用户报告偏向明显收敛；低/高复用仍有各自退化，未设为默认 |
 | completion 工作预留 | 0.9.3 27B 机制通过、无净收益，保持可选并暂停优先测试 |
 | 原生压力准入 | 0.10.0 可选 V7，相对实际 native rank 比较复用优势并保留其 KV 压力偏好；CPU 唯一派发验证通过，收益待测 |
-| 模型/拓扑配置 | 按实际 layout 重建 1..16 worker 配置与 beta；27B W8A8 DP4×TP2 已运行，其他组合待验证 |
+| 原生相对净收益准入 | 0.14 可选 V8，多复用且不含 λ 的估算成本更低时改派；旧默认/指纹不变，CPU 生命周期与只读审核通过，NPU 收益待测 |
+| 模型/拓扑配置 | 按实际 layout 重建 1..16 worker 配置与 beta；27B W8A8 DP2×TP4 已完成六臂，BF16 DP2×TP4 启动通过、业务待测 |
 | 缓存压力诊断 | 实际 specs 的容量、同次 scrape 的 KV/抢占/cache counters；可选真实 lookup 时间和返回值，只观察一次，不改变分配或张量 |
 | 语义保留兼容修复 | 0.11 可选，在配置和 resolved 均为 0、有效值为 None 且源码契约通过时恢复 0；默认只观察，未改原安装文件 |
 | 混合组 trace | 只包装原 coordinator 已调用的 finder，记录 full/Mamba bundle 命中；不额外发起独立查询，不冒充逐组 oracle |
-| 有界复用优先替换 | 0.13 可选，真实 touch 后提升，比例上限、普通/优先两队列均可分配；CPU 原生生命周期通过，抗填充与业务收益待上板 |
+| 有界复用优先替换 | 0.13 可选，真实 touch 后提升，比例上限、普通/优先两队列均可分配；用户报告功能 gate 通过，业务收益未测，当前保持 native 替换 |
 | 阶段竞争诊断 | 单 PID 的 monotonic 时间线、逐 rank 时间加权占用和混合阶段暴露；缺失/重复/坏时钟显式标记，不冒充 GPU 时间 |
 | 业务日志阶段模型 | 0.9.0 独立验证未通过，未启用 V3；代码作为可选实验保留，不作为当前性能试验前置 |
 | 收益工具 | 同一 2411 的 A0–A4 启动开关、实际 rank/cache 关联、SLO goodput、分组计时、重启/cold-warmup 记录和 seed 配对比较 |
@@ -38,7 +39,7 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 
 ## 本地实际执行结果
 
-0.13.0 本地 482 项 CPU 测试及 Ruff 检查通过；生成报告不再提交。历史 0.8.0 结构化记录：[local_verification.json](../results/local_verification.json)；逐用例记录：[local_pytest.xml](../results/local_pytest.xml)。
+0.14.0 本地 498 项 CPU 测试及 Ruff 检查通过；生成报告不再提交。历史 0.8.0 结构化记录：[local_verification.json](../results/local_verification.json)；逐用例记录：[local_pytest.xml](../results/local_pytest.xml)。
 
 - **0.8.0 共 302 项本地 CPU 测试通过**；新增 25 项准入、原生生命周期、实际 token 计数、67 切点及时间线证据回归。真实 C++ / NPU 验收来自用户反馈，开发端未代跑新版本。
 - Ruff 静态检查和格式检查通过。
@@ -68,7 +69,7 @@ Mamba 的事件包装属于本次 vLLM 适配，不是原论文已实现的机�
 | CPU DRAM | host KV 内存、真实 NPU copy 完成事件、所有 hybrid groups、TP2 一致性、gamma 和 graph 组合验收 |
 | 主动副本 | 当前为默认关闭的 streaming prompt-shipping 实验；尚无副本落 DRAM 或 tensor 迁移实现 |
 
-因此，**9B 的业务收益不能外推到已运行但无净收益的 27B。** 当前按 [语义保留修复手册](25_semantic_checkpoint_repair.md) 验证已发现的配置传递缺陷；WAN、DRAM 与复制仍未完整复现，不为追求倍数同时修改多个条件。
+因此，**27B 收益依赖精度、拓扑与数据分布，不能外推到所有数据集或 BF16。** W8A8 DP2×TP4 高复用收益已恢复，低复用仍需区分目录机会与实际兑现。WAN、DRAM 与复制仍未完整复现，不为追求倍数同时修改多个条件。
 
 当前顺序为：API 内 exact shadow → active → 原始/观测/shadow/exact/native 的公平主测 → 第二拓扑与独立 CPU/offload。2410 仍可用于开销定位。observed 需要测量目录与查询长度数。native 缺 binding 或旧 revision 时启动失败；运行中 CP/DP 应用失败会禁用亲和并暴露错误，不切换 exact 冒充 native。
 

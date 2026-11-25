@@ -202,7 +202,7 @@ class InProcessRuntime:
                 try:
                     native_view = native_lb_view(client)
                 except (ValueError, TypeError, AttributeError):
-                    # V7 falls back if this optional context is unavailable; never run a selector twice.
+                    # Native-relative guards fall back without this context; never run a selector twice.
                     pass
             decision = self.policy.decide(request.prompt_token_ids)
             if self.mode == "active":
@@ -211,7 +211,9 @@ class InProcessRuntime:
                 elif type(decision.rank) is not int or not 0 <= decision.rank < self.cfg.workers:
                     raise ValueError("invalid active rank")
                 else:
-                    gate, admission = affinity_admission(self.policy, decision, native_view)
+                    gate, admission = affinity_admission(
+                        self.policy, decision, native_view, len(request.prompt_token_ids)
+                    )
         elapsed = measured_us(start)
         override = None
         if self.mode == "active" and gate is None:

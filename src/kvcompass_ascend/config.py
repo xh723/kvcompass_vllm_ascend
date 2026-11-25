@@ -50,6 +50,8 @@ class Config:
     affinity_max_inflight_skew: int | None = 2
     # Opt-in V7: compare with the actual native choice and preserve its KV-pressure preference.
     affinity_native_pressure_guard: bool = False
+    # Opt-in V8: require a positive unpriced single-request gain over the native choice.
+    affinity_native_gain_guard: bool = False
     lambda_max: float = 8.0
     tau_ms: float = 100.0
     belief_alpha: float = 0.2
@@ -85,6 +87,17 @@ class Config:
             raise ValueError("affinity_admission_enabled must be boolean")
         if type(self.affinity_native_pressure_guard) is not bool:
             raise ValueError("affinity_native_pressure_guard must be boolean")
+        if type(self.affinity_native_gain_guard) is not bool:
+            raise ValueError("affinity_native_gain_guard must be boolean")
+        if self.affinity_native_gain_guard and (
+            not self.affinity_admission_enabled
+            or self.affinity_native_pressure_guard
+            or self.affinity_max_inflight_skew is not None
+            or self.prefill_reservation_release != "first_token"
+        ):
+            raise ValueError(
+                "native gain guard requires admission on, skew null, first_token and pressure guard off"
+            )
         if self.affinity_native_pressure_guard and (
             not self.affinity_admission_enabled
             or self.affinity_max_inflight_skew is not None
@@ -155,6 +168,8 @@ class Config:
             result.pop("prefill_reservation_release")
         if not self.affinity_native_pressure_guard:
             result.pop("affinity_native_pressure_guard")
+        if not self.affinity_native_gain_guard:
+            result.pop("affinity_native_gain_guard")
         return result
 
     def fingerprint(self) -> str:
@@ -217,5 +232,18 @@ def with_native_pressure_guard(cfg: Config) -> Config:
     candidate.affinity_admission_enabled = True
     candidate.affinity_max_inflight_skew = None
     candidate.affinity_native_pressure_guard = True
+    candidate.validate()
+    return candidate
+
+
+def with_native_gain_guard(cfg: Config) -> Config:
+    """Derive V8 from V5; keep backend, beta, prices, belief and reservation lifetime fixed."""
+    with_shared_beta(cfg)
+    if len(set(cfg.beta_ms_per_token)) != 1:
+        raise ValueError("native gain experiment requires an already shared beta vector")
+    candidate = copy.deepcopy(cfg)
+    candidate.affinity_admission_enabled = True
+    candidate.affinity_max_inflight_skew = None
+    candidate.affinity_native_gain_guard = True
     candidate.validate()
     return candidate

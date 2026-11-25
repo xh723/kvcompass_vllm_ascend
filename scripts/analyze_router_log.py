@@ -15,6 +15,8 @@ ADMISSION_REASONS = (
     "no_native_cache_advantage",
     "kv_pressure",
     "native_pressure_unavailable",
+    "no_native_latency_advantage",
+    "native_gain_unavailable",
 )
 
 

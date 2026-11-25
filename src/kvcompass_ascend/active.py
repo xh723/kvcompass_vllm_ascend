@@ -4,6 +4,7 @@ import math
 import time
 
 from .load_model import in_scope, service_ms, v2_scope_reason
+from .native_gain import native_gain_evidence
 
 DEFAULT_MAX_QUERY_CUTS = 512
 
@@ -11,6 +12,8 @@ DEFAULT_MAX_QUERY_CUTS = 512
 def admission_mode(cfg):
     if not cfg.affinity_admission_enabled:
         return "off"
+    if cfg.affinity_native_gain_guard:
+        return "native_gain"
     if cfg.affinity_native_pressure_guard:
         return "native_pressure"
     return "reuse_only" if cfg.affinity_max_inflight_skew is None else "reuse_and_skew"
@@ -42,7 +45,7 @@ def native_lb_view(client):
     return dict(rank=rank, scores=scores, waiting=waiting, running=running, kv_usage=usage, inflight=inflight)
 
 
-def affinity_admission(policy, decision, native_view=None):
+def affinity_admission(policy, decision, native_view=None, prompt_tokens=None):
     """Require relative cache gain; optionally bound the override's request occupancy."""
     cfg = policy.cfg
     if not cfg.affinity_admission_enabled:
@@ -58,6 +61,13 @@ def affinity_admission(policy, decision, native_view=None):
         "candidate_inflight_skew": counts[rank] - min(counts),
         "max_inflight_skew": cfg.affinity_max_inflight_skew,
     }
+    if cfg.affinity_native_gain_guard:
+        try:
+            evidence = native_gain_evidence(cfg, decision.to_dict(), native_view, prompt_tokens)
+        except (ValueError, TypeError, KeyError):
+            return "native_gain_unavailable", detail
+        detail.update(evidence, native_lb=native_view)
+        return evidence["gate"], detail
     if cfg.affinity_native_pressure_guard:
         detail["native_lb"] = native_view
         if native_view is None:
