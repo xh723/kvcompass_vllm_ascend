@@ -78,9 +78,19 @@ if [[ "$KVCOMPASS_OBSERVE_EVENTS" == 0 && "${KVCOMPASS_CACHE_REPLACEMENT:-native
     exit 1
 fi
 case "${KVCOMPASS_HYBRID_RETENTION:-observe}" in
-    observe|semantic) ;;
-    *) echo "KVCOMPASS_HYBRID_RETENTION must be observe or semantic" >&2; exit 1 ;;
+    observe|semantic|resolved) ;;
+    *) echo "KVCOMPASS_HYBRID_RETENTION must be observe, semantic or resolved" >&2; exit 1 ;;
 esac
+if [[ -n "${PREFIX_CACHE_RETENTION_INTERVAL:-}" ]] &&
+   ! [[ "$PREFIX_CACHE_RETENTION_INTERVAL" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    echo "PREFIX_CACHE_RETENTION_INTERVAL must be a nonnegative integer or unset" >&2; exit 1
+fi
+if [[ "${KVCOMPASS_HYBRID_RETENTION:-observe}" == resolved &&
+      ( "${PREFIX_CACHE_RETENTION_INTERVAL:-0}" == 0 || "$KVCOMPASS_OBSERVE_EVENTS" != 1 ||
+        "${KVCOMPASS_PREFIX_LEARNING:-off}" != off || "${KVCOMPASS_CACHE_REPLACEMENT:-native}" != native ) ]]; then
+    echo "Resolved periodic experiment requires an explicit positive interval, observation and no other candidates" >&2
+    exit 1
+fi
 for trace_flag in "${KVCOMPASS_TRACE_CACHE_LOOKUPS:-0}" "${KVCOMPASS_TRACE_CACHE_GROUPS:-0}" "${KVCOMPASS_TRACE_CHECKPOINTS:-0}"; do
     [[ "$trace_flag" == 0 || "$trace_flag" == 1 ]] || { echo "Cache trace flags must be 0 or 1" >&2; exit 1; }
 done
@@ -88,7 +98,7 @@ if [[ "${KVCOMPASS_TRACE_CACHE_GROUPS:-0}" == 1 && "${KVCOMPASS_TRACE_CACHE_LOOK
     echo "Group tracing requires KVCOMPASS_TRACE_CACHE_LOOKUPS=1" >&2
     exit 1
 fi
-if [[ "$KVCOMPASS_OBSERVE_EVENTS" == 0 && ( "${KVCOMPASS_HYBRID_RETENTION:-observe}" == semantic || "${KVCOMPASS_TRACE_CACHE_LOOKUPS:-0}" == 1 || "${KVCOMPASS_TRACE_CHECKPOINTS:-0}" == 1 ) ]]; then
+if [[ "$KVCOMPASS_OBSERVE_EVENTS" == 0 && ( "${KVCOMPASS_HYBRID_RETENTION:-observe}" != observe || "${KVCOMPASS_TRACE_CACHE_LOOKUPS:-0}" == 1 || "${KVCOMPASS_TRACE_CHECKPOINTS:-0}" == 1 ) ]]; then
     echo "Retention bridge/cache tracing requires the inspection scheduler (KVCOMPASS_OBSERVE_EVENTS=1)" >&2
     exit 1
 fi
@@ -125,6 +135,12 @@ cmd=(vllm serve "$MODEL_PATH"
     --enable-prompt-tokens-details
     --generation-config vllm --trust-remote-code --async-scheduling)
 cmd+=("${execution[@]}")
+if [[ -n "${PREFIX_CACHE_RETENTION_INTERVAL:-}" ]]; then
+    [[ "$help_text" == *"--prefix-cache-retention-interval"* ]] || {
+        echo "Installed vLLM lacks --prefix-cache-retention-interval" >&2; exit 1;
+    }
+    cmd+=(--prefix-cache-retention-interval "$PREFIX_CACHE_RETENTION_INTERVAL")
+fi
 if [[ -n "${NUM_GPU_BLOCKS_OVERRIDE:-}" ]]; then
     [[ "$help_text" == *"--num-gpu-blocks-override"* ]] || {
         echo "Installed vLLM lacks --num-gpu-blocks-override" >&2; exit 1;

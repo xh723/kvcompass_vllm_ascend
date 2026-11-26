@@ -1,10 +1,24 @@
 """Offline temporal overlap: dispatch, observed first token, finish and actual lookup are distinct."""
 
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from .layout import parse_layouts
 from .trace_correlation import correlate_engine_records
+
+
+def replay_relation(shared, prompt_tokens, alignment):
+    """Coarse, ordinary non-speculative replay geometry, not proof of a saved state."""
+    endpoint = (prompt_tokens - 1) // alignment * alignment
+    return dict(
+        prompt_tokens=prompt_tokens,
+        replay_endpoint_tokens=endpoint,
+        shared_minus_replay_tokens=shared - endpoint,
+        shared_over_prompt=shared / prompt_tokens,
+        relation="at_replay_endpoint"
+        if shared == endpoint
+        else ("before_replay_endpoint" if shared < endpoint else "after_replay_endpoint"),
+    )
 
 
 def augment(report, cfg, rows, backend_text=None):
@@ -47,6 +61,7 @@ def augment(report, cfg, rows, backend_text=None):
             return result
 
         prior = sample["shared_with_prior_arrivals_aligned_tokens"]
+        alignment = dispatch["prefix_sketch"]["alignment"]
         best = [p for p in peers if p["shared_tokens"] == prior]
         known_first = [p["first_token_ns"] for p in best if p["first_token_ns"] is not None]
         lookup = lookups.get(rid, {})
@@ -65,6 +80,7 @@ def augment(report, cfg, rows, backend_text=None):
                     rank=p["rank"],
                     first_token_ns=p["first_token_ns"],
                     finish_ns=p["finish_ns"],
+                    **replay_relation(prior, p["prompt_tokens"], alignment),
                 )
                 for p in best
             ],
@@ -88,7 +104,14 @@ def augment(report, cfg, rows, backend_text=None):
             else:
                 invalid_first += 1
         history.append(
-            dict(request_id=rid, rank=rank, prefixes=prefixes, first_token_ns=first_ns, finish_ns=finish_ns)
+            dict(
+                request_id=rid,
+                rank=rank,
+                prompt_tokens=dispatch["prompt_tokens"],
+                prefixes=prefixes,
+                first_token_ns=first_ns,
+                finish_ns=finish_ns,
+            )
         )
 
     def ready_count(key):
@@ -102,7 +125,7 @@ def augment(report, cfg, rows, backend_text=None):
         )
 
     report.update(
-        revision=2,
+        revision=3,
         lookup_association=lookup_scope,
         invalid_or_nonunique_first_token_requests=invalid_first,
         prior_first_token_before_dispatch_shared_requests=ready_count(
@@ -120,6 +143,40 @@ def augment(report, cfg, rows, backend_text=None):
         best_shared_first_token_before_lookup_requests=(
             best_ready_count("prior_first_token_at_lookup_per_rank") if lookups else None
         ),
+    )
+    # Request counts are disjoint; peer counts can exceed requests when several peers tie.
+    relations, colocated_zero = Counter(), Counter()
+    for sample in report["samples"]:
+        peers = sample["best_shared_predecessors"]
+        if not peers:
+            continue
+        relations["requests"] += 1
+        relations[
+            "any_exact_replay_endpoint"
+            if any(p["relation"] == "at_replay_endpoint" for p in peers)
+            else "no_exact_replay_endpoint"
+        ] += 1
+        local_ready = [
+            p
+            for p in peers
+            if p["rank"] == sample["selected_rank"]
+            and p["first_token_ns"] is not None
+            and sample["first_lookup_start_ns"] is not None
+            and p["first_token_ns"] <= sample["first_lookup_start_ns"]
+        ]
+        if local_ready and sample["first_actual_cached_tokens"] == 0:
+            colocated_zero["requests"] += 1
+            colocated_zero[
+                "any_exact_replay_endpoint"
+                if any(p["relation"] == "at_replay_endpoint" for p in local_ready)
+                else "no_exact_replay_endpoint"
+            ] += 1
+    report["coarse_replay_geometry"] = dict(
+        shared_requests=dict(relations),
+        ready_colocated_zero_hit_requests=dict(colocated_zero),
+        scope="Ordinary non-speculative L-1 replay floor only. Near-end percentages do not establish "
+        "boundary equality. Exact equality plus a miss still needs group/retirement/publication evidence; "
+        "first token does not pin an endpoint. Missing text signatures exclude a request.",
     )
     report["scope"] += (
         " Legacy completions means whole-request finish BEFORE API dispatch. Observed first token is a "

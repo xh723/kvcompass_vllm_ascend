@@ -283,9 +283,11 @@ def test_checkpoint_audit_links_published_junction_and_later_unpublication_befor
     assert sample["C_first_lookup_observed"]
 
 
-@pytest.mark.parametrize("after_fill_cached", [None, 0, 33152])
+@pytest.mark.parametrize(
+    "after_fill_cached,periodic", [(None, False), (0, False), (33152, False), (None, True)]
+)
 def test_pinned_probe_runs_streaming_requests_with_real_usage_and_unique_journal_pairing(
-    monkeypatch, tmp_path, after_fill_cached
+    monkeypatch, tmp_path, after_fill_cached, periodic
 ):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     probe = script("probe_hybrid_checkpoint")
@@ -302,8 +304,13 @@ def test_pinned_probe_runs_streaming_requests_with_real_usage_and_unique_journal
         cache_group_trace=True,
         cache_geometry=geometry,
         groups=[dict(block_size=896)],
+        checkpoint_retention={"effective_after": 14336 if periodic else 0},
     )
-    layout_path.write_text("KVCOMPASS_LAYOUT " + json.dumps(layout), encoding="utf-8")
+    layouts = [layout, {**layout, "rank": 1, "process_name": "EngineCore_DP1", "engine_epoch": "cold"}]
+    layout_path.write_text(
+        "\n".join("KVCOMPASS_LAYOUT " + json.dumps(row) for row in layouts[: 2 if periodic else 1]),
+        encoding="utf-8",
+    )
     generated, log = [], []
 
     def handle(request):
@@ -313,23 +320,24 @@ def test_pinned_probe_runs_streaming_requests_with_real_usage_and_unique_journal
                 payload["prompt"], list(range(len(payload["prompt"])))
             )
             return httpx.Response(200, json={"tokens": tokens})
-        assert request.headers["X-data-parallel-rank"] == "0" and payload["ignore_eos"] is True
+        rank = int(request.headers["X-data-parallel-rank"])
+        assert rank == (1 if periodic and len(generated) == 4 else 0) and payload["ignore_eos"] is True
         assert payload["max_tokens"] == 512
-        cache_sequence = [0, 40320, 0, 33152] + (
-            [0, after_fill_cached] if after_fill_cached is not None else []
+        cache_sequence = [0, 40320, 28672 if periodic else 0, 33152] + (
+            [0] if periodic else [0, after_fill_cached] if after_fill_cached is not None else []
         )
         cached = cache_sequence[len(generated)]
         rid = payload["request_id"]
         generated.append(rid)
         log.extend(
             [
-                dict(type="dispatch", pid=1, request_id=rid, external_request_id=rid, dispatch_rank=0),
+                dict(type="dispatch", pid=1, request_id=rid, external_request_id=rid, dispatch_rank=rank),
                 dict(
                     type="finish",
                     pid=1,
                     request_id=rid,
                     external_request_id=rid,
-                    engine_index=0,
+                    engine_index=rank,
                     actual_cached_tokens=cached,
                 ),
             ]
@@ -361,7 +369,9 @@ def test_pinned_probe_runs_streaming_requests_with_real_usage_and_unique_journal
     )
     args = SimpleNamespace(
         layout_log=str(layout_path),
-        workers=1,
+        workers=2 if periodic else 1,
+        require_periodic_first_fork=periodic,
+        cold_reference_rank=1 if periodic else None,
         rank=0,
         status_file=str(tmp_path / "status"),
         url="http://test",
@@ -379,14 +389,16 @@ def test_pinned_probe_runs_streaming_requests_with_real_usage_and_unique_journal
     result = {}
     probe.run(args, result)
     assert result["protocol_valid"] and result["mechanism_recovered"]
-    assert len(generated) == len(set(generated)) == (4 if after_fill_cached is None else 6)
+    assert len(generated) == len(set(generated)) == (5 if periodic else 4 if after_fill_cached is None else 6)
+    if periodic:
+        assert result["first_fork_gate"]["passed"]
     assert result["residency_preserved"] == (
         None if after_fill_cached is None else after_fill_cached >= 33152
     )
     assert result["families"][0]["output_text_checks"]["A_replay_matches"] is True
 
 
-@pytest.mark.parametrize("retention, first_fork_hit", [(None, 39424), (0, 0)])
+@pytest.mark.parametrize("retention, first_fork_hit", [(None, 39424), (0, 0), (14336, 28672)])
 def test_real_admission_and_finder_distinguish_replay_from_unknown_and_learned_junctions(
     retention, first_fork_hit
 ):

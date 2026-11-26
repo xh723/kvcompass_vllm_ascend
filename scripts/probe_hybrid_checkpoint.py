@@ -16,7 +16,7 @@ from kvcompass_ascend.layout import parse_layouts
 from kvcompass_ascend.native_build import save_progress
 
 
-def build_family(tokenize, alignment, budget, junction_tokens, suffix_blocks, marker):
+def build_family(tokenize, alignment, budget, junction_tokens, suffix_blocks, marker, tail_tokens=1):
     step = budget // alignment * alignment
     if step <= alignment:
         raise ValueError("probe needs at least two aligned blocks per chunk to distinguish unknown junctions")
@@ -27,7 +27,9 @@ def build_family(tokenize, alignment, budget, junction_tokens, suffix_blocks, ma
     if len(prefix) < junction:
         raise ValueError("tokenizer returned too short a document")
     prefix = prefix[:junction]
-    tail_length = suffix_blocks * alignment + 1
+    if type(tail_tokens) is not int or not 1 <= tail_tokens <= alignment:
+        raise ValueError("tail_tokens must be in 1..alignment")
+    tail_length = suffix_blocks * alignment + tail_tokens
     tail = tokenize("Document continuation and a question about its details. " * (tail_length // 4 + 100))
     if len(tail) < tail_length:
         raise ValueError("tokenizer returned too short a tail")
@@ -64,6 +66,7 @@ def assess(records, families, output_tokens):
             "A_replay_matches": text_matches("A", "replay"),
             "C_idle_matches": text_matches("C", "idle_replay_C"),
             "C_after_fill_matches": text_matches("C", "after_fill_C"),
+            "B_cold_reference_matches": text_matches("B", "cold_B"),
             "scope": "Text equality signal under deterministic sampling; "
             "not a labeled task-accuracy benchmark",
         }
@@ -91,6 +94,32 @@ def assess(records, families, output_tokens):
     }
 
 
+def first_fork_gate(families, protocol_valid):
+    checks = []
+    for family in families:
+        steps, minimum = family["steps"], family["expected_first_fork_min_tokens"]
+        b, cold = steps["B"], steps.get("cold_B", {})
+        checks.append(
+            dict(
+                cold_leader=steps["A"]["cached_tokens"] == 0,
+                replay_hit=(steps["replay"]["cached_tokens"] or 0) >= family["replay_endpoint"],
+                first_fork_real_hit=minimum > 0
+                and (b.get("cached_tokens") or 0) >= minimum
+                and b.get("cached_tokens") == b.get("engine_cached_tokens"),
+                subsequent_fork_real_hit=(steps["C"]["cached_tokens"] or 0) >= minimum,
+                cold_reference=cold.get("cached_tokens") == cold.get("engine_cached_tokens") == 0,
+                output_equal=bool(b.get("output_sha256"))
+                and b.get("output_sha256") == cold.get("output_sha256"),
+            )
+        )
+    return dict(
+        passed=bool(checks) and protocol_valid and all(all(c.values()) for c in checks),
+        checks=checks,
+        scope="Real first-fork reuse and deterministic text equality, "
+        "not task accuracy, a residency guarantee or an AISBench performance claim.",
+    )
+
+
 def run(args, result):
     layouts = parse_layouts(Path(args.layout_log).read_text(encoding="utf-8"), args.workers)
     layout = layouts[args.rank]
@@ -100,6 +129,16 @@ def run(args, result):
         raise ValueError("this functional epoch needs checkpoint and grouped lookup traces")
     geometry = layout["cache_geometry"]
     alignment, budget = geometry["hit_alignment_tokens"], geometry["max_num_batched_tokens"]
+    periodic = getattr(args, "require_periodic_first_fork", False)
+    cold_rank = getattr(args, "cold_reference_rank", None)
+    if periodic:
+        interval = layout.get("checkpoint_retention", {}).get("effective_after")
+        if type(interval) is not int or interval <= 0 or interval % alignment:
+            raise ValueError("periodic gate requires a positive effective aligned retention interval")
+        if cold_rank is None or cold_rank == args.rank or cold_rank not in layouts:
+            raise ValueError("periodic gate needs a distinct cold reference rank")
+        if layouts[cold_rank].get("checkpoint_retention", {}).get("effective_after") != interval:
+            raise ValueError("retention differs across reference ranks")
     if geometry["hash_block_size"] != alignment or any(
         g["block_size"] != alignment for g in layout["groups"]
     ):
@@ -131,7 +170,13 @@ def run(args, result):
 
         for index in range(args.families):
             prompts, junction = build_family(
-                tokenize, alignment, budget, args.junction_tokens, args.suffix_blocks, uuid.uuid4().hex
+                tokenize,
+                alignment,
+                budget,
+                args.junction_tokens,
+                args.suffix_blocks,
+                uuid.uuid4().hex,
+                getattr(args, "tail_tokens", 1),
             )
             family = dict(
                 family=index,
@@ -142,6 +187,10 @@ def run(args, result):
                 prefix_signature=hashlib.sha256(json.dumps(prompts["A"][:junction]).encode()).hexdigest(),
             )
             result["families"].append(family)
+            if periodic:
+                family["expected_first_fork_min_tokens"] = junction // interval * interval
+                if family["expected_first_fork_min_tokens"] <= 0:
+                    raise ValueError("junction must exceed the effective retention interval")
             for name, tokens in (
                 ("A", prompts["A"]),
                 ("replay", prompts["A"]),
@@ -152,6 +201,10 @@ def run(args, result):
                     client, args, tokens, args.rank, f"{index}:{name}", result["records"]
                 )
                 save_progress(args.output, result)
+            if periodic:
+                family["steps"]["cold_B"] = complete(
+                    client, args, prompts["B"], cold_rank, f"{index}:cold_B", result["records"]
+                )
             if args.idle_seconds:
                 # Isolated counterfactual: no inference is submitted during this interval.
                 deadline = time.monotonic() + args.idle_seconds
@@ -190,12 +243,17 @@ def run(args, result):
         correlation["dispatch_coverage"] == correlation["finish_coverage"] == 1
         and correlation["duplicates"] == correlation["rank_mismatches"] == 0
         and all(
-            r.get("engine_index") == args.rank and r.get("engine_cached_tokens") == r["cached_tokens"]
+            r.get("engine_index") == r["requested_rank"]
+            and r.get("engine_cached_tokens") == r["cached_tokens"]
             for r in result["records"]
         )
         and all(value == len(result["records"]) for value in result["counter_delta"].values())
         and after.get("reservation_count") == 0
+        and after.get("last_error") is None
+        and all(after.get("counters", {}).get(k, 0) == 0 for k in ("observer_errors", "journal_dropped"))
     )
+    if periodic:
+        result["first_fork_gate"] = first_fork_gate(result["families"], result["protocol_valid"])
     result["mechanism_recovered"] = result["protocol_valid"] and all(
         f["mechanism"]["A_was_cold"]
         and f["mechanism"]["identical_replay_hit"]
@@ -226,6 +284,14 @@ def main():
     parser.add_argument("--families", type=int, default=2)
     parser.add_argument("--junction-tokens", type=int, default=32768)
     parser.add_argument("--suffix-blocks", type=int, default=8)
+    parser.add_argument(
+        "--tail-tokens",
+        type=int,
+        default=1,
+        help="1..actual alignment; probe fractional tails as well as L mod block=1",
+    )
+    parser.add_argument("--require-periodic-first-fork", action="store_true")
+    parser.add_argument("--cold-reference-rank", type=int)
     parser.add_argument("--output-tokens", type=int, default=512)
     parser.add_argument("--timeout", type=float, default=1800)
     parser.add_argument("--idle-seconds", type=float, default=0)
@@ -238,7 +304,8 @@ def main():
         and 0 <= args.rank < args.workers
         and 1 <= args.families <= 10
         and 8192 <= args.junction_tokens <= 65536
-        and 2 <= args.suffix_blocks <= 32
+        and 0 <= args.suffix_blocks <= 32
+        and args.tail_tokens >= 1
         and 1 <= args.output_tokens <= 512
         and 0 <= args.filler_requests <= 32
         and math.isfinite(args.timeout)
@@ -257,6 +324,8 @@ def main():
     save_progress(args.output, result)
     print(json.dumps({k: v for k, v in result.items() if k not in ("records", "families")}, indent=2))
     if not result["protocol_valid"]:
+        raise SystemExit(1)
+    if args.require_periodic_first_fork and not result.get("first_fork_gate", {}).get("passed"):
         raise SystemExit(1)
 
 

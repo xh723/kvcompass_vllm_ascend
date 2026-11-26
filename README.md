@@ -2,9 +2,9 @@
 
 本目录包含论文与源码解读、面向昇腾 910B4 单机 8 卡的发现与路由实现。Qwen3.5-9B / DP4×TP2 已有业务收益；Qwen3.8-27B-W8A8 改为 DP2×TP4 后，80% 数据集 V5 对同条件 native 的单轮输出吞吐 +145.1%，50%/30% 未取得净收益。BF16 DP2×TP4 已有两次 80% 配对，均无路由收益，当前命中与驻留不足。后端仍为 vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
-**当前版本 0.16.0。** 缩池实机已证实容量减少足以破坏W8A8缓存闭环；hit50约50%文本重叠，不能再归因于缺少文本共享。新增默认关闭的前缀学习亲和：仅在真实joint缓存全空、已观察到前驱首token且不劣于原生负载/压力时尝试同实例执行，不等待、不虚报命中。补齐API派发/首token/finish/实际lookup时间审计，并提供BF16裁图启动与实际池预算。原80% V5及配置指纹保留，不改权重、算子或安装文件。
+**当前版本 0.17.0。** V9筛查无可改派机会，BF16裁图没有增加实际KV池。新增精确重放端点审计、默认关闭且有AST契约的周期Mamba状态保留候选、首个分叉真实命中与冷输出一致性门，以及attention-only量化预算。接近前驱末端不等于精确复用同一状态；不把full提示冒充joint命中。原hit80 V5/semantic0及配置指纹保留，不改权重、算子或安装文件。
 
-**正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [前缀学习与内存恢复](docs/30_prefix_learning_and_bf16_budget.md)：只读筛查旧hit50，资格满足后先五请求功能验证，再决定一次新hit50候选；BF16仅裁图启动读实际池。0.15两诊断和固定原生基线不重跑，不扫β/λ。lookup trace=1、group/checkpoint trace=0；完整性能指标仍取自AISBench。
+**正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [周期状态与量化预算](docs/31_periodic_checkpoints_and_quant_budget.md)：只读审核旧hit50精确端点，再过独立功能门；条件满足后比较新retention的原生控制和V5，区分后端与路由增量。旧A0不替换，BF16不重复同容量压测，不扫β/λ。正式lookup trace=1、group/checkpoint trace=0；完整性能指标仍取自AISBench。
 
 **A0 按模型/部署/数据集固定复用，不因 KVCompass 代码迭代重新测试。** 9B 30% 为 `hit30_A0_t03`、80% 为 `hit80_A0_t01`；27B W8A8 DP4×TP2 为 `hit30_27b_A0_t01` / `hit80_27b_A0_t01`；W8A8 DP2×TP4 复用 `outputs/hit{80,50,30}_27b_dp2tp4_native_t01/`；BF16 DP2×TP4 为 `outputs/hit80_27b_bf16_dp2tp4_native_t02/`。这些 A0 为带观测的原生调度；诊断控制不冒充新的纯净 A0。
 
@@ -40,6 +40,7 @@
 28. [DP2 收益与原生相对准入](docs/28_dp2_benefit_and_native_gain.md)：W8A8 高复用收益、50% 机会/声明审查、默认关闭的 V8 和 BF16 最小业务配对。
 29. [容量与执行控制](docs/29_capacity_and_execution_controls.md)：V8 失败审核、真实 token 前缀、完整 active 零改派、抢占时序与 W8A8 缩池对照。
 30. [前缀学习与 BF16 内存恢复](docs/30_prefix_learning_and_bf16_budget.md)：阶段口径纠正、不冒充缓存的同实例学习候选、真实功能探针与裁图预算。
+31. [周期状态与量化预算](docs/31_periodic_checkpoints_and_quant_budget.md)：精确端点关系、首个分叉状态保留、冷输出功能门及910B4量化边界。
 
 ## 核心选择
 
@@ -82,7 +83,7 @@ flowchart LR
 
 ## 最短执行路径
 
-当前迭代请直接使用 [docs/30](docs/30_prefix_learning_and_bf16_budget.md)。以下是从零开始的历史完整路径。
+当前迭代请直接使用 [docs/31](docs/31_periodic_checkpoints_and_quant_budget.md)。以下是从零开始的历史完整路径。
 
 以下命令在 **910B Linux 服务器的现有 vLLM Python 环境**执行，工作目录是本项目目录。不要用本地 Windows Python 启动 NPU 推理。
 

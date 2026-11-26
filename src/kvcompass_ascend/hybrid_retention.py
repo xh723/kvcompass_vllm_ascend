@@ -98,9 +98,9 @@ def _audit(method, name):
 
 
 def configure_retention(scheduler, groups, mode="observe"):
-    """Apply only None -> 0 when configured semantic retention is verified but not propagated."""
-    if mode not in ("observe", "semantic"):
-        raise ValueError("KVCOMPASS_HYBRID_RETENTION must be observe or semantic")
+    """Restore an audited resolved setting; semantic remains the existing zero-only repair."""
+    if mode not in ("observe", "semantic", "resolved"):
+        raise ValueError("KVCOMPASS_HYBRID_RETENTION must be observe, semantic or resolved")
     cache = scheduler.cache_config
     coordinator = scheduler.kv_cache_manager.coordinator
     configured = getattr(cache, "prefix_cache_retention_interval", "missing")
@@ -115,21 +115,35 @@ def configure_retention(scheduler, groups, mode="observe"):
         "effective_after": effective,
         "applied": False,
         "configuration_gap": type(configured) is int
-        and configured == 0
+        and configured >= 0
         and type(resolved) is int
-        and resolved == 0
+        and resolved == configured
         and effective is None,
         "coordinator_class": type(coordinator).__module__ + "." + type(coordinator).__qualname__,
         "legacy_environment": os.environ.get("VLLM_PREFIX_CACHE_RETENTION_INTERVAL"),
     }
     if mode == "observe":
         return report
-    if type(configured) is not int or configured != 0 or type(resolved) is not int or resolved != 0:
+    if type(configured) is not int or type(resolved) is not int or configured < 0 or resolved != configured:
+        raise ValueError("retention bridge requires identical nonnegative configured/resolved intervals")
+    if mode == "semantic" and configured != 0:
         raise ValueError("semantic bridge requires prefix_cache_retention_interval=0 in the resolved config")
+    if configured > 0:
+        block = coordinator.scheduler_block_size
+        if type(block) is not int or block <= 0 or configured % block:
+            raise ValueError("positive retention must align to scheduler_block_size")
+        if (
+            getattr(coordinator, "enable_partial_hash_hits", False)
+            or getattr(coordinator.block_pool, "hash_block_size", None) != block
+            or any(g.get("block_size") != block for g in groups)
+            or any(g.get("num_prefill_checkpoint_blocks", 0) not in (None, 0) for g in groups)
+            or any(getattr(m, "fine_grained_prefix_cache", False) for m in coordinator.single_type_managers)
+        ):
+            raise ValueError("positive retention experiment requires verified coarse common-block geometry")
     legacy = report["legacy_environment"]
-    if legacy is not None and legacy.strip() != "0":
-        raise ValueError("semantic bridge conflicts with the explicit legacy retention environment")
-    if effective == 0 and type(effective) is int:
+    if legacy is not None and legacy.strip() != str(configured):
+        raise ValueError("retention bridge conflicts with the explicit legacy retention environment")
+    if effective == configured and type(effective) is int:
         report["reason"] = "configuration_already_honored"
         return report
     if effective is not None:
@@ -175,8 +189,13 @@ def configure_retention(scheduler, groups, mode="observe"):
         for name in ("cache_blocks", "_cache_partial_tail_block", "reachable_block_mask"):
             audit[prefix + name] = _audit(getattr(manager, name), "mamba." + name)
     # Last operation, before scheduling starts. No changes survive a failed audit.
-    coordinator.retention_interval = 0
+    coordinator.retention_interval = configured
     report.update(
-        applied=True, effective_after=0, reason="configured_semantic_retention_restored", audit=audit
+        applied=True,
+        effective_after=configured,
+        reason="configured_semantic_retention_restored"
+        if configured == 0
+        else "configured_periodic_retention_restored",
+        audit=audit,
     )
     return report
