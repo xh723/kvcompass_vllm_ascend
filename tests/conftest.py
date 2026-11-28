@@ -14,6 +14,7 @@ def cfg():
         affinity_enabled=True,
         beta_ms_per_token=[1.0, 1.0],
         network_ms=[0.0, 0.0],
+        engine_state_enabled=False,  # These protocol fixtures explicitly exercise the legacy stream.
     )
 
 

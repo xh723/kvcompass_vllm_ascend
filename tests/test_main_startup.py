@@ -30,6 +30,7 @@ def test_inspection_scheduler_starts_without_external_compression_modules(monkey
         monkeypatch.setenv(flag, "0")
     monkeypatch.setenv("KVCOMPASS_HYBRID_RETENTION", "observe")
     monkeypatch.setenv("KVCOMPASS_CACHE_REPLACEMENT", "native")
+    monkeypatch.setenv("KVCOMPASS_ENGINE_STATE_ENABLED", "0")
     emitted = []
 
     class Pool:

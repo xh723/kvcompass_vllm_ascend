@@ -349,7 +349,9 @@ def main():
     )
     parser.add_argument("--wait", type=float, default=60)
     parser.add_argument(
-        "--expect-index", choices=("exact-reference", "native-ludo"), default="exact-reference"
+        "--expect-index",
+        choices=("exact-reference", "native-ludo", "native-ludo+membership"),
+        default="exact-reference",
     )
     parser.add_argument(
         "--expect-reservation-release", choices=("first_token", "completion"), default="first_token"

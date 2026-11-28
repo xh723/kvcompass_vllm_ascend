@@ -1,0 +1,219 @@
+"""Restore an authoritative engine-epoch snapshot, then consume contiguous revisions to a watermark."""
+
+import asyncio
+import logging
+import time
+
+import msgpack
+import zmq
+import zmq.asyncio
+
+from .engine_state import MAX_MESSAGE, SCHEMA, contract_digest, validate_contract
+from .events import Discovery, Node, hash_id
+from .index import NONE, ExactIndex, token_bytes
+
+LOG = logging.getLogger(__name__)
+
+
+class StateClient:
+    def __init__(self, cfg, rank):
+        self.cfg, self.rank = cfg, rank
+        self.context = zmq.asyncio.Context()
+        self.socket = None
+
+    def reset(self):
+        if self.socket is not None:
+            self.socket.close(linger=0)
+        self.socket = self.context.socket(zmq.REQ)
+        self.socket.setsockopt(zmq.MAXMSGSIZE, MAX_MESSAGE)
+        self.socket.connect(
+            f"tcp://{self.cfg.engine_state_host}:{self.cfg.engine_state_base_port + self.rank}"
+        )
+
+    async def call(self, body):
+        if self.socket is None:
+            self.reset()
+        try:
+            await asyncio.wait_for(
+                self.socket.send(msgpack.packb(body, use_bin_type=True)), self.cfg.engine_state_timeout_s
+            )
+            payload = await asyncio.wait_for(self.socket.recv(), self.cfg.engine_state_timeout_s)
+            response = msgpack.unpackb(payload, raw=False)
+            if (
+                not isinstance(response, dict)
+                or response.get("schema") != SCHEMA
+                or response.get("rank") != self.rank
+                or response.get("error")
+                or response.get("coverage") != "complete"
+                or not isinstance(response.get("engine_epoch"), str)
+                or type(response.get("revision")) is not int
+                or response["revision"] < 0
+            ):
+                raise ValueError(
+                    "unusable engine state: "
+                    + str(response.get("error") if isinstance(response, dict) else None)
+                )
+            if body.get("epoch") not in (None, response["engine_epoch"]):
+                raise ValueError("engine epoch changed")
+            return response
+        except BaseException:
+            self.reset()
+            raise
+
+    def close(self):
+        if self.socket is not None:
+            self.socket.close(linger=0)
+        self.context.destroy(linger=0)
+
+
+def add_descriptor(discovery, rank, record):
+    group, name, parent = record["group"], hash_id(record["hash"]), hash_id(record["parent"])
+    tokens, media = record["tokens"], record["media"]
+    if group not in discovery.cfg.group_modes or name is None or name == parent:
+        raise ValueError("invalid snapshot descriptor")
+    if not isinstance(media, list) or set(media) - {"GPU"} or not tokens:
+        raise ValueError("snapshot contains unsupported state")
+    token_bytes(tokens)
+    state = discovery.ranks[rank]
+    key = (group, name)
+    if key in state.nodes or len(state.nodes) >= discovery.cfg.max_nodes_per_rank:
+        raise ValueError("snapshot descriptors duplicate or exceed API capacity")
+    state.nodes[key] = Node(parent, tuple(tokens), set(media))
+    if parent is not None:
+        state.children[parent].add(key)
+    discovery._propagate(rank, [key])
+
+
+def commit_snapshot(discovery, staging, rank):
+    target = staging.ranks[rank]
+    if any(node.media and name not in target.content for (_, name), node in target.nodes.items()):
+        raise ValueError("snapshot lacks a resident prefix's ancestor descriptors")
+    previous = discovery.ranks[rank]
+    previous.recovering = True
+    for key in previous.published:
+        discovery.index.set(key, rank, NONE)
+        discovery._remove_depth(previous.key_depths[key])
+    for key, tier in target.published.items():
+        discovery.index.set(key, rank, tier)
+        discovery.depth_holders[target.key_depths[key]] += 1
+    target.recovery_generation = previous.recovery_generation
+    discovery.ranks[rank] = target
+    discovery.counters["snapshot_restored"] += 1
+
+
+class EngineStateSubscriber:
+    def __init__(self, cfg, discovery, rank, *, on_progress=None, client=None):
+        self.cfg, self.discovery, self.rank = cfg, discovery, rank
+        self.client = client or StateClient(cfg, rank)
+        self.on_progress = on_progress
+        self.epoch, self.revision = None, -1
+        self.contract = None
+
+    def verify(self, response):
+        contract = response["contract"]
+        validate_contract(contract, self.cfg)
+        if response.get("contract_sha256") != contract_digest(contract):
+            raise ValueError("layout contract digest differs")
+        if self.cfg.engine_contract is not None and contract != self.cfg.engine_contract:
+            raise ValueError("actual engine layout/weights differ from configured contract")
+        for state in self.discovery.ranks:
+            if state.layout_verified and getattr(state, "contract", contract) != contract:
+                raise ValueError("DP engines expose different actual layouts")
+        self.contract, self.epoch = contract, response["engine_epoch"]
+
+    def bind(self, state):
+        state.layout_verified = True
+        state.engine_epoch = self.epoch
+        state.contract = self.contract
+        state.coverage = "complete"
+        state.recovering = True
+
+    def apply_updates(self, discovery, response):
+        for sequence, events in response["updates"]:
+            if type(sequence) is not int or sequence != self.revision + 1:
+                raise ValueError("engine revision is not contiguous")
+            for event in events:
+                discovery.apply(self.rank, event)
+            if not discovery.ranks[self.rank].layout_verified:
+                raise ValueError("cache state invalidated; restore a new snapshot")
+            self.revision = sequence
+        if response["caught_up"] and self.revision != response["revision"]:
+            raise ValueError("engine watermark not reached")
+
+    async def restore(self):
+        self.discovery.clear_rank(self.rank, "engine_state_bootstrap")
+        hello = await self.client.call({"op": "hello"})
+        self.verify(hello)
+        snapshot = await self.client.call(dict(op="snapshot", epoch=self.epoch))
+        self.revision = snapshot["revision"]
+        staging = Discovery(self.cfg, ExactIndex(self.cfg.workers), require_layout=True)
+        self.bind(staging.ranks[self.rank])
+        offset = 0
+        while True:
+            page = await self.client.call(
+                dict(op="page", epoch=self.epoch, snapshot_id=snapshot["snapshot_id"], offset=offset)
+            )
+            if page["snapshot_revision"] != self.revision or page["next_offset"] != offset + len(
+                page["nodes"]
+            ):
+                raise ValueError("snapshot pagination changed revision")
+            for node in page["nodes"]:
+                add_descriptor(staging, self.rank, node)
+            offset = page["next_offset"]
+            if page["done"]:
+                break
+            if not page["nodes"]:
+                raise ValueError("empty nonterminal snapshot page")
+            await asyncio.sleep(0)
+        if offset != snapshot["nodes"]:
+            raise ValueError("incomplete snapshot")
+        while True:
+            response = await self.client.call(dict(op="poll", epoch=self.epoch, after=self.revision))
+            self.apply_updates(staging, response)
+            if response["caught_up"]:
+                break
+            await asyncio.sleep(0)
+        # No awaits while replacing rank slots: CP/DP and metadata become visible together.
+        commit_snapshot(self.discovery, staging, self.rank)
+        self.discovery.heartbeat(self.rank)
+        self.progress(response)
+
+    def progress(self, response):
+        if self.on_progress:
+            self.on_progress(
+                self.rank,
+                dict(
+                    response["progress"],
+                    engine_epoch=self.epoch,
+                    layout_sha256=contract_digest(self.contract),
+                    registry=response.get("registry"),
+                    received_monotonic=time.monotonic(),
+                    revision=self.revision,
+                ),
+            )
+
+    async def run(self):
+        try:
+            while True:
+                try:
+                    if self.revision < 0 or not self.discovery.ranks[self.rank].layout_verified:
+                        await self.restore()
+                    else:
+                        response = await self.client.call(
+                            dict(op="poll", epoch=self.epoch, after=self.revision)
+                        )
+                        if response["updates"]:
+                            self.discovery.ranks[self.rank].recovering = True
+                        self.apply_updates(self.discovery, response)
+                        if response["caught_up"]:
+                            self.discovery.heartbeat(self.rank)
+                            self.progress(response)
+                    await asyncio.sleep(self.cfg.engine_state_period_s)
+                except (ValueError, KeyError, TypeError, RuntimeError, TimeoutError, zmq.ZMQError) as exc:
+                    self.discovery.clear_rank(self.rank, "engine_state_error")
+                    self.discovery.ranks[self.rank].error = type(exc).__name__ + ": " + str(exc)
+                    self.revision = -1
+                    LOG.warning("KVCompass state rank %s: %s", self.rank, exc)
+                    await asyncio.sleep(0.5)
+        finally:
+            self.client.close()

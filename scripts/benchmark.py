@@ -378,6 +378,8 @@ if __name__ == "__main__":
     parser.add_argument("--expect-mode", choices=("shadow", "active"))
     parser.add_argument("--slo-ttft-ms", type=float)
     parser.add_argument("--slo-e2e-ms", type=float)
-    parser.add_argument("--expect-index", choices=("exact-reference", "native-ludo"))
+    parser.add_argument(
+        "--expect-index", choices=("exact-reference", "native-ludo", "native-ludo+membership")
+    )
     parser.add_argument("--output", default="results/benchmark.jsonl")
     asyncio.run(run(parser.parse_args()))

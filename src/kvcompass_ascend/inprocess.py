@@ -94,6 +94,10 @@ class InProcessRuntime:
             raise ValueError("affinity admission requires in-process active mode")
         if cfg.prefill_reservation_release == "completion" and mode != "active":
             raise ValueError("completion reservation requires in-process active mode")
+        if cfg.hbm_load_mode != "off" and mode != "active":
+            raise ValueError("engine-progress cost observation requires active lifecycle tracking")
+        if cfg.hbm_load_mode != "off" and (passthrough or prefix_learning_mode != "off"):
+            raise ValueError("keep progress costs separate from passthrough and prefix-learning experiments")
         if prefix_learning_mode not in ("off", "observe", "active"):
             raise ValueError("prefix learning accepts off/observe/active")
         if prefix_learning_mode != "off" and not (
@@ -138,7 +142,10 @@ class InProcessRuntime:
         self.active_disabled_by_file = bool(self.disable_file and self.disable_file.is_file())
         self.cfg = cfg
         self.discovery = Discovery(
-            cfg, make_index(cfg), on_invalidate=lambda detail: self.emit("discovery_invalidation", **detail)
+            cfg,
+            make_index(cfg),
+            on_invalidate=lambda detail: self.emit("discovery_invalidation", **detail),
+            require_layout=cfg.engine_state_enabled,
         )
         self.policy = RouterPolicy(cfg, self.discovery)
         self.policy.profile_enabled = True
@@ -156,6 +163,11 @@ class InProcessRuntime:
         self.native_pending = 0
         self.native_engine_inflight = []
         self.closed = False
+        self.client_verified = False
+        recovery = os.environ.get("KVCOMPASS_RECOVERY_REQUEST_FILE")
+        self.recovery_file = Path(recovery) if recovery else None
+        self.last_recovery_nonce = None
+        self.preemptions_seen = {}
         self.emit(
             "start",
             config_sha256=cfg.fingerprint(),
@@ -193,7 +205,25 @@ class InProcessRuntime:
             self.error("background_task", task.exception())
 
     async def _subscribe(self, rank):
-        await EventSubscriber(self.cfg, self.discovery, rank).run()
+        if self.cfg.engine_state_enabled:
+            from .engine_subscriber import EngineStateSubscriber
+
+            await EngineStateSubscriber(
+                self.cfg, self.discovery, rank, on_progress=self.engine_progress
+            ).run()
+        else:
+            await EventSubscriber(self.cfg, self.discovery, rank).run()
+
+    def engine_progress(self, rank, snapshot):
+        self.policy.update_engine_progress(rank, snapshot)
+        epoch = snapshot["engine_epoch"]
+        for rid in snapshot.get("preempted_request_ids", []):
+            key = (epoch, rid)
+            if key not in self.preemptions_seen:
+                self.preemptions_seen[key] = None
+                self.emit("engine_preemption", request_id=rid, engine_index=rank, engine_epoch=epoch)
+                if len(self.preemptions_seen) > 8192:
+                    self.preemptions_seen.pop(next(iter(self.preemptions_seen)))
 
     async def _metrics(self):
         # Periodic telemetry only. Dispatch does no HTTP, rendering or tokenization.
@@ -252,7 +282,7 @@ class InProcessRuntime:
         self.counters["observer_errors"] += 1
         LOG.warning("KVCOMPASS_SHADOW %s", self.last_error)
 
-    def before_select(self, client, request):
+    def attach_client(self, client):
         if (
             client.client_count != 1
             or client.client_index != 0
@@ -260,6 +290,10 @@ class InProcessRuntime:
             or len(client.core_engines) != self.cfg.workers
         ):
             raise ValueError("R2/R3 supports one API client and fixed internal DP ranks 0..workers-1")
+        self.client_verified = True
+
+    def before_select(self, client, request):
+        self.attach_client(client)
         start = time.perf_counter_ns()
         bypass = supported_request(request)
         text_eligible = supported_request(request, ignore_explicit=True) is None
@@ -279,6 +313,9 @@ class InProcessRuntime:
                 for e in client.core_engines
             ]
         decision = None
+        self.policy.current_output_tokens = getattr(request.sampling_params, "max_tokens", None)
+        engine_features = self.policy.collect_engine_features() if self.cfg.hbm_load_mode != "off" else None
+        self.policy.engine_forecast = None
         admission = None
         native_view = None
         learning = None
@@ -331,6 +368,8 @@ class InProcessRuntime:
             "prefix_sketch": prefix_sketch,
             "prefix_learning": learning,
             "decision": decision,
+            "engine_load_features": engine_features,
+            "engine_load_forecast": self.policy.engine_forecast,
             "admission": admission,
             "shadow_us": elapsed,
             "timing_us": {
@@ -405,6 +444,8 @@ class InProcessRuntime:
             dispatch_rank=rank,
             recommended_rank=decision.rank if decision else None,
             decision=decision.to_dict() if decision else None,
+            engine_load_features=record["engine_load_features"],
+            engine_load_forecast=record["engine_load_forecast"],
             admission=record["admission"],
             requested_output_tokens=record["requested_output_tokens"],
             shadow_us=record["shadow_us"],
@@ -528,9 +569,42 @@ class InProcessRuntime:
             self.emit("send_failed", request_id=request_id, error=type(exc).__name__)
 
     def snapshot(self):
+        checks = dict(
+            client_verified=self.client_verified,
+            observer_healthy=self.last_error is None and not self.closed,
+            index_healthy=getattr(self.discovery.index, "healthy", True),
+            metrics_fresh=self.policy.metrics_fresh(),
+            engine_views_verified=all(self.discovery.fresh(r) for r in range(self.cfg.workers)),
+            manual_enabled=not self.active_disabled_by_file,
+        )
+        ready = all(checks.values())
+        if self.cfg.hbm_load_mode == "active":
+            from .engine_load import scope_reason
+
+            features = self.policy.collect_engine_features()
+            model = self.cfg.hbm_load_model
+            checks["engine_progress_verified"] = (
+                scope_reason(self.cfg, features, model["min_prompt_tokens"], model["output_tokens"]) is None
+            )
+            ready = all(checks.values())
         return {
             "version": __version__,
             "mode": self.mode,
+            "readiness": dict(
+                ready=ready,
+                checks=checks,
+                disabled_reasons=[name for name, value in checks.items() if not value],
+            ),
+            "effective_active": ready
+            and self.mode == "active"
+            and not self.passthrough
+            and self.cfg.affinity_enabled,
+            "engine_state_enabled": self.cfg.engine_state_enabled,
+            "engine_contract_sha256": __import__("hashlib")
+            .sha256(json.dumps(self.cfg.engine_contract, sort_keys=True).encode())
+            .hexdigest()
+            if self.cfg.engine_contract
+            else None,
             "pid": os.getpid(),
             "started_at": self.started_at,
             "updated_at": time.time(),
@@ -539,6 +613,8 @@ class InProcessRuntime:
             "index_backend": self.discovery.index.name,
             "index": self.discovery.index.stats(),
             "process": process_sample(),
+            "discovery_memory": directory_memory(self.discovery),
+            "last_recovery_nonce": self.last_recovery_nonce,
             "counters": dict(self.counters),
             "pending_tracking": len(self.pending),
             "native_pending_last_observed": self.native_pending,
@@ -561,6 +637,8 @@ class InProcessRuntime:
             },
             "policy": self.cfg.policy,
             "load_model": self.cfg.load_model,
+            "hbm_load_mode": self.cfg.hbm_load_mode,
+            "hbm_load_model": self.cfg.hbm_load_model,
             "phase_load_model": self.cfg.phase_load_model,
             "beta_ms_per_token": list(self.cfg.beta_ms_per_token),
             "cache_pressure": self.policy.cache_pressure.snapshot(),
@@ -571,6 +649,7 @@ class InProcessRuntime:
                 "max_inflight_skew": self.cfg.affinity_max_inflight_skew,
             },
             "metrics_upstream": self.cfg.upstream,
+            "engine_progress": self.policy.engine_progress_status(),
             "event_endpoints": {
                 "host": self.cfg.event_host,
                 "event_base_port": self.cfg.event_base_port,
@@ -622,6 +701,18 @@ class InProcessRuntime:
             )
 
     def poll_control(self):
+        if self.recovery_file and self.recovery_file.is_file():
+            if self.recovery_file.stat().st_size > 1024:
+                raise ValueError("recovery nonce file exceeds 1 KiB")
+            nonce = self.recovery_file.read_text(encoding="utf-8").strip()
+            if nonce and nonce != self.last_recovery_nonce:
+                if not self.cfg.engine_state_enabled:
+                    raise ValueError("metadata recovery requires authoritative engine state")
+                self.last_recovery_nonce = nonce
+                for rank in range(self.cfg.workers):
+                    self.discovery.clear_rank(rank, "operator_recovery_probe")
+                self.counters["metadata_recovery_requests"] += 1
+                self.emit("metadata_recovery_request", nonce=nonce)
         disabled = bool(self.disable_file and self.disable_file.is_file())
         if disabled != self.active_disabled_by_file:
             self.active_disabled_by_file = disabled
@@ -630,6 +721,46 @@ class InProcessRuntime:
 
 # Preserve the R2 library import while using the same observer for both modes.
 ShadowRuntime = InProcessRuntime
+
+
+def directory_memory(discovery):
+    """Bounded-time sampling; total API RSS is authoritative, not the sum of these estimates."""
+    import itertools
+    import sys
+
+    now = time.monotonic()
+    previous = getattr(discovery, "_memory_sample", None)
+    if previous and now - previous[0] < 30:
+        return previous[1]
+    rows = []
+    for state in discovery.ranks:
+        sample = list(itertools.islice(state.nodes.values(), 128))
+        per_node = sum(
+            sys.getsizeof(n) + sys.getsizeof(n.tokens) + sys.getsizeof(n.media) + len(n.tokens) * 28
+            for n in sample
+        ) / max(1, len(sample))
+        rows.append(
+            dict(
+                nodes=len(state.nodes),
+                content_entries=len(state.content),
+                published=len(state.published),
+                sampled_nodes=len(sample),
+                descriptors_estimated_bytes=int(sys.getsizeof(state.nodes) + len(state.nodes) * per_node),
+                mappings_shallow_bytes=sum(
+                    sys.getsizeof(v)
+                    for v in (state.children, state.content, state.published, state.key_depths)
+                ),
+            )
+        )
+    result = dict(
+        per_rank=rows,
+        estimated_at=time.time(),
+        scope="128-node sample per rank every 30 s; "
+        "tokens use 28 B/int estimate, shared objects may be double counted. Not total RSS; "
+        "C++ allocations and EngineCore registry belong to separate processes.",
+    )
+    discovery._memory_sample = (now, result)
+    return result
 
 
 def process_sample():

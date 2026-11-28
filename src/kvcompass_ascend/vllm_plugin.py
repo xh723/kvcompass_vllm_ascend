@@ -1,6 +1,7 @@
 """Opt-in shadow/active plugin; original selector owns registration and exceptions."""
 
 import ast
+import asyncio
 import functools
 import hashlib
 import inspect
@@ -10,6 +11,26 @@ import textwrap
 import time
 
 LOG = logging.getLogger(__name__)
+
+
+def failed_readiness(mode, exc):
+    from . import __version__
+    from .native_build import save_progress
+
+    save_progress(
+        os.environ.get("KVCOMPASS_INPROCESS_STATUS", f"logs/inprocess_{mode}.status.json"),
+        dict(
+            version=__version__,
+            pid=os.getpid(),
+            mode=mode,
+            updated_at=time.time(),
+            effective_active=False,
+            readiness=dict(ready=False, disabled_reasons=["runtime_initialization_failed"]),
+            last_error=type(exc).__name__ + ": " + str(exc),
+        ),
+    )
+
+
 # AST digests from audited, pinned v0.30.0 core_client.py. Comments may differ.
 CONTRACT = {
     "get_core_engine_for_request": "97506f181edd5077586c678370bd7579f7236528cf0f281bb8818a45379ac7ac",
@@ -44,7 +65,7 @@ def observe(runtime, method, *args):
         runtime.timings.record(method, (time.perf_counter_ns() - started) / 1000)
 
 
-def install(cls, factory):
+def install(cls, factory, *, eager=False):
     """Keep native signatures, registration and exceptions; never retry a selector."""
     if cls.__dict__.get("_kvcompass_shadow_installed", False):
         return False
@@ -54,6 +75,7 @@ def install(cls, factory):
     original_abort = cls.abort_requests_async
     original_add = cls.add_request_async
     original_shutdown = cls.shutdown
+    original_init = cls.__init__
 
     def runtime(client):
         if not hasattr(client, "_kvcompass_shadow_runtime"):
@@ -63,6 +85,15 @@ def install(cls, factory):
                 LOG.exception("KVCOMPASS_SHADOW disabled for this client: %s", exc)
                 client._kvcompass_shadow_runtime = None
         return client._kvcompass_shadow_runtime
+
+    @functools.wraps(original_init)
+    def initialized(client, *args, **kwargs):
+        original_init(client, *args, **kwargs)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return  # Synchronous library callers may initialize on first selection.
+        runtime(client)
 
     @functools.wraps(original_select)
     def select(client, request):
@@ -129,6 +160,8 @@ def install(cls, factory):
     cls.abort_requests_async = abort
     cls.add_request_async = add
     cls.shutdown = shutdown
+    if eager:
+        cls.__init__ = initialized
     cls._kvcompass_shadow_installed = True
     return True
 
@@ -151,25 +184,34 @@ def register():
             from .config import Config
             from .inprocess import InProcessRuntime
 
-            cfg = Config.load(os.environ["KVCOMPASS_INPROCESS_CONFIG"])
-            state = InProcessRuntime(
-                cfg,
-                os.environ.get("KVCOMPASS_INPROCESS_LOG", f"logs/inprocess_{mode}.jsonl"),
-                os.environ.get("KVCOMPASS_INPROCESS_STATUS", f"logs/inprocess_{mode}.status.json"),
-                audit,
-                mode=mode,
-                budget_ms=float(os.environ.get("KVCOMPASS_SELECTION_BUDGET_MS", "10")),
-                max_prompt_tokens=int(os.environ.get("KVCOMPASS_MAX_PROMPT_TOKENS", "262144")),
-                max_query_cuts=int(os.environ.get("KVCOMPASS_MAX_QUERY_CUTS", "512")),
-                disable_file=os.environ.get("KVCOMPASS_ACTIVE_DISABLE_FILE", "logs/active.disable"),
-                passthrough=passthrough == "1",
-                prefix_audit_alignment=int(os.environ.get("KVCOMPASS_PREFIX_AUDIT_ALIGNMENT", "0")),
-                prefix_learning_mode=os.environ.get("KVCOMPASS_PREFIX_LEARNING", "off"),
-                prefix_learning_alignment=int(os.environ.get("KVCOMPASS_PREFIX_LEARNING_ALIGNMENT", "0")),
-            )
-            state.start()
-            return state
+            try:
+                cfg = Config.load(os.environ["KVCOMPASS_INPROCESS_CONFIG"])
+                state = InProcessRuntime(
+                    cfg,
+                    os.environ.get("KVCOMPASS_INPROCESS_LOG", f"logs/inprocess_{mode}.jsonl"),
+                    os.environ.get("KVCOMPASS_INPROCESS_STATUS", f"logs/inprocess_{mode}.status.json"),
+                    audit,
+                    mode=mode,
+                    budget_ms=float(os.environ.get("KVCOMPASS_SELECTION_BUDGET_MS", "10")),
+                    max_prompt_tokens=int(os.environ.get("KVCOMPASS_MAX_PROMPT_TOKENS", "262144")),
+                    max_query_cuts=int(os.environ.get("KVCOMPASS_MAX_QUERY_CUTS", "512")),
+                    disable_file=os.environ.get("KVCOMPASS_ACTIVE_DISABLE_FILE", "logs/active.disable"),
+                    passthrough=passthrough == "1",
+                    prefix_audit_alignment=int(os.environ.get("KVCOMPASS_PREFIX_AUDIT_ALIGNMENT", "0")),
+                    prefix_learning_mode=os.environ.get("KVCOMPASS_PREFIX_LEARNING", "off"),
+                    prefix_learning_alignment=int(os.environ.get("KVCOMPASS_PREFIX_LEARNING_ALIGNMENT", "0")),
+                )
+                state.attach_client(client)
+                state.start()
+                return state
+            except Exception as exc:
+                failed_readiness(mode, exc)
+                raise
 
-        install(DPLBAsyncMPClient, factory)
-    except Exception:
+        install(DPLBAsyncMPClient, factory, eager=True)
+    except Exception as exc:
+        try:
+            failed_readiness(mode, exc)
+        except Exception:
+            LOG.exception("Could not write disabled readiness status")
         LOG.exception("KVCOMPASS_SHADOW compatibility check failed; native selector retained")

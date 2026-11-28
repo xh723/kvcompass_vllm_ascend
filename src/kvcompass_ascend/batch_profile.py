@@ -101,8 +101,26 @@ def install(cls, *, get_context=None, record=None):
         except Exception as exc:
             # No inferred shapes on an unsupported runtime; inference still runs once.
             shape = dict(phase="unavailable", error=type(exc).__name__ + ": " + str(exc))
-        with record(PREFIX + json.dumps(shape, separators=(",", ":"))):
+        try:
+            scope = record(PREFIX + json.dumps(shape, separators=(",", ":")))
+            scope.__enter__()
+        except Exception:
+            runner._kvcompass_profile_errors = getattr(runner, "_kvcompass_profile_errors", 0) + 1
             return forward(runner, *args, **kwargs)
+        try:
+            result = forward(runner, *args, **kwargs)
+        except BaseException:
+            exc = sys.exc_info()
+            try:
+                scope.__exit__(*exc)
+            except Exception:
+                runner._kvcompass_profile_errors = getattr(runner, "_kvcompass_profile_errors", 0) + 1
+            raise
+        try:
+            scope.__exit__(None, None, None)
+        except Exception:
+            runner._kvcompass_profile_errors = getattr(runner, "_kvcompass_profile_errors", 0) + 1
+        return result
 
     cls.execute_model, cls._model_forward, cls._dummy_run = executed, labelled, dummy_run
     cls._kvcompass_batch_profile = True

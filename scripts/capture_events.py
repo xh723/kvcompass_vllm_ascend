@@ -21,7 +21,7 @@ async def capture(args):
     with output.open("w", encoding="utf-8") as stream:
 
         class CaptureSubscriber(EventSubscriber):
-            def _accept(self, sequence, payload):
+            def _accept(self, sequence, payload, *, verified=True):
                 if sequence <= self.sequence:
                     return
                 # Preserve msgpack bytes, including binary/int block hashes, without lossy JSON conversion.

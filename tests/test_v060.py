@@ -33,6 +33,7 @@ async def test_real_native_adapter_in_api_uses_keyless_result_and_actual_cache_f
 ):
     # Execute NativeIndex and pinned lifecycle methods; only compiled CP/DP are doubles.
     native = index.NativeIndex.__new__(index.NativeIndex)
+    native.membership = None
     native.workers, native.healthy, native.error, native.portability = (
         cfg.workers,
         True,

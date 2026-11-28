@@ -76,6 +76,10 @@ class RouterPolicy:
         self.profile_enabled = False
         self.trusted_token_ids = False
         self.lookup_timing_us = {}
+        self.engine_progress = [None] * cfg.workers
+        self.phase_entries = {}
+        self.engine_feature_snapshot = None
+        self.engine_forecast = None
 
     def update_metrics(self, text: str) -> None:
         self.running, self.waiting = parse_load_metrics(text, self.cfg.workers, pressure=self.cache_pressure)
@@ -196,6 +200,8 @@ class RouterPolicy:
             elif mode == "round_robin":
                 score = 0.0
             scores.append(score)
+        if any(not math.isfinite(v) for v in (*q, *scores, *forecasts, lam)):
+            raise ValueError("non-finite routing score; do not dispatch from an invalid estimate")
         start = self.rotation % self.cfg.workers
         self.rotation += 1
         rank = min(available, key=lambda r: (scores[r], (r - start) % self.cfg.workers))
@@ -212,7 +218,7 @@ class RouterPolicy:
                     - self.lookup_timing_us.get("index_and_holder_scan", 0),
                 ),
             }
-        return Decision(
+        decision = Decision(
             rank,
             matches,
             tiers,
@@ -224,6 +230,73 @@ class RouterPolicy:
             timing,
             forecasts if self.cfg.load_model == "calibrated_phase" else None,
         )
+        self.engine_forecast = None
+        if self.cfg.hbm_load_mode != "off":
+            from .engine_load import queues, scope_reason
+
+            reason = scope_reason(
+                self.cfg,
+                self.engine_feature_snapshot,
+                len(tokens),
+                getattr(self, "current_output_tokens", None),
+            )
+            if reason:
+                self.engine_forecast = dict(available=False, reason=reason)
+            else:
+                model = self.cfg.hbm_load_model
+                proposed_q = queues(model, self.engine_feature_snapshot)
+                proposed_lam = min(
+                    self.cfg.lambda_max, min(proposed_q[r] for r in available) / self.cfg.tau_ms
+                )
+                proposed_scores, proposed_forecast = [], []
+                for r in range(self.cfg.workers):
+                    reused = beliefs[r] * matches[r]
+                    residual = self.cfg.beta_ms_per_token[r] * (len(tokens) - reused)
+                    reload = self.cfg.gamma_ms_per_token * reused if tiers[r] == DRAM else 0
+                    common = self.cfg.network_ms[r] + proposed_q[r] + model["service_ms"][r] + reload
+                    proposed_forecast.append(common + residual)
+                    proposed_scores.append(common + (1 + proposed_lam) * residual)
+                if any(not math.isfinite(v) for v in (*proposed_q, *proposed_scores, *proposed_forecast)):
+                    raise ValueError("non-finite engine-progress estimate")
+                proposed_rank = min(
+                    available, key=lambda r: (proposed_scores[r], (r - start) % self.cfg.workers)
+                )
+                self.engine_forecast = dict(
+                    available=True,
+                    rank=proposed_rank,
+                    legacy_rank=rank,
+                    queue_ms=proposed_q,
+                    scores_ms=proposed_scores,
+                    first_token_estimates_ms=proposed_forecast,
+                    capacity_price=proposed_lam,
+                    mode=self.cfg.hbm_load_mode,
+                )
+                if self.cfg.hbm_load_mode == "active":
+                    decision.rank, decision.queue_ms = proposed_rank, proposed_q
+                    decision.scores_ms, decision.capacity_price = proposed_scores, proposed_lam
+                    decision.first_token_estimates_ms = proposed_forecast
+        if started:
+            total = (time.perf_counter_ns() - started) / 1000
+            decision.timing_us["total"] = total
+            decision.timing_us["queue_and_score"] = max(
+                0,
+                total
+                - self.lookup_timing_us.get("identity", 0)
+                - self.lookup_timing_us.get("index_and_holder_scan", 0),
+            )
+        return decision
+
+    def collect_engine_features(self):
+        from .engine_load import build_features
+
+        self.engine_feature_snapshot = build_features(
+            self.cfg,
+            self.engine_progress,
+            self.phase_entries,
+            self.native_inflight,
+            epochs=[r.engine_epoch for r in self.discovery.ranks],
+        )
+        return self.engine_feature_snapshot
 
     def reserve(self, request_id: str, decision: Decision, prompt_len: int, output_len: int) -> None:
         r = decision.rank
@@ -249,6 +322,29 @@ class RouterPolicy:
             ratio = min(1.0, max(0.0, actual_cached / claimed))
             alpha = self.cfg.belief_alpha
             self.belief[rank] = (1 - alpha) * self.belief[rank] + alpha * ratio
+
+    def update_engine_progress(self, rank, snapshot):
+        if type(rank) is not int or not 0 <= rank < self.cfg.workers:
+            raise ValueError("engine progress rank differs")
+        self.engine_progress[rank] = snapshot
+
+    def engine_progress_status(self):
+        now = time.monotonic()
+        return [
+            dict(
+                available=bool(value and value.get("available")),
+                engine_epoch=value.get("engine_epoch") if value else None,
+                revision=value.get("revision") if value else None,
+                received_age_s=max(0, now - value["received_monotonic"]) if value else None,
+                observed_age_s=max(0, now - value["observed_monotonic"])
+                if value and value.get("available")
+                else None,
+                request_count=len(value.get("requests", [])) if value else None,
+                registry=value.get("registry") if value else None,
+                reason=value.get("reason") if value else "not received",
+            )
+            for value in self.engine_progress
+        ]
 
 
 class HotReplicaPlanner:

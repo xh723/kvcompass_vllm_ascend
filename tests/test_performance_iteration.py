@@ -126,6 +126,7 @@ def test_arm_build_flags_and_unmodified_vendored_closure():
 
 def test_native_rejected_delta_disables_all_affinity_without_exact_fallback():
     native = NativeIndex.__new__(NativeIndex)
+    native.membership = None
     native.healthy, native.error = True, None
     native.workers, native.counters = 2, Counter()
     native.dp = SimpleNamespace(apply_delta=lambda d: False, lookup_packed=lambda k: 5)
@@ -144,6 +145,7 @@ def test_native_rejected_delta_disables_all_affinity_without_exact_fallback():
 
 def test_native_synchronous_rebuild_measures_snapshot_apply():
     native = NativeIndex.__new__(NativeIndex)
+    native.membership = None
     native.healthy, native.error = True, None
     native.counters = Counter()
     native.rebuild_total_ms = native.rebuild_max_ms = 0.0

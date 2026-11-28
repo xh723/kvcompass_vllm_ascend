@@ -64,6 +64,9 @@ REPAIRS = {
 
 
 def bundled_root():
+    installed = Path(__file__).resolve().parent / "_vendor/kvcompass"
+    if (installed / "source_manifest.json").is_file():
+        return installed
     return Path(__file__).resolve().parents[2] / "third_party/kvcompass"
 
 

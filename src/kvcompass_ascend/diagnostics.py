@@ -4,11 +4,13 @@ Opt in using --scheduler-cls kvcompass_ascend.diagnostics.InspectAsyncScheduler.
 This module is imported only by the vLLM engine, never by the CPU router.
 """
 
+import hashlib
 import json
 import multiprocessing
 import os
 import time
 import uuid
+from pathlib import Path
 
 from vllm.logger import init_logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -46,6 +48,13 @@ class InspectAsyncScheduler(AsyncScheduler):
             )
         process_name = multiprocessing.current_process().name
         rank, rank_source = resolve_dp_rank(self.parallel_config, process_name)
+        model_path = Path(str(getattr(self.vllm_config.model_config, "model", "unknown")))
+        model_config_path = model_path / "config.json"
+        config_sha = (
+            hashlib.sha256(model_config_path.read_bytes()).hexdigest()
+            if model_config_path.is_file()
+            else None
+        )
         record = {
             "engine_epoch": uuid.uuid4().hex,
             "engine_started_monotonic_ns": time.monotonic_ns(),
@@ -54,6 +63,18 @@ class InspectAsyncScheduler(AsyncScheduler):
             "configured_rank": self.parallel_config.data_parallel_rank,
             "process_name": process_name,
             "pid": os.getpid(),
+            "dp_size": getattr(self.parallel_config, "data_parallel_size", None),
+            "tp_size": getattr(self.parallel_config, "tensor_parallel_size", None),
+            "model_identity": {
+                "model": str(getattr(self.vllm_config.model_config, "model", "unknown")),
+                "dtype": str(getattr(self.vllm_config.model_config, "dtype", "unknown")),
+                "quantization": getattr(self.vllm_config.model_config, "quantization", None),
+                "config_sha256": config_sha,
+            },
+            "runtime_limits": {
+                name: getattr(self.scheduler_config, name, None)
+                for name in ("max_num_seqs", "max_num_batched_tokens", "max_model_len")
+            },
             "groups": groups,
             "mamba_cache_mode": self.cache_config.mamba_cache_mode,
             "enable_prefix_caching": self.cache_config.enable_prefix_caching,
@@ -94,6 +115,14 @@ class InspectAsyncScheduler(AsyncScheduler):
         checkpoint_groups = [group["group_idx"] for group in groups if group["kind"] == "mamba"]
         for pool in pools:
             install_pool_event_adapter(pool, checkpoint_groups)
+        state_enabled = os.environ.get("KVCOMPASS_ENGINE_STATE_ENABLED", "1")
+        if state_enabled not in ("0", "1"):
+            raise ValueError("KVCOMPASS_ENGINE_STATE_ENABLED must be 0/1")
+        record["engine_state_enabled"] = state_enabled == "1"
+        if state_enabled == "1":
+            from .engine_observer import install_engine_state
+
+            install_engine_state(self, record)
         if record["checkpoint_trace"]:
             trace_logger = init_logger("vllm.kvcompass_ascend.checkpoint")
             install_checkpoint_observer(

@@ -6,6 +6,26 @@ import json
 import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
+
+
+def finite_number(value, name, *, minimum=0, positive=False):
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number")
+    if value < minimum or (positive and value == minimum):
+        raise ValueError(f"{name} outside its permitted range")
+
+
+def positive_int(value, name, *, maximum=None):
+    if type(value) is not int or value <= 0 or (maximum is not None and value > maximum):
+        raise ValueError(f"{name} must be a positive integer within bounds")
+
+
+def strict_json(text):
+    def reject(value):
+        raise ValueError(f"non-finite JSON number: {value}")
+
+    return json.loads(text, parse_constant=reject)
 
 
 @dataclass
@@ -30,6 +50,16 @@ class Config:
     native_build_dir: str | None = None
     index_capacity: int = 65536
     max_nodes_per_rank: int = 131072
+    # Verified single-host state snapshots; legacy PUB remains an explicit compatibility mode.
+    engine_state_enabled: bool = True
+    engine_state_host: str = "127.0.0.1"
+    engine_state_base_port: int = 7557
+    engine_state_period_s: float = 0.1
+    engine_state_timeout_s: float = 2.0
+    engine_contract: dict | None = None
+    native_filter_bits: int = 0
+    hbm_load_mode: str = "off"
+    hbm_load_model: dict | None = None
     # Reclaim metadata after verified stream inactivity, not a periodic directory reset.
     metadata_ttl_s: float = 120.0
     event_ttl_s: float = 5.0
@@ -67,8 +97,15 @@ class Config:
 
     @classmethod
     def load(cls, path: str | Path) -> "Config":
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        raw["group_modes"] = {int(k): v for k, v in raw.get("group_modes", {}).items()}
+        raw = strict_json(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("configuration must be a JSON object")
+        modes = raw.get("group_modes", {})
+        if not isinstance(modes, dict) or any(not isinstance(k, str) or not k.isdecimal() for k in modes):
+            raise ValueError("group_modes keys must be nonnegative integer strings")
+        raw["group_modes"] = {int(k): v for k, v in modes.items()}
+        if len(raw["group_modes"]) != len(modes):
+            raise ValueError("duplicate numeric group IDs")
         obj = cls(**raw)
         obj.validate()
         return obj
@@ -76,6 +113,47 @@ class Config:
     def validate(self) -> None:
         from .load_model import validate_model
 
+        positive_int(self.workers, "workers", maximum=16)
+        for name in ("affinity_enabled", "cpu_enabled", "migration_enabled", "engine_state_enabled"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be boolean")
+        if not isinstance(self.namespace, str) or not self.namespace.strip():
+            raise ValueError("namespace must be nonempty")
+        if not isinstance(self.served_model, str) or not self.served_model.strip():
+            raise ValueError("served_model must be nonempty")
+        if self.engine_state_host not in ("127.0.0.1", "localhost"):
+            raise ValueError("engine state protocol supports this host's loopback only")
+        for name in ("event_base_port", "replay_base_port", "engine_state_base_port"):
+            positive_int(getattr(self, name), name, maximum=65536 - self.workers)
+        for name in ("index_capacity", "max_nodes_per_rank", "migration_hot_k", "migration_max_tokens"):
+            positive_int(getattr(self, name), name)
+        if type(self.native_filter_bits) is not int or self.native_filter_bits not in (0, 8, 12, 16, 24, 32):
+            raise ValueError("native_filter_bits must be 0/8/12/16/24/32")
+        if self.index_backend != "native" and self.native_filter_bits:
+            raise ValueError("membership filter applies only to native")
+        if self.engine_contract is not None:
+            from .engine_state import validate_contract
+
+            validate_contract(self.engine_contract, self)
+        if self.hbm_load_mode not in ("off", "observe", "active"):
+            raise ValueError("hbm_load_mode must be off/observe/active")
+        if self.hbm_load_mode != "off" and (
+            not self.engine_state_enabled
+            or self.load_model != "legacy"
+            or self.prefill_reservation_release != "first_token"
+            or self.affinity_admission_enabled
+            or self.policy != "kvcompass"
+            or not self.affinity_enabled
+            or self.cpu_enabled
+            or self.migration_enabled
+        ):
+            raise ValueError(
+                "HBM progress model requires verified engine state and first-token legacy baseline"
+            )
+        if self.hbm_load_model is not None or self.hbm_load_mode == "active":
+            from .engine_load import validate_engine_model
+
+            validate_engine_model(self)
         validate_model(self)
         if self.prefill_reservation_release not in ("first_token", "completion"):
             raise ValueError("prefill_reservation_release must be first_token or completion")
@@ -110,13 +188,19 @@ class Config:
             raise ValueError("affinity_max_inflight_skew must be null or a nonnegative integer")
         if self.affinity_admission_enabled and (self.load_model != "legacy" or self.policy != "kvcompass"):
             raise ValueError("affinity admission currently requires the legacy kvcompass policy")
-        if not 1 <= self.workers <= 16:
-            raise ValueError("this per-region 32-bit implementation supports 1..16 DP workers")
-        if self.cuts != sorted(set(self.cuts)) or not self.cuts or self.cuts[0] <= 0:
+        if (
+            not isinstance(self.cuts, list)
+            or not self.cuts
+            or any(type(c) is not int or c <= 0 for c in self.cuts)
+            or self.cuts != sorted(set(self.cuts))
+        ):
             raise ValueError("cuts must be positive, sorted, unique token lengths")
         if self.cut_mode not in ("fixed", "observed"):
             raise ValueError("cut_mode must be fixed or observed")
-        if any(g < 0 or m not in ("full", "checkpoint") for g, m in self.group_modes.items()):
+        if not isinstance(self.group_modes, dict) or any(
+            type(g) is not int or g < 0 or m not in ("full", "checkpoint")
+            for g, m in self.group_modes.items()
+        ):
             raise ValueError("group_modes must map group IDs to full or checkpoint")
         if self.affinity_enabled and not self.group_modes:
             raise ValueError("identify every runtime cache group before enabling affinity")
@@ -134,10 +218,14 @@ class Config:
             raise ValueError("unknown policy")
         for name in ("beta_ms_per_token", "network_ms"):
             values = getattr(self, name)
-            if len(values) != self.workers or any(not math.isfinite(x) or x < 0 for x in values):
+            if not isinstance(values, list) or len(values) != self.workers:
                 raise ValueError(f"{name} needs one nonnegative finite value per worker")
-        if min(self.beta_ms_per_token) <= 0 or self.tau_ms <= 0:
+            for value in values:
+                finite_number(value, name)
+        if min(self.beta_ms_per_token) <= 0:
             raise ValueError("beta and tau must be positive")
+        if self.hbm_load_mode != "off" and len(set(self.beta_ms_per_token)) != 1:
+            raise ValueError("HBM progress costs require the existing shared beta control")
         for name in (
             "event_ttl_s",
             "metadata_ttl_s",
@@ -147,9 +235,17 @@ class Config:
             "queue_ms_per_request",
             "index_capacity",
             "max_nodes_per_rank",
+            "tau_ms",
+            "engine_state_period_s",
+            "engine_state_timeout_s",
+            "migration_window_s",
+            "migration_cooldown_s",
+            "migration_idle_s",
         ):
-            if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
-                raise ValueError(f"{name} must be positive and finite")
+            finite_number(getattr(self, name), name, positive=True)
+        for name in ("running_ms_per_request", "gamma_ms_per_token", "lambda_max"):
+            finite_number(getattr(self, name), name)
+        finite_number(self.belief_alpha, "belief_alpha", positive=True)
         if not math.isfinite(self.running_ms_per_request) or self.running_ms_per_request < 0:
             raise ValueError("running_ms_per_request must be finite and nonnegative")
         if not 0 < self.belief_alpha <= 1 or self.lambda_max < 0 or self.gamma_ms_per_token < 0:
@@ -158,7 +254,11 @@ class Config:
             raise ValueError("CPU tier requires a measured positive gamma_ms_per_token")
         if self.migration_enabled and not self.affinity_enabled:
             raise ValueError("migration requires verified cache discovery")
-        if not self.upstream.startswith(("http://", "https://")):
+        if (
+            not isinstance(self.upstream, str)
+            or urlsplit(self.upstream).scheme not in ("http", "https")
+            or not urlsplit(self.upstream).hostname
+        ):
             raise ValueError("upstream must be an HTTP URL")
 
     def to_dict(self) -> dict:
@@ -170,6 +270,20 @@ class Config:
             result.pop("affinity_native_pressure_guard")
         if not self.affinity_native_gain_guard:
             result.pop("affinity_native_gain_guard")
+        defaults = dict(
+            engine_state_enabled=True,
+            engine_state_host="127.0.0.1",
+            engine_state_base_port=7557,
+            engine_state_period_s=0.1,
+            engine_state_timeout_s=2.0,
+            engine_contract=None,
+            native_filter_bits=0,
+            hbm_load_mode="off",
+            hbm_load_model=None,
+        )
+        for name, value in defaults.items():
+            if result[name] == value:
+                result.pop(name)
         return result
 
     def fingerprint(self) -> str:
@@ -196,6 +310,8 @@ def with_shared_beta(cfg: Config) -> Config:
         and cfg.phase_load_model is None
         and cfg.policy == "kvcompass"
         and cfg.index_backend == "exact"
+        and cfg.hbm_load_mode == "off"
+        and cfg.hbm_load_model is None
         and cfg.affinity_enabled
         and cfg.prefill_reservation_release == "first_token"
         and not cfg.affinity_admission_enabled

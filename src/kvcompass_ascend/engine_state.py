@@ -1,0 +1,397 @@
+"""Loopback-only, epoch-scoped engine metadata. No NPU reads, cache allocation or inferred tokens."""
+
+import copy
+import hashlib
+import json
+import threading
+import time
+import uuid
+from collections import OrderedDict, deque
+
+import msgpack
+import zmq
+
+from .events import hash_id
+from .index import token_bytes
+
+SCHEMA = "kvcompass-engine-state-v1"
+MAX_MESSAGE = 16 * 1024 * 1024
+
+
+def layout_contract(layout):
+    groups = []
+    seen = set()
+    for group in layout["groups"]:
+        index, kind, block = group["group_idx"], group["kind"], group["block_size"]
+        if (
+            type(index) is not int
+            or index < 0
+            or index in seen
+            or kind not in ("full_attention", "mamba")
+            or type(block) is not int
+            or block <= 0
+        ):
+            raise ValueError("unsupported or duplicate cache group")
+        seen.add(index)
+        groups.append(
+            {
+                k: copy.deepcopy(group.get(k))
+                for k in (
+                    "group_idx",
+                    "kind",
+                    "block_size",
+                    "layers",
+                    "page_size_bytes",
+                    "dtype",
+                    "state_dtypes",
+                    "state_content_size_bytes",
+                    "prefill_checkpoint_alignment",
+                    "num_prefill_checkpoint_blocks",
+                )
+            }
+        )
+    if not groups or not layout.get("enable_prefix_caching"):
+        raise ValueError("engine state requires prefix caching and known groups")
+    geometry = layout["cache_geometry"]
+    for key in ("hash_block_size", "scheduler_block_size", "hit_alignment_tokens"):
+        if type(geometry.get(key)) is not int or geometry[key] <= 0:
+            raise ValueError("missing actual cache geometry")
+    return dict(
+        schema="engine-layout-v1",
+        groups=sorted(groups, key=lambda g: g["group_idx"]),
+        geometry={
+            k: geometry[k] for k in ("hash_block_size", "scheduler_block_size", "hit_alignment_tokens")
+        },
+        mamba_cache_mode=layout.get("mamba_cache_mode"),
+        enable_prefix_caching=True,
+        model_identity=copy.deepcopy(layout.get("model_identity")),
+        runtime_limits=copy.deepcopy(layout.get("runtime_limits")),
+        pool_blocks=layout.get("capacity", {}).get("num_blocks"),
+        retention={
+            key: layout.get("checkpoint_retention", {}).get(key)
+            for key in (
+                "mode",
+                "contract_revision",
+                "configured_interval",
+                "resolved_interval",
+                "effective_after",
+            )
+        },
+        replacement=layout.get("cache_replacement", {}).get("mode", "native"),
+        workers=layout.get("dp_size"),
+        tensor_parallel_size=layout.get("tp_size"),
+    )
+
+
+def contract_digest(contract):
+    return hashlib.sha256(json.dumps(contract, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def validate_contract(contract, cfg):
+    if not isinstance(contract, dict) or contract.get("schema") != "engine-layout-v1":
+        raise ValueError("invalid engine layout contract")
+    modes = {}
+    for group in contract.get("groups", []):
+        index = group.get("group_idx")
+        if type(index) is not int or index < 0 or index in modes:
+            raise ValueError("duplicate or invalid contracted group")
+        if group.get("kind") not in ("full_attention", "mamba"):
+            raise ValueError("unsupported contracted group")
+        if type(group.get("block_size")) is not int or group["block_size"] <= 0:
+            raise ValueError("invalid actual group block size")
+        modes[index] = "full" if group["kind"] == "full_attention" else "checkpoint"
+    if modes != cfg.group_modes:
+        raise ValueError("actual required cache groups differ from configuration")
+    if not contract.get("enable_prefix_caching"):
+        raise ValueError("actual engine prefix cache disabled")
+    geometry = contract.get("geometry", {})
+    if any(
+        type(geometry.get(key)) is not int or geometry[key] <= 0
+        for key in ("hash_block_size", "scheduler_block_size", "hit_alignment_tokens")
+    ):
+        raise ValueError("invalid actual geometry")
+    if contract.get("workers") not in (None, cfg.workers):
+        raise ValueError("engine DP topology differs")
+    if "checkpoint" in modes.values() and contract.get("mamba_cache_mode") != "align":
+        raise ValueError("hybrid state requires align mode")
+    contract_digest(contract)
+
+
+class EngineRegistry:
+    """Descriptors retained while resident states need them; bounded revision log and snapshot leases."""
+
+    def __init__(
+        self,
+        layout,
+        *,
+        max_nodes=262144,
+        log_bytes=32 * 1024 * 1024,
+        log_entries=8192,
+        max_token_ids=8 * 1024 * 1024,
+    ):
+        self.layout = copy.deepcopy(layout)
+        self.contract = layout_contract(layout)
+        self.epoch = layout["engine_epoch"]
+        self.rank = layout["rank"]
+        self.max_nodes, self.log_bytes, self.log_entries = max_nodes, log_bytes, log_entries
+        self.nodes, self.log, self.leases = {}, deque(), OrderedDict()
+        self.revision, self.log_size = 0, 0
+        self.error = None
+        self.removals_since_compact = 0
+        self.token_ids, self.max_token_ids = 0, max_token_ids
+        self.progress = {"available": False, "reason": "not yet sampled"}
+        self.lock = threading.RLock()
+
+    def fail(self, exc):
+        with self.lock:
+            self.error = type(exc).__name__ + ": " + str(exc)
+
+    def _apply(self, event):
+        kind = event.get("type")
+        if kind == "AllBlocksCleared":
+            self.nodes.clear()
+            self.token_ids = 0
+            return
+        group, medium = event.get("group_idx"), event.get("medium")
+        if group not in {g["group_idx"] for g in self.contract["groups"]}:
+            raise ValueError("event cache group outside actual layout")
+        if medium != "GPU" or event.get("locality") == "REMOTE" or event.get("ownership"):
+            return
+        if kind == "BlockRemoved":
+            for raw in event["block_hashes"]:
+                key = (group, hash_id(raw))
+                if key in self.nodes:
+                    self.nodes[key] = {**self.nodes[key], "media": []}
+            return
+        if kind != "BlockStored":
+            raise ValueError("unsupported engine cache event")
+        if (
+            event.get("lora_id") not in (None, 0)
+            or event.get("lora_name")
+            or any(event.get("extra_keys") or [])
+        ):
+            return
+        hashes, tokens, block = event["block_hashes"], event["token_ids"], event["block_size"]
+        if type(block) is not int or block <= 0 or len(tokens) != block * len(hashes):
+            raise ValueError("invalid normalized cache range")
+        token_bytes(tokens)
+        parent = event.get("parent_block_hash")
+        for index, raw in enumerate(hashes):
+            key = (group, hash_id(raw))
+            if key[1] is None or key[1] == hash_id(parent):
+                raise ValueError("invalid engine hash chain")
+            node = dict(
+                group=group,
+                hash=raw,
+                parent=parent,
+                tokens=tuple(tokens[index * block : (index + 1) * block]),
+                media=["GPU"],
+            )
+            old = self.nodes.get(key)
+            if old and any(old[k] != node[k] for k in ("parent", "tokens")):
+                raise ValueError("ambiguous engine descriptor")
+            if old:
+                node["tokens"] = old["tokens"]
+            else:
+                self.token_ids += len(node["tokens"])
+            self.nodes[key] = node
+            parent = raw
+
+    def compact(self):
+        """Keep nonresident ancestors; never reconstruct a token sequence from a hash."""
+        by_hash = {}
+        for key, node in self.nodes.items():
+            by_hash.setdefault(key[1], []).append(node)
+        needed = {key[1] for key, node in self.nodes.items() if node["media"]}
+        pending = list(needed)
+        while pending:
+            for node in by_hash.get(pending.pop(), ()):
+                parent = hash_id(node["parent"])
+                if parent is not None and parent not in needed:
+                    needed.add(parent)
+                    pending.append(parent)
+        self.nodes = {key: node for key, node in self.nodes.items() if key[1] in needed}
+        self.token_ids = sum(len(node["tokens"]) for node in self.nodes.values())
+
+    def ingest(self, events):
+        if not events:
+            return
+        with self.lock:
+            if self.error:
+                return
+            try:
+                for event in events:
+                    self._apply(event)
+                self.removals_since_compact += sum(
+                    len(e["block_hashes"]) for e in events if e["type"] == "BlockRemoved"
+                )
+                if (
+                    len(self.nodes) > self.max_nodes
+                    or self.token_ids > self.max_token_ids
+                    or self.removals_since_compact >= max(256, len(self.nodes) // 4)
+                ):
+                    self.compact()
+                    self.removals_since_compact = 0
+                if len(self.nodes) > self.max_nodes:
+                    raise ValueError("resident descriptor capacity exceeded")
+                if self.token_ids > self.max_token_ids:
+                    raise ValueError("resident descriptor token budget exceeded")
+                batch, size = [], 0
+                for event in self.fragments(events):
+                    event_size = len(msgpack.packb(event, use_bin_type=True))
+                    if batch and size + event_size > 1024 * 1024:
+                        self.append_log(batch)
+                        batch, size = [], 0
+                    batch.append(event)
+                    size += event_size
+                if batch:
+                    self.append_log(batch)
+                while self.log and (len(self.log) > self.log_entries or self.log_size > self.log_bytes):
+                    self.log_size -= len(self.log.popleft()[1])
+            except Exception as exc:
+                self.fail(exc)
+
+    def append_log(self, events):
+        packed = msgpack.packb(events, use_bin_type=True)
+        self.revision += 1
+        self.log.append((self.revision, packed))
+        self.log_size += len(packed)
+
+    @staticmethod
+    def fragments(events):
+        for event in events:
+            if event["type"] != "BlockStored":
+                yield event
+                continue
+            parent, size = event.get("parent_block_hash"), event["block_size"]
+            for index, raw in enumerate(event["block_hashes"]):
+                extra = event.get("extra_keys")
+                yield {
+                    **event,
+                    "block_hashes": [raw],
+                    "parent_block_hash": parent,
+                    "token_ids": event["token_ids"][index * size : (index + 1) * size],
+                    "extra_keys": extra[index : index + 1] if extra else None,
+                }
+                parent = raw
+
+    def request(self, body):
+        with self.lock:
+            now = time.monotonic()
+            self.leases = OrderedDict((k, v) for k, v in self.leases.items() if now - v["time"] < 15)
+            result = dict(
+                schema=SCHEMA,
+                rank=self.rank,
+                engine_epoch=self.epoch,
+                revision=self.revision,
+                error=self.error,
+                coverage="complete" if not self.error else "unavailable",
+                registry=dict(
+                    descriptors=len(self.nodes),
+                    token_ids=self.token_ids,
+                    token_budget=self.max_token_ids,
+                    revision_log_bytes=self.log_size,
+                    revision_log_entries=len(self.log),
+                    snapshot_leases=len(self.leases),
+                ),
+            )
+            if body.get("epoch") not in (None, self.epoch):
+                return {**result, "error": "epoch_changed"}
+            kind = body.get("op")
+            if kind == "hello":
+                return {
+                    **result,
+                    "contract": self.contract,
+                    "contract_sha256": contract_digest(self.contract),
+                }
+            if kind == "snapshot":
+                self.compact()
+                token = uuid.uuid4().hex
+                self.leases[token] = dict(time=now, revision=self.revision, nodes=list(self.nodes.values()))
+                while len(self.leases) > 4:
+                    self.leases.popitem(last=False)
+                return {**result, "snapshot_id": token, "nodes": len(self.nodes)}
+            if kind == "page":
+                lease = self.leases.get(body.get("snapshot_id"))
+                offset = body.get("offset", 0)
+                if lease is None or type(offset) is not int or not 0 <= offset <= len(lease["nodes"]):
+                    return {**result, "error": "snapshot_expired_or_invalid"}
+                rows = lease["nodes"][offset : offset + 64]
+                return {
+                    **result,
+                    "snapshot_revision": lease["revision"],
+                    "nodes": rows,
+                    "next_offset": offset + len(rows),
+                    "done": offset + len(rows) == len(lease["nodes"]),
+                }
+            if kind == "poll":
+                after = body.get("after")
+                if type(after) is not int or not 0 <= after <= self.revision:
+                    return {**result, "error": "invalid_revision"}
+                if after < self.revision and (not self.log or self.log[0][0] > after + 1):
+                    return {**result, "error": "revision_gap"}
+                rows, size = [], 0
+                for revision, packed in self.log:
+                    if revision > after:
+                        if rows and size + len(packed) > 2 * 1024 * 1024:
+                            break
+                        rows.append([revision, msgpack.unpackb(packed, raw=False)])
+                        size += len(packed)
+                        if len(rows) == 128:
+                            break
+                return {
+                    **result,
+                    "updates": rows,
+                    "caught_up": not rows or rows[-1][0] == self.revision,
+                    "progress": copy.deepcopy(self.progress),
+                }
+            return {**result, "error": "unsupported_operation"}
+
+
+class EngineStateServer:
+    """Thread reads immutable host metadata, never scheduler objects or device tensors."""
+
+    def __init__(self, registry, port):
+        self.registry, self.port = registry, port
+        self.stop_event, self.ready = threading.Event(), threading.Event()
+        self.error = None
+        self.thread = threading.Thread(target=self._serve, name="kvcompass-engine-state", daemon=True)
+
+    def start(self):
+        self.thread.start()
+        if not self.ready.wait(3) or self.error:
+            raise RuntimeError("engine state server failed: " + str(self.error))
+
+    def _serve(self):
+        context = zmq.Context()
+        socket = context.socket(zmq.REP)
+        socket.setsockopt(zmq.LINGER, 0)
+        socket.setsockopt(zmq.MAXMSGSIZE, MAX_MESSAGE)
+        socket.setsockopt(zmq.SNDTIMEO, 1000)
+        try:
+            socket.bind(f"tcp://127.0.0.1:{self.port}")
+            self.ready.set()
+            while not self.stop_event.is_set():
+                if not socket.poll(100):
+                    continue
+                try:
+                    body = msgpack.unpackb(socket.recv(), raw=False)
+                    if not isinstance(body, dict):
+                        raise ValueError("request must be a map")
+                    result = msgpack.packb(self.registry.request(body), use_bin_type=True)
+                    if len(result) > MAX_MESSAGE:
+                        raise ValueError("state response exceeds limit")
+                except Exception as exc:
+                    result = msgpack.packb({"error": type(exc).__name__ + ": " + str(exc)}, use_bin_type=True)
+                socket.send(result)
+        except Exception as exc:
+            self.error = str(exc)
+            self.ready.set()
+        finally:
+            socket.close()
+            context.destroy(linger=0)
+
+    def close(self):
+        self.stop_event.set()
+        if self.thread.is_alive():
+            self.thread.join(timeout=2)

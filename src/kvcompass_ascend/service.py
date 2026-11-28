@@ -120,8 +120,10 @@ def create_app(cfg, *, start_background: bool = True, http_client=None) -> FastA
         raise ValueError("affinity admission requires the in-process active path")
     if cfg.load_model != "legacy":
         raise ValueError("calibrated phase model requires the in-process active path")
+    if cfg.hbm_load_mode != "off":
+        raise ValueError("engine-progress costs require API-local phase and request identities")
     cfg.validate()
-    discovery = Discovery(cfg, make_index(cfg))
+    discovery = Discovery(cfg, make_index(cfg), require_layout=cfg.engine_state_enabled)
     policy = RouterPolicy(cfg, discovery)
     planner = HotReplicaPlanner(cfg, policy)
     config_sha256 = cfg.fingerprint()
@@ -150,7 +152,15 @@ def create_app(cfg, *, start_background: bool = True, http_client=None) -> FastA
         if start_background:
             tasks.add(asyncio.create_task(scrape_loop(client)))
             for rank in range(cfg.workers):
-                tasks.add(asyncio.create_task(EventSubscriber(cfg, discovery, rank).run()))
+                if cfg.engine_state_enabled:
+                    from .engine_subscriber import EngineStateSubscriber
+
+                    subscriber = EngineStateSubscriber(
+                        cfg, discovery, rank, on_progress=policy.update_engine_progress
+                    )
+                else:
+                    subscriber = EventSubscriber(cfg, discovery, rank)
+                tasks.add(asyncio.create_task(subscriber.run()))
         try:
             yield
         finally:

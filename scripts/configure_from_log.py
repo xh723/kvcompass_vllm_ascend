@@ -24,6 +24,10 @@ def retarget_base(cfg, *, workers, served_model, namespace):
         or cfg.prefill_reservation_release != "first_token"
         or cfg.cpu_enabled
         or cfg.migration_enabled
+        or cfg.engine_contract is not None
+        or cfg.hbm_load_mode != "off"
+        or cfg.hbm_load_model is not None
+        or cfg.native_filter_bits
     ):
         raise ValueError("retarget requires an unbound base with no verified groups or other experiments")
     if not served_model.strip() or not namespace.strip() or namespace == cfg.namespace:
@@ -67,6 +71,13 @@ def generate_config(cfg, text):
     cfg.group_modes = modes
     cfg.cut_mode = "observed" if "checkpoint" in modes.values() else "fixed"
     cfg.affinity_enabled = True
+    if all(layout.get("engine_state_enabled") for layout in layouts.values()):
+        from kvcompass_ascend.engine_state import layout_contract
+
+        contracts = [layout_contract(layout) for layout in layouts.values()]
+        if any(contract != contracts[0] for contract in contracts):
+            raise ValueError("DP state contracts differ")
+        cfg.engine_contract = contracts[0]
     cfg.validate()
     return cfg
 

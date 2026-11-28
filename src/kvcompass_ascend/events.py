@@ -53,10 +53,16 @@ class RankEvidence:
         self.last_sync = 0.0
         self.reset_at = time.monotonic()
         self.unknown_groups: set[int] = set()
+        self.recovering = False
+        self.recovery_generation = 0
+        self.layout_verified = False
+        self.engine_epoch = None
+        self.coverage = "legacy-event-suffix"
+        self.error = None
 
 
 class Discovery:
-    def __init__(self, cfg, index, *, on_invalidate=None):
+    def __init__(self, cfg, index, *, on_invalidate=None, require_layout=False):
         self.cfg = cfg
         self.index = index
         self.ranks = [RankEvidence() for _ in range(cfg.workers)]
@@ -64,6 +70,7 @@ class Discovery:
         self.observed_groups: dict[int, dict] = {}
         self.depth_holders: Counter[int] = Counter()
         self.on_invalidate = on_invalidate
+        self.require_layout = require_layout
         self.invalidations = [Counter() for _ in range(cfg.workers)]
         self.last_invalidations = [None] * cfg.workers
         self.event_hash_observations = [defaultdict(Counter) for _ in range(cfg.workers)]
@@ -82,6 +89,8 @@ class Discovery:
             self.index.set(key, rank, NONE)
             self._remove_depth(state.key_depths[key])
         self.ranks[rank] = RankEvidence()
+        self.ranks[rank].recovery_generation = state.recovery_generation + 1
+        self.ranks[rank].recovering = True
         self.counters[reason] += 1
         self.invalidations[rank][reason] += 1
         self.last_invalidations[rank] = detail
@@ -90,6 +99,7 @@ class Discovery:
 
     def heartbeat(self, rank: int) -> None:
         self.ranks[rank].last_sync = time.monotonic()
+        self.ranks[rank].recovering = False
 
     def _remove_depth(self, depth: int) -> None:
         self.depth_holders[depth] -= 1
@@ -102,7 +112,12 @@ class Discovery:
 
     def fresh(self, rank: int) -> bool:
         state = self.ranks[rank]
-        return not state.unknown_groups and time.monotonic() - state.last_sync <= self.cfg.event_ttl_s
+        return (
+            not state.recovering
+            and not state.unknown_groups
+            and (not self.require_layout or (state.layout_verified and state.coverage == "complete"))
+            and time.monotonic() - state.last_sync <= self.cfg.event_ttl_s
+        )
 
     def expire(self) -> None:
         now = time.monotonic()
@@ -257,6 +272,8 @@ class Discovery:
             tiers.append(min(values.values()))
         else:
             tier = max(tiers) if tiers else NONE
+        if self.require_layout and not state.layout_verified:
+            tier = NONE
         if tier:
             state.published[key] = tier
             if not previous:
@@ -333,6 +350,12 @@ class Discovery:
                     "time_since_reset_s": max(0, now - s.reset_at),
                     "invalidations": dict(self.invalidations[r]),
                     "last_invalidation": self.last_invalidations[r],
+                    "recovering": s.recovering,
+                    "recovery_generation": s.recovery_generation,
+                    "layout_verified": s.layout_verified,
+                    "engine_epoch": s.engine_epoch,
+                    "coverage": s.coverage,
+                    "state_error": s.error,
                     **self.explain_rank(r),
                 }
                 for r, s in enumerate(self.ranks)
@@ -367,7 +390,7 @@ class EventSubscriber:
         self.monitor = self.sub.get_monitor_socket(events=zmq.EVENT_CONNECTED | zmq.EVENT_DISCONNECTED)
         self.sub.connect(f"tcp://{cfg.event_host}:{cfg.event_base_port + rank}")
 
-    def _accept(self, sequence: int, payload: bytes) -> None:
+    def _accept(self, sequence: int, payload: bytes, *, verified=True) -> None:
         if sequence <= self.sequence:
             return
         events = decode_batch(payload, self.rank)
@@ -375,9 +398,12 @@ class EventSubscriber:
             self.discovery.apply(self.rank, event)
         self.sequence = sequence
         self.last_timestamp = float(msgpack.unpackb(payload, raw=False)[0])
-        self.discovery.heartbeat(self.rank)
+        if verified:
+            self.discovery.heartbeat(self.rank)
 
     async def replay(self) -> None:
+        if self.sequence < 0 or not self.discovery.ranks[self.rank].last_sync:
+            self.discovery.ranks[self.rank].recovering = True
         socket = self.context.socket(zmq.DEALER)
         socket.setsockopt(zmq.LINGER, 0)
         socket.connect(f"tcp://{self.cfg.event_host}:{self.cfg.replay_base_port + self.rank}")
@@ -389,16 +415,19 @@ class EventSubscriber:
                     raise ValueError("invalid replay envelope")
                 _, topic, seq_bytes, payload = frames
                 if seq_bytes == END_SEQ:
+                    if topic != b"" or payload != b"":
+                        raise ValueError("invalid replay END marker")
                     self.discovery.heartbeat(self.rank)
                     return
                 if topic != self.cfg.topic.encode() or len(seq_bytes) != 8:
                     raise ValueError("invalid replay topic/sequence")
                 sequence = int.from_bytes(seq_bytes, "big")
+                self.discovery.ranks[self.rank].recovering = True
                 if sequence > self.sequence + 1:
                     # Replay buffer no longer contains the gap. Forget old claims,
                     # then learn only complete chains available in the retained suffix.
                     self.discovery.clear_rank(self.rank, "unrecoverable_gap")
-                self._accept(sequence, payload)
+                self._accept(sequence, payload, verified=False)
         finally:
             socket.close()
 
@@ -433,6 +462,7 @@ class EventSubscriber:
                         self.sequence = -1
                         self.last_timestamp = 0.0
                     if sequence > self.sequence + 1:
+                        self.discovery.ranks[self.rank].recovering = True
                         await self.replay()
                     if sequence > self.sequence + 1:
                         self.discovery.clear_rank(self.rank, "unrecoverable_gap")

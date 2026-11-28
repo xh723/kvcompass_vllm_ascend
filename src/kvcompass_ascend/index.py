@@ -8,7 +8,8 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from .native_build import binding_portability
+from .membership import MembershipFilter
+from .native_build import binding_portability, bundled_root
 
 NONE, HBM, DRAM = 0, 1, 2
 KEY_MASK = (1 << 63) - 1
@@ -80,6 +81,8 @@ class ExactIndex:
             "backend": self.name,
             "live_entries": len(self.values),
             "python_mapping_bytes_shallow": sys.getsizeof(self.values),
+            "key_value_bytes_estimate": 64 * len(self.values),
+            "memory_scope": "Shallow mapping plus 64 B/entry estimate; total API RSS includes all components",
         }
 
 
@@ -89,11 +92,7 @@ class NativeIndex:
     name = "native-ludo"
 
     def __init__(self, cfg):
-        root = (
-            Path(cfg.original_root).resolve()
-            if cfg.original_root
-            else (Path(__file__).resolve().parents[2] / "third_party/kvcompass")
-        )
+        root = Path(cfg.original_root).resolve() if cfg.original_root else bundled_root()
         if not (root / "realmachine/src/ludo/authority_table.py").is_file():
             raise RuntimeError(
                 "native Ludo source missing; set original_root or use the bundled source checkout"
@@ -130,6 +129,11 @@ class NativeIndex:
         self.healthy, self.error = True, None
         self.rebuild_total_ms = self.rebuild_max_ms = self.set_total_ms = self.set_max_ms = 0.0
         self.snapshot_bytes = 0
+        bits = getattr(cfg, "native_filter_bits", 0)
+        self.membership = MembershipFilter(cfg.index_capacity, bits) if bits else None
+        self.membership_dirty = 0
+        if self.membership:
+            self.name = "native-ludo+membership"
         self._apply(self.delta_cls(kind="snapshot", snapshot=self.cp.serialize_dp()))
 
     def _apply(self, delta) -> None:
@@ -139,6 +143,9 @@ class NativeIndex:
         self.counters["delta_" + delta.kind] += 1
         if delta.kind == "snapshot":
             self.snapshot_bytes = len(delta.snapshot)
+            if self.membership:
+                self.membership.rebuild(k for k, v in self.cp._live_state.items() if v)
+                self.membership_dirty = 0
 
     def rebuild(self, target_capacity=None) -> None:
         """Synchronous CP resize + atomic DP snapshot apply; measure the whole pause."""
@@ -166,6 +173,7 @@ class NativeIndex:
             return
         started = time.perf_counter()
         try:
+            previous = self.cp._live_state.get(key, 0) if self.membership else 0
             result = self.cp.apply_slot_change(key, rank, tier)
             if result.delta:
                 self._apply(result.delta)
@@ -173,6 +181,17 @@ class NativeIndex:
                 # Single CPU event loop, synchronous rebuild; profile before scale-up.
                 self.counters["automatic_rebuilds"] += 1
                 self.rebuild()
+            if self.membership:
+                current = self.cp._live_state.get(key, 0)
+                if current and not previous:
+                    self.membership.add(key)
+                elif previous and not current:
+                    self.membership_dirty += 1
+                    if not self.cp._live_state or self.membership_dirty >= max(
+                        1024, self.membership.capacity // 4
+                    ):
+                        self.membership.rebuild(k for k, v in self.cp._live_state.items() if v)
+                        self.membership_dirty = 0
         except Exception as exc:
             self.healthy, self.error = False, type(exc).__name__ + ": " + str(exc)
             raise
@@ -183,6 +202,8 @@ class NativeIndex:
 
     def lookup(self, key: int) -> int:
         if not self.healthy:
+            return 0
+        if self.membership is not None and not self.membership.contains(key):
             return 0
         return self.dp.lookup_packed(key)
 
@@ -198,13 +219,16 @@ class NativeIndex:
             "dataplane": self.dp.stats(),
             "operations": dict(self.counters),
             "dp_snapshot_bytes": self.snapshot_bytes,
-            "cp_shadow_bytes_estimate": sys.getsizeof(shadow)
-            + sum(sys.getsizeof(k) + sys.getsizeof(v) for k, v in shadow.items()),
+            "membership_filter": self.membership.stats() if self.membership else {"enabled": False},
+            "dp_fallback_python_bytes_estimate": sys.getsizeof(getattr(self.dp, "fallback", {}))
+            + 64 * len(getattr(self.dp, "fallback", {})),
+            "cp_shadow_bytes_estimate": sys.getsizeof(shadow) + 64 * len(shadow),
             "set_total_ms": self.set_total_ms,
             "set_max_ms": self.set_max_ms,
             "rebuild_total_ms": self.rebuild_total_ms,
             "rebuild_max_ms": self.rebuild_max_ms,
-            "memory_scope": "DP serialized bytes and Python CP shadow; excludes C++ CP, discovery and HTTP",
+            "memory_scope": "DP serialized bytes, filter vector and Python mapping estimates (64 B/entry); "
+            "excludes C++ CP allocations. API RSS includes C++ CP and the full Discovery/HTTP process.",
         }
 
 

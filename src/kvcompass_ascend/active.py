@@ -99,6 +99,7 @@ class PhaseReservations:
     def __init__(self, policy):
         self.policy = policy
         self.entries = {}
+        policy.phase_entries = self.entries
 
     def reserve(self, request_id, rank, prompt_tokens, decision=None, *, output_tokens=None):
         if request_id in self.entries:
@@ -111,6 +112,7 @@ class PhaseReservations:
         decode = 0.0 if cfg.load_model == "calibrated_phase" else max(1.0, cfg.running_ms_per_request)
         entry = {
             "rank": rank,
+            "prompt_tokens": prompt_tokens,
             "phase": "prefill",
             "prefill_ms": prefill,
             "prefill_work_ms": work,
@@ -201,6 +203,17 @@ def active_guard(runtime, client, request, bypass):
         return "stale_metrics"
     if not all(runtime.discovery.fresh(r) for r in range(runtime.cfg.workers)):
         return "stale_events"
+    if runtime.cfg.hbm_load_mode == "active":
+        from .engine_load import scope_reason
+
+        reason = scope_reason(
+            runtime.cfg,
+            runtime.policy.engine_feature_snapshot,
+            len(request.prompt_token_ids),
+            getattr(request.sampling_params, "max_tokens", None),
+        )
+        if reason:
+            return reason
     if len(request.prompt_token_ids) > runtime.max_prompt_tokens:
         return "prompt_budget"
     if runtime.cfg.load_model == "calibrated_phase":

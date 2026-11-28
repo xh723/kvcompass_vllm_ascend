@@ -29,6 +29,17 @@ def test_existing_controls_keep_their_default_semantics_and_canonical_fingerprin
     original.pop("prefill_reservation_release")
     original.pop("affinity_native_pressure_guard")
     original.pop("affinity_native_gain_guard")
+    for name in (
+        "engine_state_host",
+        "engine_state_base_port",
+        "engine_state_period_s",
+        "engine_state_timeout_s",
+        "engine_contract",
+        "native_filter_bits",
+        "hbm_load_mode",
+        "hbm_load_model",
+    ):
+        original.pop(name)
     expected = hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest()
     assert cfg.to_dict() == original and cfg.fingerprint() == expected
     assert cfg.prefill_reservation_release == "first_token"
