@@ -2,6 +2,8 @@
 
 本次在当前目录实际创建了 Python 项目、部署脚本、协议适配和测试。工作空间为 Windows AMD64 / Python 3.12，未连接目标 910B4 服务器。以下区分源代码完成、本地验证与真实设备验收。
 
+main 0.17.1从main_oscar/6f54e57同步独立原生profiler入口、默认关闭的批形标注和汇总工具。两分支既有KVCompass核心算法一致；本分支不包含OSCAR scheduler/runtime/vendor/算法或依赖。差异边界、启动环境与回归范围见[同步手册](32_native_profile_and_branch_sync.md)。
+
 0.16实机V9可改派筛查为0，BF16裁图未增加846块池。W8A8缩池因果与hit50同rank联合状态缺失的证据维持。0.17补齐精确重放端点审计、默认关闭的正周期retention桥接、首个分叉真实命中/冷输出功能门及attention-only量化预算；候选仅完成CPU/源码回归，未在910B4验证。按 [当前手册](31_periodic_checkpoints_and_quant_budget.md) 先只读与功能门，再决定新后端策略的原生控制和V5；原固定A0不替换。
 
 ## 已实现的主路径

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kvcompass-ascend"
-version = "0.17.0"
+version = "0.17.1"
 description = "KVCompass discovery and routing for vLLM Ascend DP replicas"
 requires-python = ">=3.10"
 dependencies = ["fastapi>=0.115,<0.124", "uvicorn>=0.30", "httpx>=0.27", "msgpack>=1.0", "pyzmq>=25", "prometheus-client>=0.20"]
@@ -18,9 +18,12 @@ kvcompass-ascend = "kvcompass_ascend.cli:main"
 
 [project.entry-points."vllm.general_plugins"]
 kvcompass_inprocess = "kvcompass_ascend.vllm_plugin:register"
+kvcompass_batch_profile = "kvcompass_ascend.batch_profile:register"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["kvcompass_ascend*"]
+namespaces = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

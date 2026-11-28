@@ -2,7 +2,7 @@
 
 本目录包含论文与源码解读、面向昇腾 910B4 单机 8 卡的发现与路由实现。Qwen3.5-9B / DP4×TP2 已有业务收益；Qwen3.8-27B-W8A8 改为 DP2×TP4 后，80% 数据集 V5 对同条件 native 的单轮输出吞吐 +145.1%，50%/30% 未取得净收益。BF16 DP2×TP4 已有两次 80% 配对，均无路由收益，当前命中与驻留不足。后端仍为 vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
-**当前版本 0.17.0。** V9筛查无可改派机会，BF16裁图没有增加实际KV池。新增精确重放端点审计、默认关闭且有AST契约的周期Mamba状态保留候选、首个分叉真实命中与冷输出一致性门，以及attention-only量化预算。接近前驱末端不等于精确复用同一状态；不把full提示冒充joint命中。原hit80 V5/semantic0及配置指纹保留，不改权重、算子或安装文件。
+**当前 main 版本 0.17.1。** 已同步组合分支中独立的原生profiler入口、逐步批形标注和汇总工具，默认关闭；差异审核与启动步骤见[纯KVCompass同步手册](docs/32_native_profile_and_branch_sync.md)。路由/发现/预留等核心算法与来源分支一致；本分支不包含OSCAR集成、依赖或算法。0.17的精确端点审计、周期Mamba状态保留候选和功能门继续保留，原hit80 V5/semantic0及配置指纹不变。
 
 **正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [周期状态与量化预算](docs/31_periodic_checkpoints_and_quant_budget.md)：只读审核旧hit50精确端点，再过独立功能门；条件满足后比较新retention的原生控制和V5，区分后端与路由增量。旧A0不替换，BF16不重复同容量压测，不扫β/λ。正式lookup trace=1、group/checkpoint trace=0；完整性能指标仍取自AISBench。
 
@@ -41,6 +41,7 @@
 29. [容量与执行控制](docs/29_capacity_and_execution_controls.md)：V8 失败审核、真实 token 前缀、完整 active 零改派、抢占时序与 W8A8 缩池对照。
 30. [前缀学习与 BF16 内存恢复](docs/30_prefix_learning_and_bf16_budget.md)：阶段口径纠正、不冒充缓存的同实例学习候选、真实功能探针与裁图预算。
 31. [周期状态与量化预算](docs/31_periodic_checkpoints_and_quant_budget.md)：精确端点关系、首个分叉状态保留、冷输出功能门及910B4量化边界。
+32. [纯KVCompass分支同步与原生profile](docs/32_native_profile_and_branch_sync.md)：两分支代码差异、纯原生启动回归、可选profiler与批形汇总。
 
 ## 核心选择
 

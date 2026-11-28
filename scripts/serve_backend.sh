@@ -11,6 +11,17 @@ MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-128}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.9}"
+case "${KVCOMPASS_BATCH_PROFILE:-0}" in
+    0) ;;
+    1)
+        [[ -n "${KVCOMPASS_NPU_PROFILE_DIR:-}" ]] || {
+            echo "KVCOMPASS_BATCH_PROFILE requires KVCOMPASS_NPU_PROFILE_DIR" >&2; exit 1;
+        }
+        if [[ -v VLLM_PLUGINS && ",$VLLM_PLUGINS," != *,kvcompass_batch_profile,* ]]; then
+            export VLLM_PLUGINS="${VLLM_PLUGINS:+$VLLM_PLUGINS,}kvcompass_batch_profile"
+        fi ;;
+    *) echo "KVCOMPASS_BATCH_PROFILE must be 0/1" >&2; exit 1 ;;
+esac
 if [[ -n "${NUM_GPU_BLOCKS_OVERRIDE:-}" ]] && ! [[ "$NUM_GPU_BLOCKS_OVERRIDE" =~ ^[1-9][0-9]*$ ]]; then
     echo "NUM_GPU_BLOCKS_OVERRIDE must be a positive integer or unset" >&2
     exit 1
@@ -157,6 +168,14 @@ fi
 if [[ "$KVCOMPASS_OBSERVE_EVENTS" == 1 ]]; then
     cmd+=(--scheduler-cls kvcompass_ascend.diagnostics.InspectAsyncScheduler
         --kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:6557","topic":"kvcompass","buffer_steps":10000}')
+fi
+if [[ -n "${KVCOMPASS_NPU_PROFILE_DIR:-}" ]]; then
+    [[ "$help_text" == *"--profiler-config"* ]] || {
+        echo "Installed vLLM lacks --profiler-config" >&2; exit 1;
+    }
+    export KVCOMPASS_NPU_PROFILE_DIR
+    profiler_config="$(python -c 'import json, os; print(json.dumps({"profiler":"torch", "torch_profiler_dir":os.environ["KVCOMPASS_NPU_PROFILE_DIR"], "torch_profiler_with_stack":False}))')"
+    cmd+=(--profiler-config "$profiler_config")
 fi
 # Foreground by design: launch under the user's existing supervisor/nohup.
 exec "${cmd[@]}"
