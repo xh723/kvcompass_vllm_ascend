@@ -78,7 +78,8 @@ def layout_contract(layout):
             )
         },
         replacement=layout.get("cache_replacement", {}).get("mode", "native"),
-        workers=layout.get("dp_size"),
+        # mp can rewrite EngineCore's data_parallel_size to one. It is not a global count.
+        workers=layout.get("global_dp_size"),
         tensor_parallel_size=layout.get("tp_size"),
     )
 
@@ -110,7 +111,8 @@ def validate_contract(contract, cfg):
         for key in ("hash_block_size", "scheduler_block_size", "hit_alignment_tokens")
     ):
         raise ValueError("invalid actual geometry")
-    if contract.get("workers") not in (None, cfg.workers):
+    workers = contract.get("workers")
+    if workers is not None and (type(workers) is not int or workers != cfg.workers):
         raise ValueError("engine DP topology differs")
     if "checkpoint" in modes.values() and contract.get("mamba_cache_mode") != "align":
         raise ValueError("hybrid state requires align mode")

@@ -11,6 +11,19 @@ MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-128}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.9}"
+# Retired component settings must not propagate into this standalone service.
+for retired_name in "${!KVCOMPASS_OSCAR_@}" "${!OSCAR_@}"; do
+    [[ -z "$retired_name" ]] || unset "$retired_name"
+done
+if [[ -v VLLM_PLUGINS ]]; then
+    IFS=',' read -r -a requested_plugins <<< "$VLLM_PLUGINS"
+    current_plugins=()
+    for plugin in "${requested_plugins[@]}"; do
+        [[ "$plugin" == kvcompass_oscar ]] || current_plugins+=("$plugin")
+    done
+    export VLLM_PLUGINS="$(IFS=','; echo "${current_plugins[*]}")"
+fi
+python -m kvcompass_ascend.installation --quiet
 export KVCOMPASS_ENGINE_STATE_ENABLED="${KVCOMPASS_ENGINE_STATE_ENABLED:-1}"
 export KVCOMPASS_ENGINE_STATE_BASE_PORT="${KVCOMPASS_ENGINE_STATE_BASE_PORT:-7557}"
 case "$KVCOMPASS_ENGINE_STATE_ENABLED" in
@@ -71,6 +84,8 @@ if (( DP_SIZE > 16 || DP_SIZE * TP_SIZE != ${#devices[@]} )); then
     echo "Single-host DP_SIZE * TP_SIZE must equal the number of DEVICE_IDS, with DP_SIZE <= 16" >&2
     exit 1
 fi
+# Preserve the validated launch topology before vLLM creates replica-local parallel configs.
+export KVCOMPASS_GLOBAL_DP_SIZE="$DP_SIZE"
 declare -A used_devices=()
 for device in "${devices[@]}"; do
     if [[ -v "used_devices[$device]" ]]; then

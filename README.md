@@ -2,7 +2,7 @@
 
 本目录包含论文与源码解读、面向昇腾 910B4 单机 8 卡的发现与路由实现。Qwen3.5-9B / DP4×TP2 已有业务收益；Qwen3.8-27B-W8A8 改为 DP2×TP4 后，80% 数据集 V5 对同条件 native 的单轮输出吞吐 +145.1%，50%/30% 未取得净收益。BF16 DP2×TP4 已有两次 80% 配对，均无路由收益，当前命中与驻留不足。后端仍为 vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
-**fix_main 当前版本 0.18.0，基于 main / 6903e6d。** 单机 HBM 计划已在代码层面补齐：四类缺陷修复、无推理 readiness、epoch 快照与连续增量恢复、实际 host 进度及独立验证的可选成本模型、exact/native 配对、稀疏成员过滤和完整内存口径。实现清单及服务器步骤见[单机 HBM 落地手册](docs/33_single_host_hbm_fix_main.md)。新成本默认关闭；本地测试不代替实机收益/精度证据。主动副本、在线 β EMA、DRAM 和跨机/地域继续暂缓；不包含 OSCAR 集成。
+**fix_main 当前版本 0.18.1，基于 main / 6903e6d。** 单机 HBM 计划已在代码层面补齐：四类缺陷修复、无推理 readiness、epoch 快照与连续增量恢复、实际 host 进度及独立验证的可选成本模型、exact/native 配对、稀疏成员过滤和完整内存口径。实现清单及服务器步骤见[单机 HBM 落地手册](docs/33_single_host_hbm_fix_main.md)。新成本默认关闭；本地测试不代替实机收益/精度证据。主动副本、在线 β EMA、DRAM 和跨机/地域继续暂缓。0.18.1 修复 EngineCore local DP=1 的全局契约错误，并清理旧插件安装残留；更新与验收见[修复手册](docs/34_dp_topology_and_clean_install.md)。
 
 **正式性能评测沿用服务器现有 AISBench 和 `aisbench_auto_tools_prefix`，直接指定用户原始文件，输出 512 / 客户端并发 64。** 当前按 [周期状态与量化预算](docs/31_periodic_checkpoints_and_quant_budget.md)：只读审核旧hit50精确端点，再过独立功能门；条件满足后比较新retention的原生控制和V5，区分后端与路由增量。旧A0不替换，BF16不重复同容量压测，不扫β/λ。正式lookup trace=1、group/checkpoint trace=0；完整性能指标仍取自AISBench。
 
@@ -43,6 +43,7 @@
 31. [周期状态与量化预算](docs/31_periodic_checkpoints_and_quant_budget.md)：精确端点关系、首个分叉状态保留、冷输出功能门及910B4量化边界。
 32. [纯KVCompass分支同步与原生profile](docs/32_native_profile_and_branch_sync.md)：两分支代码差异、纯原生启动回归、可选profiler与批形汇总。
 33. [单机 HBM 计划落地](docs/33_single_host_hbm_fix_main.md)：缺陷、readiness、完整覆盖恢复、host 进度成本、稀疏过滤、索引/RSS 配对与服务器验收。
+34. [DP 契约与干净安装](docs/34_dp_topology_and_clean_install.md)：DP2/DP4 单例进程视角、严格全局/rank核验、旧 entry point 清理与启动前验证。
 
 ## 核心选择
 

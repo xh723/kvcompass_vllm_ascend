@@ -28,6 +28,7 @@ def test_inspection_scheduler_starts_without_external_compression_modules(monkey
         "KVCOMPASS_TRACE_CHECKPOINTS",
     ):
         monkeypatch.setenv(flag, "0")
+    monkeypatch.setenv("KVCOMPASS_GLOBAL_DP_SIZE", "2")
     monkeypatch.setenv("KVCOMPASS_HYBRID_RETENTION", "observe")
     monkeypatch.setenv("KVCOMPASS_CACHE_REPLACEMENT", "native")
     monkeypatch.setenv("KVCOMPASS_ENGINE_STATE_ENABLED", "0")
@@ -57,7 +58,9 @@ def test_inspection_scheduler_starts_without_external_compression_modules(monkey
                 kv_cache_groups=[NS(kv_cache_spec=spec, layer_names=["layer.attn"])],
                 num_blocks=846,
             )
-            self.parallel_config = NS(data_parallel_index=1, data_parallel_rank=0)
+            self.parallel_config = NS(
+                data_parallel_index=1, data_parallel_rank=0, data_parallel_size=1, tensor_parallel_size=4
+            )
             self.cache_config = NS(mamba_cache_mode="align", enable_prefix_caching=True)
             self.scheduler_config = NS(max_num_batched_tokens=4096)
             self.kv_cache_manager = NS(
@@ -99,6 +102,8 @@ def test_inspection_scheduler_starts_without_external_compression_modules(monkey
     assert fmt == "KVCOMPASS_LAYOUT %s" and layout["rank"] == 1
     assert layout["capacity"]["available"] and layout["cache_replacement"]["policy"] == "native"
     assert "oscar" not in layout
+    assert layout["dp_size"] == 1 and layout["dp_size_scope"] == "engine_process"
+    assert layout["global_dp_size"] == 2 and layout["global_dp_size_source"] == "launcher_environment"
 
 
 @pytest.fixture
@@ -114,7 +119,8 @@ def native_launcher(tmp_path):
     fake = tmp_path / "capture_args.py"
     fake.write_text(
         "import json, os, sys\nprint(json.dumps(dict(args=sys.argv[1:], "
-        "plugins=os.environ.get('VLLM_PLUGINS'))))\n",
+        "plugins=os.environ.get('VLLM_PLUGINS'), global_dp=os.environ.get('KVCOMPASS_GLOBAL_DP_SIZE'), "
+        "retired=os.environ.get('KVCOMPASS_OSCAR_ENABLED'))))\n",
         encoding="utf-8",
     )
     (binary / "python").write_text('#!/usr/bin/env bash\nexec "$TEST_PYTHON" "$@"\n', encoding="utf-8")
@@ -175,12 +181,28 @@ def test_native_launch_keeps_original_model_and_plugins_with_profiling_off(nativ
     args, plugins = launch["args"], launch["plugins"].split(",")
     assert args[args.index("--tensor-parallel-size") + 1] == "4"
     assert args[args.index("--data-parallel-size") + 1] == "2"
+    assert launch["global_dp"] == "2"
     assert args[args.index("--quantization") + 1] == "ascend"
     assert args[args.index("--scheduler-cls") + 1] == "kvcompass_ascend.diagnostics.InspectAsyncScheduler"
     assert "--profiler-config" not in args and "--mamba-ssm-cache-dtype" not in args
     assert set(plugins) == (
         {"ascend", "ascend_model", "kvcompass_inprocess"} if mode != "off" else {"ascend", "ascend_model"}
     )
+
+
+def test_launcher_removes_retired_settings_preserves_native_plugins_and_exports_real_global_size(
+    native_launcher,
+):
+    result = native_launcher(
+        "active",
+        VLLM_PLUGINS="ascend,kvcompass_oscar,ascend_model",
+        KVCOMPASS_OSCAR_ENABLED="1",
+        KVCOMPASS_GLOBAL_DP_SIZE="4",
+    )
+    assert result.returncode == 0, result.stderr
+    launch = json.loads(result.stdout)
+    assert set(launch["plugins"].split(",")) == {"ascend", "ascend_model", "kvcompass_inprocess"}
+    assert launch["global_dp"] == "2" and launch["retired"] is None
 
 
 def test_optional_native_profiler_adds_only_its_plugin_and_preserves_space_in_path(native_launcher):

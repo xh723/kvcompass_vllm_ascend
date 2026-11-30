@@ -11,6 +11,10 @@ from pathlib import Path
 def test_installed_build_has_all_pinned_sources_and_cli_without_checkout(tmp_path):
     root = Path(__file__).resolve().parents[1]
     target = tmp_path / "installed"
+    stale = target / "kvcompass_ascend/oscar"
+    stale.mkdir(parents=True)
+    (stale / "plugin.py").write_text("raise AssertionError('must never be shipped')")
+    (target / "kvcompass_ascend/retired_module.py").write_text("raise AssertionError('stale build')")
     child = subprocess.run(
         [sys.executable, "setup.py", "build_py", "--build-lib", str(target)],
         cwd=root,
@@ -20,6 +24,7 @@ def test_installed_build_has_all_pinned_sources_and_cli_without_checkout(tmp_pat
         timeout=60,
     )
     assert child.returncode == 0, child.stdout + child.stderr
+    assert not stale.exists() and not (target / "kvcompass_ascend/retired_module.py").exists()
     source = target / "kvcompass_ascend/_vendor/kvcompass"
     manifest = json.loads((source / "source_manifest.json").read_text(encoding="utf-8"))
     assert len(manifest["files"]) == 18

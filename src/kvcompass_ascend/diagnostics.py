@@ -21,7 +21,7 @@ from .cache_replacement import configure_cache_replacement
 from .checkpoint_observer import install_checkpoint_observer
 from .engine_events import install_pool_event_adapter
 from .hybrid_retention import configure_retention
-from .layout import capacity_profile, resolve_dp_rank
+from .layout import capacity_profile, resolve_dp_rank, resolve_global_dp_size
 
 
 class InspectAsyncScheduler(AsyncScheduler):
@@ -48,6 +48,9 @@ class InspectAsyncScheduler(AsyncScheduler):
             )
         process_name = multiprocessing.current_process().name
         rank, rank_source = resolve_dp_rank(self.parallel_config, process_name)
+        global_dp_size, global_dp_size_source = resolve_global_dp_size(
+            os.environ.get("KVCOMPASS_GLOBAL_DP_SIZE")
+        )
         model_path = Path(str(getattr(self.vllm_config.model_config, "model", "unknown")))
         model_config_path = model_path / "config.json"
         config_sha = (
@@ -64,6 +67,9 @@ class InspectAsyncScheduler(AsyncScheduler):
             "process_name": process_name,
             "pid": os.getpid(),
             "dp_size": getattr(self.parallel_config, "data_parallel_size", None),
+            "dp_size_scope": "engine_process",
+            "global_dp_size": global_dp_size,
+            "global_dp_size_source": global_dp_size_source,
             "tp_size": getattr(self.parallel_config, "tensor_parallel_size", None),
             "model_identity": {
                 "model": str(getattr(self.vllm_config.model_config, "model", "unknown")),

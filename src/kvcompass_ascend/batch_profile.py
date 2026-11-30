@@ -146,8 +146,7 @@ class _Finder(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         if fullname != TARGET:
             return None
-        # Delegate to subsequent finders so editable installs and OSCAR's own
-        # deferred loader retain their callbacks regardless of registration order.
+        # Delegate so editable installs and other deferred loaders retain their callbacks.
         following = False
         for finder in tuple(sys.meta_path):
             if finder is self:

@@ -22,6 +22,15 @@ def resolve_dp_rank(parallel_config, process_name: str) -> tuple[int, str]:
     raise ValueError("cannot resolve the event publisher's DP index; do not use replica-local rank")
 
 
+def resolve_global_dp_size(value: str | None) -> tuple[int | None, str]:
+    """Only the launcher knows global DP; an EngineCore's parallel config may report one."""
+    if value is None:
+        return None, "api_client_rank_set"
+    if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]*", value) or not 1 <= int(value) <= 16:
+        raise ValueError("KVCOMPASS_GLOBAL_DP_SIZE must be an integer in 1..16")
+    return int(value), "launcher_environment"
+
+
 def parse_layouts(text: str, workers: int) -> dict[int, dict]:
     layouts = {}
     for line in text.splitlines():
