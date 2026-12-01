@@ -67,9 +67,10 @@ def replacement_source_audit(vllm_root):
 class ReusePriorityQueue:
     """Two intrusive native queues; promotion follows a real prefix hit, never a router claim."""
 
-    def __init__(self, regular, capacity):
+    def __init__(self, regular, capacity, protected_fraction):
         self.regular, self.priority = regular, type(regular)([])
         self.capacity = capacity
+        self.protected_fraction = protected_fraction
         self.protected = OrderedDict()
         self.priority_free_ids = set()
         self.counters = Counter()
@@ -192,10 +193,13 @@ def configure_cache_replacement(scheduler, groups, mode="native", fraction=0.2):
         num_gpu_blocks=pool.num_gpu_blocks,
         original_queue_class=type(pool.free_block_queue).__name__,
     )
+    installed = getattr(pool, "_kvcompass_replacement", None)
+    if installed is not None:
+        if mode != "reuse_priority" or fraction != installed.protected_fraction:
+            raise ValueError("cache replacement settings cannot change on an initialized pool")
+        return {**report, "enabled": True, "snapshot": installed.snapshot()}
     if mode == "native":
         return report
-    if getattr(pool, "_kvcompass_replacement", None) is not None:
-        return {**report, "enabled": True, "snapshot": pool._kvcompass_replacement.snapshot()}
     cfg = scheduler.vllm_config
     if (
         not scheduler.cache_config.enable_prefix_caching
@@ -220,7 +224,7 @@ def configure_cache_replacement(scheduler, groups, mode="native", fraction=0.2):
             raise ValueError(f"unsupported replacement method {key}; expected={expected}; actual={actual}")
         audit[key] = actual
     capacity = max(1, math.floor((pool.num_gpu_blocks - 1) * fraction))
-    queue = ReusePriorityQueue(original_queue, capacity)
+    queue = ReusePriorityQueue(original_queue, capacity, fraction)
     original_touch, original_reset, original_evict = (
         pool.touch,
         pool.reset_prefix_cache,

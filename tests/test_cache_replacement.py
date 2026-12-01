@@ -107,6 +107,18 @@ def test_native_default_preserves_the_original_queue_and_methods():
     )
 
 
+def test_replacement_observation_cannot_relabel_an_installed_queue():
+    pool, scheduler, groups = runtime()
+    configure_cache_replacement(scheduler, groups, "reuse_priority", 0.2)
+    queue = pool.free_block_queue
+    report = configure_cache_replacement(scheduler, groups, "reuse_priority", 0.2)
+    assert report["enabled"] and report["protected_fraction"] == 0.2
+    for mode, fraction in (("native", 0.2), ("reuse_priority", 0.4)):
+        with pytest.raises(ValueError, match="initialized pool"):
+            configure_cache_replacement(scheduler, groups, mode, fraction)
+    assert pool.free_block_queue is queue
+
+
 @pytest.mark.parametrize("mode", ["native", "reuse_priority"])
 def test_reused_full_and_checkpoint_bundle_survives_cold_scan_only_with_candidate(mode):
     pool, scheduler, groups = runtime()

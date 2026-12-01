@@ -15,7 +15,18 @@ from .events import hash_id
 from .index import token_bytes
 
 SCHEMA = "kvcompass-engine-state-v1"
+LAYOUT_SCHEMA = "engine-layout-v2"
 MAX_MESSAGE = 16 * 1024 * 1024
+
+
+def validate_replacement(replacement):
+    if not isinstance(replacement, dict) or set(replacement) != {"policy", "protected_fraction"}:
+        raise ValueError("invalid cache replacement contract")
+    policy, fraction = replacement["policy"], replacement["protected_fraction"]
+    if policy == "native" and fraction is None:
+        return
+    if policy != "reuse_priority" or type(fraction) not in (int, float) or not 0 < fraction <= 0.5:
+        raise ValueError("invalid cache replacement policy or protected fraction")
 
 
 def layout_contract(layout):
@@ -56,8 +67,19 @@ def layout_contract(layout):
     for key in ("hash_block_size", "scheduler_block_size", "hit_alignment_tokens"):
         if type(geometry.get(key)) is not int or geometry[key] <= 0:
             raise ValueError("missing actual cache geometry")
+    replacement = layout.get("cache_replacement")
+    if not isinstance(replacement, dict) or replacement.get("policy") not in ("native", "reuse_priority"):
+        raise ValueError("missing actual cache replacement policy")
+    policy = replacement["policy"]
+    if replacement.get("enabled") is not (policy == "reuse_priority"):
+        raise ValueError("cache replacement policy differs from enabled state")
+    replacement = dict(
+        policy=policy,
+        protected_fraction=replacement.get("protected_fraction") if policy == "reuse_priority" else None,
+    )
+    validate_replacement(replacement)
     return dict(
-        schema="engine-layout-v1",
+        schema=LAYOUT_SCHEMA,
         groups=sorted(groups, key=lambda g: g["group_idx"]),
         geometry={
             k: geometry[k] for k in ("hash_block_size", "scheduler_block_size", "hit_alignment_tokens")
@@ -77,7 +99,7 @@ def layout_contract(layout):
                 "effective_after",
             )
         },
-        replacement=layout.get("cache_replacement", {}).get("mode", "native"),
+        replacement=replacement,
         # mp can rewrite EngineCore's data_parallel_size to one. It is not a global count.
         workers=layout.get("global_dp_size"),
         tensor_parallel_size=layout.get("tp_size"),
@@ -89,8 +111,11 @@ def contract_digest(contract):
 
 
 def validate_contract(contract, cfg):
-    if not isinstance(contract, dict) or contract.get("schema") != "engine-layout-v1":
+    if isinstance(contract, dict) and contract.get("schema") == "engine-layout-v1":
+        raise ValueError("engine-layout-v1 omits actual replacement settings; regenerate from rank layouts")
+    if not isinstance(contract, dict) or contract.get("schema") != LAYOUT_SCHEMA:
         raise ValueError("invalid engine layout contract")
+    validate_replacement(contract.get("replacement"))
     modes = {}
     for group in contract.get("groups", []):
         index = group.get("group_idx")

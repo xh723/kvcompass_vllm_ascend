@@ -59,6 +59,9 @@ class RankEvidence:
         self.engine_epoch = None
         self.coverage = "legacy-event-suffix"
         self.error = None
+        self.removals_since_compaction = 0
+        self.compacted = False
+        self.unresolved_after_compaction: set[str] = set()
 
 
 class Discovery:
@@ -167,9 +170,14 @@ class Discovery:
             self.event_hash_observations[rank][group]["removed_hashes"] += len(event["block_hashes"])
             for raw_hash in event["block_hashes"]:
                 ident = (group, hash_id(raw_hash))
-                if ident in state.nodes:
-                    state.nodes[ident].media.discard(medium)
+                node = state.nodes.get(ident)
+                if node is not None and medium in node.media:
+                    node.media.remove(medium)
                     self._propagate(rank, [ident])
+                    if not node.media:
+                        state.removals_since_compaction += 1
+            if self.require_layout and state.removals_since_compaction >= max(256, len(state.nodes) // 4):
+                self._compact(rank)
             return
         # This implementation intentionally indexes only unsalted, plain text base-model KV.
         if (
@@ -205,10 +213,43 @@ class Discovery:
                 raise ValueError("conflicting block descriptor; recapture runtime event schema")
             node.media.add(medium)
             self._propagate(rank, [ident])
+            if self.require_layout and state.compacted and name not in state.content:
+                state.unresolved_after_compaction.add(name)
             parent = name
             if len(state.nodes) > self.cfg.max_nodes_per_rank:
-                self.clear_rank(rank, "metadata_capacity_clear")
-                return
+                if state.removals_since_compaction:
+                    self._compact(rank)
+                if len(state.nodes) > self.cfg.max_nodes_per_rank:
+                    self.clear_rank(rank, "metadata_capacity_clear")
+                    return
+
+    def _compact(self, rank: int) -> None:
+        state = self.ranks[rank]
+        # Hashes can be shared across groups, with different parent intervals.
+        needed = {name for (_, name), node in state.nodes.items() if node.media}
+        pending = list(needed)
+        while pending:
+            name = pending.pop()
+            for group in self.cfg.group_modes:
+                node = state.nodes.get((group, name))
+                if node is not None and node.parent is not None and node.parent not in needed:
+                    needed.add(node.parent)
+                    pending.append(node.parent)
+
+        obsolete = [ident for ident in state.nodes if ident[1] not in needed]
+        for ident in obsolete:
+            node = state.nodes.pop(ident)
+            state.content.pop(ident[1], None)
+            if node.parent is not None:
+                children = state.children[node.parent]
+                children.remove(ident)
+                if not children:
+                    del state.children[node.parent]
+        state.unresolved_after_compaction.intersection_update(needed)
+        state.removals_since_compaction = 0
+        if obsolete:
+            state.compacted = True
+            self.counters["metadata_descriptors_reclaimed"] += len(obsolete)
 
     def _propagate(self, rank: int, initial) -> None:
         state = self.ranks[rank]
@@ -232,6 +273,7 @@ class Discovery:
                     continue  # Missing root/parent: never invent the preceding tokens.
                 digest.update(token_bytes(node.tokens))
                 state.content[name] = (digest, depth + len(node.tokens))
+                state.unresolved_after_compaction.discard(name)
                 content_added = True
             digest, depth = state.content[name]
             tier = HBM if "GPU" in node.media else DRAM if "CPU" in node.media else NONE
@@ -246,12 +288,14 @@ class Discovery:
                 node.effective_tier = tier
                 if self.cfg.cut_mode == "observed" or depth in self.cfg.cuts:
                     key = digest_key(digest)
-                    state.key_depths[key] = depth
-                    evidence = state.evidence[(group, key)]
                     if tier:
-                        evidence[name] = tier
+                        state.key_depths[key] = depth
+                        state.evidence[(group, key)][name] = tier
                     else:
+                        evidence = state.evidence[(group, key)]
                         evidence.pop(name, None)
+                        if not evidence:
+                            del state.evidence[(group, key)]
                     self._publish(rank, key)
             if changed or content_added:
                 pending.extend(state.children.get(name, ()))
@@ -282,6 +326,8 @@ class Discovery:
             state.published.pop(key, None)
             if previous:
                 self._remove_depth(state.key_depths[key])
+            if not any((group, key) in state.evidence for group in self.cfg.group_modes):
+                state.key_depths.pop(key, None)
         if tier != previous:
             self.index.set(key, rank, tier)
 

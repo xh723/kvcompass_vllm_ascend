@@ -192,6 +192,28 @@ class EngineStateSubscriber:
                 ),
             )
 
+    def needs_ancestor_snapshot(self):
+        state = self.discovery.ranks[self.rank]
+        # The engine may still hold a descriptor reclaimed earlier at the API's local limit.
+        return any(
+            node.media
+            for name in state.unresolved_after_compaction
+            for group in self.cfg.group_modes
+            if (node := state.nodes.get((group, name))) is not None
+        )
+
+    async def poll(self):
+        response = await self.client.call(dict(op="poll", epoch=self.epoch, after=self.revision))
+        if response["updates"]:
+            self.discovery.ranks[self.rank].recovering = True
+        self.apply_updates(self.discovery, response)
+        if response["caught_up"]:
+            if self.needs_ancestor_snapshot():
+                await self.restore()
+            else:
+                self.discovery.heartbeat(self.rank)
+                self.progress(response)
+
     async def run(self):
         try:
             while True:
@@ -199,15 +221,7 @@ class EngineStateSubscriber:
                     if self.revision < 0 or not self.discovery.ranks[self.rank].layout_verified:
                         await self.restore()
                     else:
-                        response = await self.client.call(
-                            dict(op="poll", epoch=self.epoch, after=self.revision)
-                        )
-                        if response["updates"]:
-                            self.discovery.ranks[self.rank].recovering = True
-                        self.apply_updates(self.discovery, response)
-                        if response["caught_up"]:
-                            self.discovery.heartbeat(self.rank)
-                            self.progress(response)
+                        await self.poll()
                     await asyncio.sleep(self.cfg.engine_state_period_s)
                 except (ValueError, KeyError, TypeError, RuntimeError, TimeoutError, zmq.ZMQError) as exc:
                     self.discovery.clear_rank(self.rank, "engine_state_error")

@@ -50,6 +50,8 @@ clean reinstall 使用当前 Python、无依赖升级、无 build isolation；�
 
 已有正确的 V5 配置继续使用，其 API workers 必须为实际2/4。若0.18.0曾写出错误 `engine_contract.workers=1`，不能沿用；用先前对应模型/拓扑、保留共享β的未绑定 V5 配置 bootstrap，再按 docs/33 重新生成完整契约。不要把 API workers 改成1，也不要关闭 engine state 绕过。旧错误布局日志保留用于故障记录，不再生成正式新配置。
 
+替换策略契约修复后使用 `engine-layout-v2`。升级旧绑定时，以同部署的未绑定 exact V5 配置启动采集布局，或复制原 V5 JSON 并在副本中仅将 `engine_contract` 设为 `null` 用于采集。核对所有 rank 的实际替换策略，并在启用 `reuse_priority` 时核对保护比例。随后用 [HBM 配置生成流程](33_single_host_hbm_fix_main.md) 将新契约写入新目录，再使用生成的配置启动正式服务。该过程复用原配置的 β。目录回收可通过 status 中的 `metadata_descriptors_reclaimed` 和 `metadata_capacity_clear` 计数核对。
+
 保持本轮其它条件不变，通过原启动器重新启动。启动器会自行设置全局 hint；直接手写 vllm 命令时，DP2额外显式导出 `KVCOMPASS_GLOBAL_DP_SIZE=2`（DP4为4），仍需使用 inspection scheduler 才有状态服务。
 
 ```bash

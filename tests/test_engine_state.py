@@ -8,7 +8,13 @@ import pytest
 from conftest import remove, store
 
 from kvcompass_ascend.engine_observer import install_engine_state, request_progress
-from kvcompass_ascend.engine_state import EngineRegistry, EngineStateServer, contract_digest, layout_contract
+from kvcompass_ascend.engine_state import (
+    EngineRegistry,
+    EngineStateServer,
+    contract_digest,
+    layout_contract,
+    validate_contract,
+)
 from kvcompass_ascend.engine_subscriber import EngineStateSubscriber, StateClient
 from kvcompass_ascend.events import Discovery
 from kvcompass_ascend.index import ExactIndex
@@ -29,7 +35,16 @@ def layout(rank=0, epoch="engine-0"):
         enable_prefix_caching=True,
         mamba_cache_mode="align",
         model_identity=dict(model="test-native", dtype="bf16", quantization=None),
+        cache_replacement=dict(policy="native", enabled=False, protected_fraction=0.2),
     )
+
+
+def replacement_layout(policy, fraction, *, rank=0):
+    record = layout(rank=rank)
+    record["cache_replacement"] = dict(
+        policy=policy, enabled=policy == "reuse_priority", protected_fraction=fraction
+    )
+    return record
 
 
 class DirectClient:
@@ -48,6 +63,148 @@ class DirectClient:
 
 def cached(discovery):
     return RouterPolicy(discovery.cfg, discovery).lookup([1, 2, 3, 4, 5])[0]
+
+
+def test_replacement_contract_distinguishes_effective_settings(cfg):
+    native = layout_contract(replacement_layout("native", 0.2))
+    priority = layout_contract(replacement_layout("reuse_priority", 0.2))
+    larger_budget = layout_contract(replacement_layout("reuse_priority", 0.4))
+    assert native == layout_contract(replacement_layout("native", 0.4))
+    assert native["replacement"] == {"policy": "native", "protected_fraction": None}
+    assert priority["replacement"] == {"policy": "reuse_priority", "protected_fraction": 0.2}
+    assert len({contract_digest(c) for c in (native, priority, larger_budget)}) == 3
+    for contract in (native, priority, larger_budget):
+        validate_contract(contract, cfg)
+    with pytest.raises(ValueError, match="regenerate"):
+        validate_contract(dict(native, schema="engine-layout-v1", replacement="native"), cfg)
+    with pytest.raises(ValueError, match="protected fraction"):
+        invalid = dict(policy="reuse_priority", protected_fraction=True)
+        validate_contract(dict(priority, replacement=invalid), cfg)
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        None,
+        dict(mode="native"),
+        dict(policy="native", enabled=True),
+        dict(policy="reuse_priority", enabled=True),
+        dict(policy="reuse_priority", enabled=True, protected_fraction=0.6),
+    ],
+)
+def test_layout_requires_actual_replacement_observation(replacement):
+    with pytest.raises(ValueError, match="replacement"):
+        layout_contract(dict(layout(), cache_replacement=replacement))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pin,first_policy,second_fraction,error",
+    [
+        (True, "native", 0.2, "configured contract"),
+        (False, "native", 0.2, "different actual layouts"),
+        (False, "reuse_priority", 0.4, "different actual layouts"),
+    ],
+)
+async def test_subscriber_refuses_mismatched_replacement(cfg, pin, first_policy, second_fraction, error):
+    first = EngineRegistry(replacement_layout(first_policy, 0.2))
+    second = EngineRegistry(replacement_layout("reuse_priority", second_fraction, rank=1))
+    if pin:
+        cfg.engine_contract = first.contract
+    discovery = Discovery(cfg, ExactIndex(2), require_layout=True)
+    await EngineStateSubscriber(cfg, discovery, 0, client=DirectClient(first)).restore()
+    with pytest.raises(ValueError, match=error):
+        await EngineStateSubscriber(cfg, discovery, 1, client=DirectClient(second)).restore()
+    assert discovery.fresh(0) and not discovery.fresh(1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capacity", [4, 1024])
+async def test_incremental_churn_stays_bounded_without_clearing_rank(cfg, capacity):
+    cfg.group_modes = {0: "full"}
+    cfg.max_nodes_per_rank = capacity
+    record = layout()
+    record["groups"] = record["groups"][:1]
+    registry = EngineRegistry(record, max_nodes=1)
+    discovery = Discovery(cfg, ExactIndex(2), require_layout=True)
+    subscriber = EngineStateSubscriber(cfg, discovery, 0, client=DirectClient(registry))
+    await subscriber.restore()
+
+    for block in range(100, 400):
+        events = [remove([block - 1]), store((block,), (block, block))]
+        registry.ingest(events)
+        await subscriber.poll()
+        rank = discovery.ranks[0]
+        assert discovery.fresh(0) and len(registry.nodes) == 1
+        assert len(rank.nodes) <= cfg.max_nodes_per_rank
+        assert len(rank.content) <= cfg.max_nodes_per_rank
+        assert len(rank.evidence) == len(rank.key_depths) == 1
+        policy = RouterPolicy(cfg, discovery)
+        assert policy.lookup([block, block, 0])[0] == [2, 0]
+        assert policy.lookup([block - 1, block - 1, 0])[0] == [0, 0]
+
+    assert discovery.counters["metadata_descriptors_reclaimed"] > 0
+    assert discovery.counters["metadata_capacity_clear"] == 0
+    assert discovery.counters["snapshot_restored"] == 1
+    await subscriber.restore()
+    assert RouterPolicy(cfg, discovery).lookup([399, 399, 0])[0] == [2, 0]
+
+
+@pytest.mark.asyncio
+async def test_late_child_recovers_ancestor_pruned_at_api_limit(cfg):
+    cfg.group_modes = {0: "full"}
+    cfg.max_nodes_per_rank = 2
+    record = layout()
+    record["groups"] = record["groups"][:1]
+    registry = EngineRegistry(record)
+    discovery = Discovery(cfg, ExactIndex(2), require_layout=True)
+    subscriber = EngineStateSubscriber(cfg, discovery, 0, client=DirectClient(registry))
+    await subscriber.restore()
+    registry.ingest([store((10,), (1, 2))])
+    await subscriber.poll()
+    registry.ingest([remove([10]), store((11,), (6, 7)), store((12,), (8, 9))])
+    await subscriber.poll()
+    assert (0, "i:10") not in discovery.ranks[0].nodes
+    assert (0, "i:10") in registry.nodes
+
+    registry.ingest([remove([11, 12]), store((20,), (3, 4), parent=10)])
+    await subscriber.poll()
+    state = discovery.ranks[0]
+    assert discovery.fresh(0) and discovery.counters["snapshot_restored"] == 2
+    assert not state.nodes[0, "i:10"].media and "i:20" in state.content
+    assert cached(discovery) == [0, 0]
+    registry.ingest([store((10,), (1, 2))])
+    await subscriber.poll()
+    assert cached(discovery) == [4, 0]
+    assert discovery.counters["metadata_capacity_clear"] == 0
+
+
+@pytest.mark.asyncio
+async def test_compaction_keeps_ancestors_referenced_by_resident_hybrid_groups(cfg):
+    cfg.max_nodes_per_rank = 4
+    registry = EngineRegistry(layout())
+    registry.ingest([store(), store((20,), (3, 4), group=1, parent=10)])
+    discovery = Discovery(cfg, ExactIndex(2), require_layout=True)
+    subscriber = EngineStateSubscriber(cfg, discovery, 0, client=DirectClient(registry))
+    await subscriber.restore()
+    assert cached(discovery) == [4, 0]
+
+    registry.ingest([remove([10]), store((30,), (5, 6))])
+    await subscriber.poll()
+    registry.ingest([remove([30]), store((40,), (7, 8))])
+    await subscriber.poll()
+    state = discovery.ranks[0]
+    assert not state.nodes[0, "i:10"].media and state.nodes[1, "i:20"].media == {"GPU"}
+    assert "i:10" in state.content and "i:30" not in state.content
+    assert cached(discovery) == [0, 0]
+    assert discovery.counters["metadata_descriptors_reclaimed"] == 1
+    assert discovery.counters["snapshot_restored"] == 1
+
+    registry.ingest([store((10,), (1, 2))])
+    await subscriber.poll()
+    assert cached(discovery) == [4, 0]
+    await subscriber.restore()
+    assert cached(discovery) == [4, 0]
 
 
 @pytest.mark.asyncio
