@@ -1,6 +1,7 @@
 """Preserve the physical KV pages used by Ascend 0.30 CPU offload."""
 
 import math
+from functools import wraps
 from logging import getLogger
 
 import torch
@@ -220,12 +221,48 @@ class _AscendDRAMWorker(SimpleCPUOffloadNPUWorker):
         )
 
 
+def _ensure_ascend_coordinator_contract():
+    """Backfill upstream KVCacheCoordinator attributes omitted by vllm-ascend 0.30.
+
+    vllm-ascend 0.30's AscendHybridKVCacheCoordinator.__init__ replaces
+    HybridKVCacheCoordinator.__init__ without calling super().__init__, omitting
+    ``group_block_sizes`` (read by vLLM 0.30 SimpleCPUOffloadScheduler) and not
+    gating ``enable_partial_hash_hits`` on ``allow_partial_hash_hits``.
+    """
+    try:
+        from vllm_ascend.patch.platform import patch_kv_cache_coordinator as patch_mod
+    except ImportError:
+        return
+    cls = getattr(patch_mod, "AscendHybridKVCacheCoordinator", None)
+    if cls is None or cls.__dict__.get("_kvcompass_coordinator_compat", False):
+        return
+    original_init = cls.__init__
+
+    @wraps(original_init)
+    def patched_init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        if not hasattr(self, "group_block_sizes"):
+            self.group_block_sizes = tuple(manager.block_size for manager in self.single_type_managers)
+        if getattr(self, "allow_partial_hash_hits", True) is False and getattr(
+            self, "enable_partial_hash_hits", False
+        ):
+            self.enable_partial_hash_hits = False
+            alignment = self._cache_hit_alignment_tokens
+            for manager in self.single_type_managers:
+                manager.cache_hit_alignment_tokens = alignment
+
+    cls.__init__ = patched_init
+    cls._kvcompass_coordinator_compat = True
+
+
 class KVCompassCPUOffloadConnector(AscendSimpleCPUOffloadConnector):
     """Use vLLM 0.30's native offload scheduler with the corrected Ascend worker."""
 
     def __init__(self, vllm_config, role, kv_cache_config=None):
         if vllm.__version__.split("+", 1)[0] != "0.30.0":
             raise ValueError("KVCompass CPU offload requires vLLM 0.30.0")
+        if role == KVConnectorRole.SCHEDULER:
+            _ensure_ascend_coordinator_contract()
         super().__init__(vllm_config, role, kv_cache_config)
         if role == KVConnectorRole.WORKER and self.worker_handler is not None:
             self.worker_handler = _AscendDRAMWorker(

@@ -116,7 +116,9 @@ def connector_module(monkeypatch):
             zeros=lambda shape, **kwargs: Tensor(Storage(shape[0] * shape[1]), shape),
         ),
         "vllm": NS(__version__="0.30.0+empty"),
-        "vllm.distributed.kv_transfer.kv_connector.v1.base": NS(KVConnectorRole=NS(WORKER="worker")),
+        "vllm.distributed.kv_transfer.kv_connector.v1.base": NS(
+            KVConnectorRole=NS(WORKER="worker", SCHEDULER="scheduler")
+        ),
         "vllm.utils.platform_utils": NS(is_pin_memory_available=lambda: False),
         "vllm.v1.simple_kv_offload.manager": NS(SimpleCPUOffloadScheduler=NS(_derive_cpu_config=derive)),
         ascend_connector: NS(AscendSimpleCPUOffloadConnector=NativeConnector),
@@ -269,3 +271,39 @@ def test_rejects_incompatible_overlay_and_out_of_bounds(connector_module):
     caches2["attention.0"][0].offset = 200
     with pytest.raises(ValueError, match="exceeds storage"):
         connector_module._block_views(caches2, config2)
+
+
+def test_scheduler_role_backfills_ascend_hybrid_coordinator_contract(connector_module, monkeypatch):
+    class AscendHybridKVCacheCoordinator:
+        def __init__(self, *, allow_partial_hash_hits=True):
+            self.allow_partial_hash_hits = allow_partial_hash_hits
+            self.enable_partial_hash_hits = True
+            self.hash_block_size = 128
+            self.scheduler_block_size = 1024
+            self.lcm_block_size = 1024
+            self.tail_pool_alignment = 1
+            self.single_type_managers = (
+                NS(block_size=1024, cache_hit_alignment_tokens=128),
+                NS(block_size=1024, cache_hit_alignment_tokens=128),
+            )
+
+        @property
+        def _cache_hit_alignment_tokens(self):
+            return self.hash_block_size if self.enable_partial_hash_hits else self.scheduler_block_size
+
+    patch_mod = NS(AscendHybridKVCacheCoordinator=AscendHybridKVCacheCoordinator)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.patch.platform.patch_kv_cache_coordinator", patch_mod)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.patch.platform", NS(patch_kv_cache_coordinator=patch_mod))
+
+    connector_module.KVCompassCPUOffloadConnector(None, "scheduler", None)
+    # Idempotent on repeated scheduler construction.
+    connector_module.KVCompassCPUOffloadConnector(None, "scheduler", None)
+
+    eager = AscendHybridKVCacheCoordinator(allow_partial_hash_hits=True)
+    assert eager.group_block_sizes == (1024, 1024)
+    assert eager.enable_partial_hash_hits is True
+
+    lazy = AscendHybridKVCacheCoordinator(allow_partial_hash_hits=False)
+    assert lazy.group_block_sizes == (1024, 1024)
+    assert lazy.enable_partial_hash_hits is False
+    assert all(m.cache_hit_alignment_tokens == 1024 for m in lazy.single_type_managers)

@@ -12,7 +12,8 @@
 3. **vLLM 0.30.0 原生 CPU 事件与完成签名**：
    - `SimpleCPUOffloadScheduler._process_store_completion` 签名扩展为 `(gpu_block_ids, cpu_block_ids, block_meta=None)`，且上游会在 `cpu_block_pool.kv_event_queue` 中直接追加原始 `BlockStored`（在 `block_meta` 缺失或尺寸不一致时可能带 `token_ids=[]`）。
    - [dram_observer.py](../src/kvcompass_ascend/dram_observer.py) 校验 `kv_event_medium == "CPU"`（拒绝磁盘模式）及 3 参数完成签名，忽略上游未归一化原始 `BlockStored`，在全部 TP worker 写完后从 `EngineRegistry` 发布权威归一化 `medium="CPU"` 事件（覆盖主 hash 与 `cached_block_hashes_by_block` 次级 hash），同时独立消费 `BlockRemoved`/`AllBlocksCleared`。
-4. **AscendStoreConnector 外部三级卸载**：
+4. **AscendHybridKVCacheCoordinator 0.30.0 契约补齐**：`vllm-ascend 0.30.0` 重写的 `AscendHybridKVCacheCoordinator.__init__` 未调用上游 `super().__init__`，遗漏了 `group_block_sizes`（导致 `SimpleCPUOffloadScheduler.__init__` 报 `AttributeError`），且未将 `enable_partial_hash_hits` 按 `allow_partial_hash_hits` 门控（影响 `lazy_offload=True`）。[dram_connector.py](../src/kvcompass_ascend/dram_connector.py) 在 `SCHEDULER` 角色初始化 `SimpleCPUOffloadScheduler` 前自动、幂等地补齐这两项属性，无需手动改动容器内的 `vllm-ascend` 安装包。
+5. **AscendStoreConnector 外部三级卸载**：
    - [engine_observer.py](../src/kvcompass_ascend/engine_observer.py) 校验 0.30.0 `AscendStoreConnector`（`kv_both`、`memcache`、`use_layerwise=False`、`load_async=True` 严格布尔值），并通过 `observe_offload_admission` 与 `invalid_block_ids` 守护本地 HBM 目录不被未完成外部回载污染。
 
 ## 2. 叠加三级卸载（AscendStoreConnector / MemCache）
