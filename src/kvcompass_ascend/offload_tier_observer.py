@@ -5,11 +5,23 @@ import logging
 import os
 import threading
 from collections import OrderedDict, defaultdict
+from functools import wraps
 
 from .events import hash_id
 
 logger = logging.getLogger("vllm.kvcompass_ascend.offload_tier_observer")
 DEFAULT_MEMCACHE_SSD_MEDIA_TYPE = 2
+_INT_HASH_MASK = (1 << 64) - 1
+
+
+def _int_hash_from_bytes(full_bytes: bytes) -> int:
+    return int.from_bytes(full_bytes, byteorder="big") & _INT_HASH_MASK
+
+
+def _unpack_block_hash_with_group(key) -> tuple[int, bytes] | None:
+    if isinstance(key, (bytes, bytearray)) and len(key) > 4:
+        return int.from_bytes(key[-4:], "big", signed=False), bytes(key[:-4])
+    return None
 
 
 def _resolve_ssd_media_type() -> int:
@@ -90,10 +102,74 @@ class OffloadTierObserver:
         self.ssd_media_type = _resolve_ssd_media_type() if ssd_media_type is None else int(ssd_media_type)
         self.lock = threading.Lock()
         self.tracked: OrderedDict[tuple[int, str], dict] = OrderedDict()
+        self._pools: list = []
+        self._full_hashes: OrderedDict[tuple[int, str], bytes] = OrderedDict()
+        self._max_full_hashes = max(4096, self.max_tracked * 2)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.poll_errors = 0
+        self.unresolved_hash_skips = 0
         self.last_error: str | None = None
+
+    def register_full_hash(self, group: int, full_bytes: bytes) -> None:
+        """Index a full BlockHash (bytes) by both its raw bytes ID and 64-bit int event ID."""
+        if not isinstance(full_bytes, (bytes, bytearray)) or not full_bytes:
+            return
+        raw = bytes(full_bytes)
+        bytes_hid = hash_id(raw)
+        int_hid = hash_id(_int_hash_from_bytes(raw))
+        with self.lock:
+            for hid in (bytes_hid, int_hid):
+                if hid is None:
+                    continue
+                key = (group, hid)
+                self._full_hashes[key] = raw
+                self._full_hashes.move_to_end(key)
+                entry = self.tracked.get(key)
+                if entry is not None and entry.get("store_hash") is None:
+                    entry["store_hash"] = raw
+            while len(self._full_hashes) > self._max_full_hashes:
+                self._full_hashes.popitem(last=False)
+
+    def _scan_pool_hashes(self, pool) -> None:
+        hash_map = getattr(pool, "cached_block_hash_to_block", None)
+        cache = getattr(hash_map, "_cache", None)
+        if not isinstance(cache, dict):
+            return
+        for key in list(cache.keys()):
+            unpacked = _unpack_block_hash_with_group(key)
+            if unpacked is not None:
+                self.register_full_hash(*unpacked)
+
+    def attach_pool(self, pool) -> None:
+        """Capture full 32-byte BlockHash keys from vLLM's BlockPool before int truncation."""
+        if pool is None or pool in self._pools:
+            return
+        self._pools.append(pool)
+        self._scan_pool_hashes(pool)
+        hash_map = getattr(pool, "cached_block_hash_to_block", None)
+        insert = getattr(hash_map, "insert", None)
+        if hash_map is None or not callable(insert) or getattr(hash_map, "_kvcompass_hash_hooked", False):
+            return
+
+        @wraps(insert)
+        def observed_insert(key, block, *args, **kwargs):
+            unpacked = _unpack_block_hash_with_group(key)
+            if unpacked is not None:
+                self.register_full_hash(*unpacked)
+            return insert(key, block, *args, **kwargs)
+
+        hash_map.insert = observed_insert
+        hash_map._kvcompass_hash_hooked = True
+
+    def _resolve_store_hash_locked(self, group: int, hid: str, raw_hash) -> bytes | str | None:
+        if isinstance(raw_hash, (bytes, bytearray)):
+            return bytes(raw_hash)
+        if isinstance(raw_hash, str):
+            return raw_hash
+        if type(raw_hash) is int:
+            return self._full_hashes.get((group, hid))
+        return None
 
     def observe_gpu_events(self, events) -> None:
         """Record GPU block descriptors in O(1) memory; never performs network/store I/O."""
@@ -139,15 +215,19 @@ class OffloadTierObserver:
                     if hid is None or hid == hash_id(parent):
                         continue
                     key = (group, hid)
+                    store_hash = self._resolve_store_hash_locked(group, hid, raw)
                     entry = self.tracked.get(key)
                     if entry is not None:
                         entry["in_gpu"] = True
                         entry["miss_polls"] = 0
+                        if entry.get("store_hash") is None and store_hash is not None:
+                            entry["store_hash"] = store_hash
                         self.tracked.move_to_end(key)
                     else:
                         self.tracked[key] = {
                             "group": group,
                             "raw_hash": raw,
+                            "store_hash": store_hash,
                             "parent": parent,
                             "tokens": tuple(tokens[index * size : (index + 1) * size]),
                             "in_gpu": True,
@@ -183,15 +263,34 @@ class OffloadTierObserver:
         if not batch:
             return []
         by_group: dict[int, list[tuple[tuple[int, str], dict]]] = defaultdict(list)
-        for item in batch:
-            by_group[item[1]["group"]].append(item)
+        needs_rescan = any(entry.get("store_hash") is None for _, entry in batch)
+        if needs_rescan and self._pools:
+            for pool in self._pools:
+                self._scan_pool_hashes(pool)
+        with self.lock:
+            for key, entry in batch:
+                store_hash = entry.get("store_hash")
+                if store_hash is None:
+                    store_hash = self._resolve_store_hash_locked(entry["group"], key[1], entry["raw_hash"])
+                    if store_hash is not None:
+                        entry["store_hash"] = store_hash
+                        live = self.tracked.get(key)
+                        if live is not None:
+                            live["store_hash"] = store_hash
+                if store_hash is None:
+                    self.unresolved_hash_skips += 1
+                    live = self.tracked.get(key)
+                    if live is not None and not live["in_gpu"] and live["external_medium"] is None:
+                        self.tracked.pop(key, None)
+                    continue
+                by_group[entry["group"]].append((key, entry))
 
         flat_keys: list[str] = []
         spans: list[tuple[tuple[int, str], dict, int, int]] = []
         for group, items in by_group.items():
-            raw_hashes = [entry["raw_hash"] for _, entry in items]
+            store_hashes = [entry["store_hash"] for _, entry in items]
             keys_by_block = self.pool_scheduler._generate_store_query_keys(
-                raw_hashes, include_layers=False, kv_cache_group_id=group
+                store_hashes, include_layers=False, kv_cache_group_id=group
             )
             if len(keys_by_block) != len(items):
                 raise RuntimeError("MemCache query key count mismatch")
@@ -290,7 +389,9 @@ class OffloadTierObserver:
             self._thread = None
 
 
-def install_offload_tier_observer(scheduler, registry, *, start_thread: bool = True) -> OffloadTierObserver:
+def install_offload_tier_observer(
+    scheduler, registry, *, pools=None, start_thread: bool = True
+) -> OffloadTierObserver:
     pool_scheduler, store_scheduler = validate_offload_tier_backend(scheduler)
     poll_s = float(os.environ.get("KVCOMPASS_OFFLOAD_TIER_POLL_S", "0.25"))
     batch = int(os.environ.get("KVCOMPASS_OFFLOAD_TIER_BATCH", "256"))
@@ -301,6 +402,8 @@ def install_offload_tier_observer(scheduler, registry, *, start_thread: bool = T
         poll_interval_s=poll_s,
         batch_size=batch,
     )
+    for pool in pools or ():
+        observer.attach_pool(pool)
     if start_thread:
         observer.start()
         atexit.register(observer.close)

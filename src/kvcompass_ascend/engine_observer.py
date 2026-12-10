@@ -173,7 +173,7 @@ def install_engine_state(
             from .offload_tier_observer import install_offload_tier_observer
 
             offload_tier_observer = install_offload_tier_observer(
-                scheduler, registry, start_thread=start_server
+                scheduler, registry, pools=pools, start_thread=start_server
             )
     cursors, retired = {}, {}
 

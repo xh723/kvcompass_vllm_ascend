@@ -482,3 +482,149 @@ def test_configure_from_log_and_hbm_bind_offload_tiers_and_fit_supports_non_512_
     model, summary = fit([make_trial("t", 10.0, 501)], [make_trial("v", 20.0, 502)], obs_cfg, min_train=12, min_validation=12)
     assert summary["accepted"] is True
     assert model["output_tokens"] == 256
+
+
+def test_offload_tier_observer_resolves_64bit_int_event_hashes_to_full_32byte_memcache_keys():
+    """Mirror vLLM 0.30's default VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=1 path."""
+    store_state = {}
+
+    class StrictHashMap:
+        def __init__(self):
+            self._cache = {}
+
+        def insert(self, key, block):
+            self._cache[key] = block
+
+    class AscendStoreConnector:
+        __module__ = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector"
+
+        def __init__(self):
+            self.backend_name = "memcache"
+            self.use_layerwise = False
+            self.connector_scheduler = NS(
+                load_async=True,
+                # Exact vllm-ascend 0.30.0 behavior: calls .hex() on non-str hashes (crashes on int!).
+                _generate_store_query_keys=lambda hashes, include_layers=False, kv_cache_group_id=0: [
+                    [
+                        f"m@g{kv_cache_group_id}@{h if isinstance(h, str) else h.hex()}@tp0",
+                        f"m@g{kv_cache_group_id}@{h if isinstance(h, str) else h.hex()}@tp1",
+                    ]
+                    for h in hashes
+                ],
+                store_scheduler=NS(
+                    batch_get_key_info=lambda keys, for_load=False: [store_state.get(k) for k in keys]
+                ),
+            )
+
+    class FakePool:
+        enable_kv_cache_events = True
+
+        def __init__(self):
+            self.kv_event_queue = []
+            self.cached_block_hash_to_block = StrictHashMap()
+
+        def reset_prefix_cache(self):
+            return True
+
+    pool = FakePool()
+    manager = NS(
+        block_pool=pool,
+        coordinator=NS(single_type_managers=[]),
+        allocate_slots=lambda request, num_new_tokens, num_external_computed_tokens=0, delay_cache_blocks=False: True,
+        cache_blocks=lambda request, num_computed_tokens: None,
+        take_events=lambda: [],
+    )
+    scheduler = NS(
+        vllm_config=NS(kv_transfer_config=NS(kv_connector="AscendStoreConnector", kv_role="kv_both")),
+        connector=AscendStoreConnector(),
+        kv_cache_manager=manager,
+        finished_recving_kv_req_ids=set(),
+        requests={},
+        running=[],
+        schedule=lambda: None,
+        update_from_output=lambda sched_out, model_out: None,
+        shutdown=lambda: None,
+    )
+    layout = _layout(rank=0, offload=True, offload_tiers=True, ssd=True)
+    registry = install_engine_state(scheduler, layout, start_server=False, converter=lambda e: dict(e))
+    observer = scheduler._kvcompass_offload_tier_observer
+
+    # Full 32-byte SHA-256 BlockHashes stored in BlockPool (with 4-byte big-endian group_id suffix).
+    full_b1 = bytes(range(1, 33))
+    full_b2 = bytes(range(33, 65))
+    int_b1 = int.from_bytes(full_b1, "big") & ((1 << 64) - 1)
+    int_b2 = int.from_bytes(full_b2, "big") & ((1 << 64) - 1)
+    pool.cached_block_hash_to_block.insert(full_b1 + (0).to_bytes(4, "big"), object())
+    pool.cached_block_hash_to_block.insert(full_b2 + (0).to_bytes(4, "big"), object())
+
+    # vLLM emits 64-bit int block_hashes in BlockStored (plus one unresolvable int hash).
+    pool.kv_event_queue.append(
+        {
+            "type": "BlockStored",
+            "medium": "GPU",
+            "group_idx": 0,
+            "block_hashes": [int_b1, int_b2],
+            "parent_block_hash": None,
+            "token_ids": [1, 2, 3, 4, 5, 6, 7, 8],
+            "block_size": 4,
+        }
+    )
+    pool.kv_event_queue.append(
+        {
+            "type": "BlockStored",
+            "medium": "GPU",
+            "group_idx": 0,
+            "block_hashes": [999999999999],
+            "parent_block_hash": None,
+            "token_ids": [9, 10, 11, 12],
+            "block_size": 4,
+        }
+    )
+    scheduler.schedule()
+
+    dram_info = FakeKeyInfo(1024, (1,), (0x1000,))
+    ssd_info = FakeKeyInfo(1024, (DEFAULT_MEMCACHE_SSD_MEDIA_TYPE,), (0,))
+    for tp in ("tp0", "tp1"):
+        store_state[f"m@g0@{full_b1.hex()}@{tp}"] = dram_info
+        store_state[f"m@g0@{full_b2.hex()}@{tp}"] = ssd_info
+
+    events = observer.poll_once()
+    assert observer.poll_errors == 0
+    assert observer.unresolved_hash_skips == 1
+    assert len(events) == 2
+    # Events ingested into EngineRegistry preserve the original int hashes so media attaches to GPU nodes!
+    assert registry.nodes[(0, f"i:{int_b1}")]["media"] == ["CPU", "GPU"]
+    assert registry.nodes[(0, f"i:{int_b2}")]["media"] == ["GPU", "SSD"]
+
+    # End-to-end subscriber + RouterPolicy sees shared DRAM at depth 4 and shared SSD at depth 8!
+    cfg = Config(
+        workers=2,
+        group_modes={0: "full"},
+        cuts=[4, 8],
+        affinity_enabled=True,
+        cpu_enabled=True,
+        cpu_scope="shared",
+        gamma_ms_per_token=0.002,
+        ssd_enabled=True,
+        ssd_scope="shared",
+        gamma_ssd_ms_per_token=0.02,
+        engine_state_enabled=True,
+        engine_state_offload=True,
+        engine_contract=layout_contract(layout),
+        beta_ms_per_token=[0.1, 0.1],
+        network_ms=[0.0, 0.0],
+    )
+    discovery = Discovery(cfg, ExactIndex(2), require_layout=True)
+
+    class DirectClient:
+        async def call(self, body):
+            return registry.request(body)
+
+    sub = EngineStateSubscriber(cfg, discovery, 0, client=DirectClient())
+    asyncio.run(sub.restore())
+    discovery.ranks[1].layout_verified = True
+    discovery.ranks[1].coverage = "complete"
+    discovery.heartbeat(1)
+    policy = RouterPolicy(cfg, discovery)
+    assert policy.lookup([1, 2, 3, 4, 99]) == ([4, 4], [HBM, DRAM])
+    assert policy.lookup([1, 2, 3, 4, 5, 6, 7, 8, 99]) == ([8, 8], [HBM, SSD])
