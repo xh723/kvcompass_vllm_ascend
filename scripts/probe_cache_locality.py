@@ -30,7 +30,7 @@ class DigestObserver(TimedObserver):
                     self.output_digest.update(choice["text"].encode("utf-8"))
 
 
-def complete(client, args, tokens, rank, name, records):
+def complete(client, args, tokens, rank, name, records, *, require_cache_usage=True):
     row = {
         "case": name,
         "client_request_id": uuid.uuid4().hex,
@@ -74,11 +74,10 @@ def complete(client, args, tokens, rank, name, records):
             if isinstance(observer, DigestObserver)
             else None,
         )
-        if (
-            type(observer.cached) is not int
-            or usage.get("prompt_tokens") != len(tokens)
-            or not 0 <= observer.cached <= len(tokens)
-        ):
+        valid_cache_usage = type(observer.cached) is int and 0 <= observer.cached <= len(tokens)
+        if not require_cache_usage and observer.cached is None:
+            valid_cache_usage = True
+        if usage.get("prompt_tokens") != len(tokens) or not valid_cache_usage:
             row.update(failed=True, error="missing/inconsistent actual cache usage or prompt token count")
     except (httpx.HTTPError, ValueError) as exc:
         row["error"] = type(exc).__name__ + ": " + str(exc)

@@ -17,6 +17,19 @@ from kvcompass_ascend.native_build import save_progress
 from kvcompass_ascend.readiness import assess
 
 
+def settled_after_requests(status, initial, count):
+    counters = status.get("counters", {})
+    initial_counters = initial["counters"]
+    return (
+        status.get("pid") == initial["pid"]
+        and status.get("started_at") == initial["started_at"]
+        and status.get("pending_tracking") == 0
+        and status.get("reservation_count") == 0
+        and counters.get("dispatches") == initial_counters.get("dispatches", 0) + count
+        and counters.get("finished") == initial_counters.get("finished", 0) + count
+    )
+
+
 def run(args):
     cfg = Config.load(args.config)
     if not cfg.engine_state_enabled or cfg.hbm_load_mode == "active":
@@ -42,21 +55,20 @@ def run(args):
     started = time.time()
     result = dict(passed=False, records=[], initial_status=status, checks={})
     save_progress(args.output, result)
+
+    def flushed_status(count):
+        current = read_status(args.status)
+        return current if settled_after_requests(current, status, count) else None
+
     with httpx.Client(base_url=cfg.upstream, timeout=cfg.request_timeout_s, trust_env=False) as client:
         for case in ("warm", "before_recovery"):
             row = complete(client, args, tokens, args.rank, case, result["records"])
             save_progress(args.output, result)
-            if row["failed"]:
+            if row["failed"] or row["usage"].get("completion_tokens") != 1:
                 raise ValueError("functional request failed; no retry: " + case)
         if (result["records"][-1]["cached_tokens"] or 0) < args.minimum_hit:
             raise ValueError("backend has no reusable joint state; fix cache prerequisite first")
-        settled = wait_for(
-            lambda: (
-                (s if s.get("pending_tracking") == 0 else None) if (s := read_status(args.status)) else None
-            ),
-            args.wait,
-            "requests not settled",
-        )
+        settled = wait_for(lambda: flushed_status(2), args.wait, "warm requests not settled and flushed")
         generations = [r["recovery_generation"] for r in settled["discovery"]["ranks"]]
         counts = settled["counters"]["dispatches"]
         nonce = uuid.uuid4().hex
@@ -90,19 +102,12 @@ def run(args):
         complete(client, args, tokens, None, "after_recovery", result["records"])
         save_progress(args.output, result)
 
-    def finished():
-        s = read_status(args.status)
-        return (
-            s
-            if s.get("pending_tracking") == 0 and s.get("counters", {}).get("dispatches") == counts + 1
-            else None
-        )
-
-    final = wait_for(finished, args.wait, "final request did not settle")
+    final = wait_for(lambda: flushed_status(3), args.wait, "final request not settled and flushed")
     rows = read_rows(args.journal, status["pid"], started)
     after = result["records"][-1]
     case = dict(id=after["client_request_id"])
     dispatch, finish = correlated(rows, case), correlated(rows, case, "finish")
+    cache_count_field = "actual_local_cached_tokens" if cfg.engine_state_offload else "actual_cached_tokens"
     checks = dict(
         same_api_epoch=final["pid"] == status["pid"] and final["started_at"] == status["started_at"],
         same_engine_epochs=[r["engine_epoch"] for r in status["discovery"]["ranks"]]
@@ -120,12 +125,15 @@ def run(args):
         real_client_and_engine_cache=len(finish) == 1
         and not after["failed"]
         and (after["cached_tokens"] or 0) >= args.minimum_hit
-        and (finish[0].get("actual_cached_tokens") or 0) >= args.minimum_hit,
+        and (finish[0].get(cache_count_field) or 0) >= args.minimum_hit,
         deterministic_output=len({r["output_sha256"] for r in result["records"]}) == 1,
         clean=final["last_error"] is None
         and final["reservation_count"] == 0
         and final["counters"].get("journal_dropped", 0) == 0,
     )
+    result["engine_cached_token_field"] = cache_count_field
+    if len(finish) == 1:
+        result["engine_cached_tokens"] = finish[0].get(cache_count_field)
     return {
         **result,
         "passed": all(checks.values()),

@@ -23,7 +23,7 @@ from .active import (
     validate_options,
 )
 from .events import Discovery, EventSubscriber
-from .index import make_index
+from .index import DRAM, make_index
 from .native_build import save_progress
 from .policy import RouterPolicy
 from .prefix_learning import PrefixLearning
@@ -74,8 +74,8 @@ class InProcessRuntime:
         prefix_learning_alignment=0,
     ):
         cfg.validate()
-        if cfg.cpu_enabled or cfg.migration_enabled:
-            raise ValueError("in-process requires cpu_enabled=false and migration_enabled=false")
+        if cfg.migration_enabled or (cfg.cpu_enabled and not cfg.engine_state_dram):
+            raise ValueError("in-process DRAM requires EngineState and migration_enabled=false")
         if cfg.policy == "internal":
             raise ValueError("use off/shadow for the native baseline; active requires a selection policy")
         if mode not in ("shadow", "active"):
@@ -381,6 +381,7 @@ class InProcessRuntime:
             "started": time.monotonic(),
             "actual_cached_tokens": None,
             "actual_local_cached_tokens": None,
+            "actual_external_cached_tokens": None,
             "first_token_seen": False,
             "generated_tokens": 0,
             "requested_output_tokens": getattr(request.sampling_params, "max_tokens", None),
@@ -488,6 +489,7 @@ class InProcessRuntime:
                 for target, field in (
                     ("actual_cached_tokens", "num_cached_tokens"),
                     ("actual_local_cached_tokens", "num_local_cached_tokens"),
+                    ("actual_external_cached_tokens", "num_external_cached_tokens"),
                 ):
                     value = getattr(stats, field, None)
                     if type(value) is int and value >= 0:
@@ -531,7 +533,18 @@ class InProcessRuntime:
                 and not record["engine_error"]
             ):
                 actual_decision = replace(decision, rank=record["dispatch_rank"])
-                self.policy.finish(rid, actual_decision, record["actual_cached_tokens"])
+                actual_cached = record["actual_local_cached_tokens"]
+                if self.cfg.engine_state_dram and actual_decision.tiers[rank] == DRAM:
+                    # This connector reads only local DRAM in addition to HBM.
+                    actual_cached = record["actual_cached_tokens"]
+                elif (
+                    actual_cached is None
+                    and self.cfg.engine_state_enabled
+                    and not self.cfg.engine_state_offload
+                    and not self.cfg.engine_state_dram
+                ):
+                    actual_cached = record["actual_cached_tokens"]
+                self.policy.finish(rid, actual_decision, actual_cached)
             self.emit(
                 "finish",
                 request_id=rid,
@@ -541,6 +554,7 @@ class InProcessRuntime:
                 recommended_rank=decision.rank if decision else None,
                 actual_cached_tokens=record["actual_cached_tokens"],
                 actual_local_cached_tokens=record["actual_local_cached_tokens"],
+                actual_external_cached_tokens=record["actual_external_cached_tokens"],
                 first_token_seen=record["first_token_seen"],
                 abort_requested=record["abort_requested"],
                 engine_error=record["engine_error"],
@@ -600,6 +614,8 @@ class InProcessRuntime:
             and not self.passthrough
             and self.cfg.affinity_enabled,
             "engine_state_enabled": self.cfg.engine_state_enabled,
+            "engine_state_dram": self.cfg.engine_state_dram,
+            "engine_state_offload": self.cfg.engine_state_offload,
             "engine_contract_sha256": __import__("hashlib")
             .sha256(json.dumps(self.cfg.engine_contract, sort_keys=True).encode())
             .hexdigest()

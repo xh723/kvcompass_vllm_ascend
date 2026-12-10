@@ -186,6 +186,11 @@ def register():
 
             try:
                 cfg = Config.load(os.environ["KVCOMPASS_INPROCESS_CONFIG"])
+                for field in ("engine_state_enabled", "engine_state_offload", "engine_state_dram"):
+                    env_name = f"KVCOMPASS_{field.upper()}"
+                    value = os.environ.get(env_name)
+                    if value is not None and value != str(int(getattr(cfg, field))):
+                        raise ValueError(f"{env_name} must match {field} in KVCOMPASS_INPROCESS_CONFIG")
                 state = InProcessRuntime(
                     cfg,
                     os.environ.get("KVCOMPASS_INPROCESS_LOG", f"logs/inprocess_{mode}.jsonl"),

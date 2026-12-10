@@ -26,6 +26,8 @@ fi
 python -m kvcompass_ascend.installation --quiet
 export KVCOMPASS_ENGINE_STATE_ENABLED="${KVCOMPASS_ENGINE_STATE_ENABLED:-1}"
 export KVCOMPASS_ENGINE_STATE_BASE_PORT="${KVCOMPASS_ENGINE_STATE_BASE_PORT:-7557}"
+export KVCOMPASS_ENGINE_STATE_DRAM="${KVCOMPASS_ENGINE_STATE_DRAM:-0}"
+export KVCOMPASS_DRAM_LAZY_OFFLOAD="${KVCOMPASS_DRAM_LAZY_OFFLOAD:-0}"
 case "$KVCOMPASS_ENGINE_STATE_ENABLED" in
     0|1) ;;
     *) echo "KVCOMPASS_ENGINE_STATE_ENABLED must be 0/1" >&2; exit 1 ;;
@@ -142,6 +144,22 @@ if [[ "$KVCOMPASS_OBSERVE_EVENTS" == 0 && "${KVCOMPASS_INPROCESS_MODE:-off}" != 
     echo "shadow/active requires event observation; A0 must use mode=off" >&2
     exit 1
 fi
+case "$KVCOMPASS_ENGINE_STATE_DRAM" in
+    0) ;;
+    1)
+        if [[ "$KVCOMPASS_ENGINE_STATE_ENABLED" != 1 || "$KVCOMPASS_OBSERVE_EVENTS" != 1 ||
+              "${KVCOMPASS_ENGINE_STATE_OFFLOAD:-0}" != 0 ||
+              ! "${KVCOMPASS_DRAM_CPU_BYTES:-}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "DRAM requires EngineState, events, no AscendStore offload and KVCOMPASS_DRAM_CPU_BYTES" >&2
+            exit 1
+        fi ;;
+    *) echo "KVCOMPASS_ENGINE_STATE_DRAM must be 0/1" >&2; exit 1 ;;
+esac
+case "$KVCOMPASS_DRAM_LAZY_OFFLOAD" in
+    0) dram_lazy_json=false ;;
+    1) dram_lazy_json=true ;;
+    *) echo "KVCOMPASS_DRAM_LAZY_OFFLOAD must be 0/1" >&2; exit 1 ;;
+esac
 help_text="$(vllm serve --help=all)"
 for option in --kv-events-config --enable-prompt-tokens-details --mamba-cache-mode --device-ids --scheduler-cls; do
     if ! [[ "$help_text" == *"$option"* ]]; then
@@ -193,6 +211,15 @@ fi
 if [[ "$KVCOMPASS_OBSERVE_EVENTS" == 1 ]]; then
     cmd+=(--scheduler-cls kvcompass_ascend.diagnostics.InspectAsyncScheduler
         --kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:6557","topic":"kvcompass","buffer_steps":10000}')
+fi
+if [[ "$KVCOMPASS_ENGINE_STATE_DRAM" == 1 ]]; then
+    [[ "$help_text" == *"--kv-transfer-config"* ]] || {
+        echo "Installed vLLM lacks --kv-transfer-config" >&2; exit 1;
+    }
+    cpu_offload='{"kv_connector":"KVCompassCPUOffloadConnector","kv_role":"kv_both",'
+    cpu_offload+='"kv_connector_module_path":"kvcompass_ascend.dram_connector",'
+    cpu_offload+="\"kv_connector_extra_config\":{\"cpu_bytes_to_use\":${KVCOMPASS_DRAM_CPU_BYTES},\"lazy_offload\":${dram_lazy_json}}}"
+    cmd+=(--kv-transfer-config "$cpu_offload")
 fi
 if [[ -n "${KVCOMPASS_NPU_PROFILE_DIR:-}" ]]; then
     [[ "$help_text" == *"--profiler-config"* ]] || {

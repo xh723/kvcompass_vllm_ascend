@@ -1,5 +1,7 @@
 # KVCompass on vLLM Ascend：单机多实例
 
+**`main-0.30.0` 从 `fix_main @ 4ff0928` 创建，面向 vLLM / vLLM Ascend 0.30.0、CANN 9.2.1、torch 2.10.0+cpu / torch_npu 2.10.0.post7。** 在保留 `fix_main` 全部 HBM 能力的基础上，已完成外部三级卸载（`AscendStoreConnector`）与独立 HBM/DRAM 两级发现路由（`KVCompassCPUOffloadConnector` v2）的 0.30.0 适配，详见 [0.30.0 外部卸载与独立 DRAM 手册](docs/35_vllm_030_offload_and_dram.md)。
+
 本目录包含论文与源码解读、面向昇腾 910B4 单机 8 卡的发现与路由实现。Qwen3.5-9B / DP4×TP2 已有业务收益；Qwen3.8-27B-W8A8 改为 DP2×TP4 后，80% 数据集 V5 对同条件 native 的单轮输出吞吐 +145.1%，50%/30% 未取得净收益。BF16 DP2×TP4 已有两次 80% 配对，均无路由收益，当前命中与驻留不足。后端仍为 vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
 **fix_main 当前版本 0.18.1，基于 main / 6903e6d。** 单机 HBM 计划已在代码层面补齐：四类缺陷修复、无推理 readiness、epoch 快照与连续增量恢复、实际 host 进度及独立验证的可选成本模型、exact/native 配对、稀疏成员过滤和完整内存口径。实现清单及服务器步骤见[单机 HBM 落地手册](docs/33_single_host_hbm_fix_main.md)。新成本默认关闭；本地测试不代替实机收益/精度证据。主动副本、在线 β EMA、DRAM 和跨机/地域继续暂缓。0.18.1 修复 EngineCore local DP=1 的全局契约错误，并清理旧插件安装残留；更新与验收见[修复手册](docs/34_dp_topology_and_clean_install.md)。
@@ -44,6 +46,7 @@
 32. [纯KVCompass分支同步与原生profile](docs/32_native_profile_and_branch_sync.md)：两分支代码差异、纯原生启动回归、可选profiler与批形汇总。
 33. [单机 HBM 计划落地](docs/33_single_host_hbm_fix_main.md)：缺陷、readiness、完整覆盖恢复、host 进度成本、稀疏过滤、索引/RSS 配对与服务器验收。
 34. [DP 契约与干净安装](docs/34_dp_topology_and_clean_install.md)：DP2/DP4 单例进程视角、严格全局/rank核验、旧 entry point 清理与启动前验证。
+35. [0.30.0 外部卸载与独立 DRAM 调度](docs/35_vllm_030_offload_and_dram.md)：vLLM 0.30.0 (#51718) 非连续混合页视图修复、AscendStore 卸载适配、DRAM 观测与对照口径。
 
 ## 核心选择
 

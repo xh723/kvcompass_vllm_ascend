@@ -12,6 +12,7 @@ import time
 import uuid
 from pathlib import Path
 
+import vllm
 from vllm.logger import init_logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.kv_cache_interface import get_kv_cache_spec_kind
@@ -59,6 +60,7 @@ class InspectAsyncScheduler(AsyncScheduler):
             else None
         )
         record = {
+            "vllm_version": getattr(vllm, "__version__", None),
             "engine_epoch": uuid.uuid4().hex,
             "engine_started_monotonic_ns": time.monotonic_ns(),
             "rank": rank,
@@ -124,7 +126,21 @@ class InspectAsyncScheduler(AsyncScheduler):
         state_enabled = os.environ.get("KVCOMPASS_ENGINE_STATE_ENABLED", "1")
         if state_enabled not in ("0", "1"):
             raise ValueError("KVCOMPASS_ENGINE_STATE_ENABLED must be 0/1")
+        state_offload = os.environ.get("KVCOMPASS_ENGINE_STATE_OFFLOAD", "0")
+        if state_offload not in ("0", "1"):
+            raise ValueError("KVCOMPASS_ENGINE_STATE_OFFLOAD must be 0/1")
+        state_dram = os.environ.get("KVCOMPASS_ENGINE_STATE_DRAM", "0")
+        if state_dram not in ("0", "1"):
+            raise ValueError("KVCOMPASS_ENGINE_STATE_DRAM must be 0/1")
         record["engine_state_enabled"] = state_enabled == "1"
+        if state_offload == "1":
+            if not record["engine_state_enabled"]:
+                raise ValueError("KVCOMPASS_ENGINE_STATE_OFFLOAD requires KVCOMPASS_ENGINE_STATE_ENABLED=1")
+            record["engine_state_offload"] = True
+        if state_dram == "1":
+            if not record["engine_state_enabled"] or state_offload == "1":
+                raise ValueError("KVCOMPASS_ENGINE_STATE_DRAM requires EngineState and offload HBM scope off")
+            record["engine_state_dram"] = True
         if state_enabled == "1":
             from .engine_observer import install_engine_state
 

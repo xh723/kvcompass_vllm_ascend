@@ -1,0 +1,40 @@
+# vLLM Ascend 0.30.0 + CANN 9.2.1：叠加外部卸载与独立 HBM/DRAM 调度
+
+`main-0.30.0` 从 `origin/fix_main @ 4ff0928` 创建，目标栈为 **vLLM 0.30.0 / vLLM Ascend 0.30.0 / CANN 9.2.1 / torch 2.10.0+cpu / torch_npu 2.10.0.post7**。本分支保留 `fix_main` 的全部 0.30.0 HBM 能力（3 列含 KV 使用率的原生 LB 视图、`resolved` 周期 checkpoint 保留、`reuse_priority` 替换、`hbm_load_mode` 主机进度模型、`NativeIndex` Ludo + Bloom 过滤），并将 `main-0.23.0` 上的外部三级卸载与独立 HBM/DRAM 两级调度完整适配到 vLLM Ascend 0.30.0。
+
+## 1. 相对 0.23.0 适配的关键 0.30.0 上游变更
+
+1. **Connector 模块路径迁移**：`vllm-ascend 0.30.0` 将 `SimpleCPUOffload` 从 `simple_cpu_offload` / `simple_kv_offload` 迁至 `vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.simple.{simple_cpu_offload_connector, worker}`，并在 `SimpleCPUOffloadNPUWorker` 中增加了 NPU 事件同步 `get_finished`。
+2. **vLLM #51718 统一底层缓存布局与非连续混合视图**：
+   - `KVCacheTensor` 的 `shared_by` 改名为 `layers`，且每个描述符共享同一份底层 `size`（`kv_cache_tensors[0].size` 为总 GPU KV 池字节数），混合模型各 cache group 从字节 0 叠加复用同一底层分配。
+   - `vllm-ascend 0.30.0` 的混合 Attention（块内 K/V 交错 `stride=(hidden, 2*hidden, ...)`）与混合 Mamba（`_adjust_kv_layout` 按页步长交错 `conv`/`ssm`）均为**非连续视图**；而上游 `SimpleCPUOffloadNPUWorker.register_kv_caches` 仍按 `storage.data_ptr()` 去重并直接按 `stride(0)` 切块，会导致共享底层分配的多层或子块丢失。
+   - [dram_connector.py](../src/kvcompass_ascend/dram_connector.py) 中的 `KVCompassCPUOffloadConnector`（`revision=2`）支持 0.30.0 `KVCacheTensor.layers`、非连续混合页视图合并（将同层共享存储的 K/V 或 Mamba conv/ssm 归并为 `[num_blocks, block_stride]` 连续字节视图，跨叠加组自动按 `(data_ptr, offset, page_bytes)` 去重）、分离 K/V 存储与多 kernel 子块，并复用 `SimpleCPUOffloadScheduler._derive_cpu_config` 计算 `num_cpu_blocks`。
+3. **vLLM 0.30.0 原生 CPU 事件与完成签名**：
+   - `SimpleCPUOffloadScheduler._process_store_completion` 签名扩展为 `(gpu_block_ids, cpu_block_ids, block_meta=None)`，且上游会在 `cpu_block_pool.kv_event_queue` 中直接追加原始 `BlockStored`（在 `block_meta` 缺失或尺寸不一致时可能带 `token_ids=[]`）。
+   - [dram_observer.py](../src/kvcompass_ascend/dram_observer.py) 校验 `kv_event_medium == "CPU"`（拒绝磁盘模式）及 3 参数完成签名，忽略上游未归一化原始 `BlockStored`，在全部 TP worker 写完后从 `EngineRegistry` 发布权威归一化 `medium="CPU"` 事件（覆盖主 hash 与 `cached_block_hashes_by_block` 次级 hash），同时独立消费 `BlockRemoved`/`AllBlocksCleared`。
+4. **AscendStoreConnector 外部三级卸载**：
+   - [engine_observer.py](../src/kvcompass_ascend/engine_observer.py) 校验 0.30.0 `AscendStoreConnector`（`kv_both`、`memcache`、`use_layerwise=False`、`load_async=True` 严格布尔值），并通过 `observe_offload_admission` 与 `invalid_block_ids` 守护本地 HBM 目录不被未完成外部回载污染。
+
+## 2. 叠加三级卸载（AscendStoreConnector / MemCache）
+
+- **PUB/replay 兼容模式**：`KVCOMPASS_ENGINE_STATE_ENABLED=0`，配置中 `engine_state_enabled=false`、`engine_contract=null`、`hbm_load_mode="off"`、`cpu_enabled=false`、`migration_enabled=false`。`events.py` 自动过滤缺少本地 `group_idx` 的外部 connector 事件；`inprocess.py` 按 `actual_local_cached_tokens` 更新 HBM belief。
+- **EngineState 本地 HBM 快照模式**：设置 `KVCOMPASS_ENGINE_STATE_ENABLED=1`、`KVCOMPASS_ENGINE_STATE_OFFLOAD=1`（connector 配置中 `load_async` 必须为 JSON 布尔值 `true`），配置设置 `engine_state_enabled=true`、`engine_state_offload=true`、`hbm_load_mode="off"`、`cpu_enabled=false`。
+
+## 3. 独立 HBM / Host DRAM 两级调度
+
+启动器 [serve_backend.sh](../scripts/serve_backend.sh) 在启用 `KVCOMPASS_ENGINE_STATE_DRAM=1` 时自动加载 `KVCompassCPUOffloadConnector`（`kvcompass_ascend.dram_connector`）：
+
+```bash
+export KVCOMPASS_ENGINE_STATE_ENABLED=1
+export KVCOMPASS_ENGINE_STATE_DRAM=1
+export KVCOMPASS_ENGINE_STATE_OFFLOAD=0
+export KVCOMPASS_OBSERVE_EVENTS=1
+export KVCOMPASS_DRAM_CPU_BYTES=85899345920
+export KVCOMPASS_DRAM_LAZY_OFFLOAD=0   # 默认 0 (eager)；可设为 1 对照 lazy offload
+```
+
+1. **绑定 0.30.0 DRAM 契约**：以 `engine_contract=null`、`cpu_enabled=true`、正的 `gamma_ms_per_token` 配置为基底，先以 `KVCOMPASS_INPROCESS_MODE=off` 启动一次采集日志，再用 `scripts/configure_from_log.py` 绑定契约，确认全部 rank 的 `engine_state_dram=true` 且 `dram_connector.revision == 2`。
+2. **功能探针与 γ 校准**：使用 [probe_dram_affinity.py](../scripts/probe_dram_affinity.py) 通过 12 项功能门（含 HBM 驱逐后主动选中 DRAM holder、`local=0`、`external >= minimum_hit` 及确定性输出一致），再在同 rank、空闲、同匹配深度下配对 HBM vs DRAM 拟合 `gamma_ms_per_token`（ms/token）。
+3. **对照试验口径**：
+   - 比较 **KVCompass 路由增益（带 DRAM 后端）**：`native + DRAM` vs `KVCompass active + DRAM`（两臂开启相同的 `KVCompassCPUOffloadConnector` 与 `KVCOMPASS_DRAM_CPU_BYTES`）。
+   - 比较 **DRAM 分层本身净收益**：需额外保留 `native (HBM-only)` 与 `KVCompass active (HBM-only)` 两组无 DRAM 基线，以及 `KVCOMPASS_DRAM_LAZY_OFFLOAD=0/1` 对照，确认 D2H 卸载开销与 DRAM 回载收益的净差值。

@@ -142,21 +142,8 @@ class Discovery:
             return
         if kind not in ("BlockStored", "BlockRemoved"):
             raise ValueError(f"unsupported event {kind!r}")
-        group = event.get("group_idx")
-        if type(group) is not int:
-            raise ValueError("event lacks group_idx; do not merge hybrid cache groups")
-        if kind == "BlockStored":
-            self.observed_groups[group] = {
-                "kind": event.get("kv_cache_spec_kind"),
-                "block_size": event.get("block_size"),
-                "medium": event.get("medium"),
-                "locality": event.get("locality"),
-            }
-        state = self.ranks[rank]
-        if group not in self.cfg.group_modes:
-            state.unknown_groups.add(group)
-            self.counters["unknown_group"] += 1
-            return
+        # The publisher can merge connector events into this batch. Their group metadata
+        # need not follow the local HBM schema.
         medium = event.get("medium")
         if (
             medium not in ("GPU", "CPU")
@@ -165,6 +152,21 @@ class Discovery:
             or (medium == "CPU" and not self.cfg.cpu_enabled)
         ):
             self.counters["unsupported_medium"] += 1
+            return
+        group = event.get("group_idx")
+        if type(group) is not int:
+            raise ValueError("event lacks group_idx; do not merge hybrid cache groups")
+        if kind == "BlockStored":
+            self.observed_groups[group] = {
+                "kind": event.get("kv_cache_spec_kind"),
+                "block_size": event.get("block_size"),
+                "medium": medium,
+                "locality": event.get("locality"),
+            }
+        state = self.ranks[rank]
+        if group not in self.cfg.group_modes:
+            state.unknown_groups.add(group)
+            self.counters["unknown_group"] += 1
             return
         if kind == "BlockRemoved":
             self.event_hash_observations[rank][group]["removed_hashes"] += len(event["block_hashes"])

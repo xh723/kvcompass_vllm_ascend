@@ -24,6 +24,7 @@ def retarget_base(cfg, *, workers, served_model, namespace):
         or cfg.prefill_reservation_release != "first_token"
         or cfg.cpu_enabled
         or cfg.migration_enabled
+        or cfg.engine_state_offload
         or cfg.engine_contract is not None
         or cfg.hbm_load_mode != "off"
         or cfg.hbm_load_model is not None
@@ -71,13 +72,39 @@ def generate_config(cfg, text):
     cfg.group_modes = modes
     cfg.cut_mode = "observed" if "checkpoint" in modes.values() else "fixed"
     cfg.affinity_enabled = True
-    if all(layout.get("engine_state_enabled") for layout in layouts.values()):
-        from kvcompass_ascend.engine_state import layout_contract
+    state_flags = [
+        layout["engine_state_enabled"] for layout in layouts.values() if "engine_state_enabled" in layout
+    ]
+    offload_flags = [layout.get("engine_state_offload", False) for layout in layouts.values()]
+    if any(type(flag) is not bool or flag != offload_flags[0] for flag in offload_flags):
+        raise ValueError("DP layouts must agree on engine_state_offload")
+    if not state_flags and (offload_flags[0] or cfg.engine_state_offload):
+        raise ValueError("engine_state_offload requires explicit EngineState layouts")
+    dram_flags = [layout.get("engine_state_dram", False) for layout in layouts.values()]
+    if any(type(flag) is not bool or flag != dram_flags[0] for flag in dram_flags):
+        raise ValueError("DP layouts must agree on engine_state_dram")
+    if not state_flags and (dram_flags[0] or cfg.engine_state_dram):
+        raise ValueError("engine_state_dram requires explicit EngineState layouts")
+    if state_flags:
+        if len(state_flags) != len(layouts) or any(
+            type(flag) is not bool or flag != state_flags[0] for flag in state_flags
+        ):
+            raise ValueError("DP layouts must agree on engine_state_enabled")
+        if offload_flags[0] and not state_flags[0]:
+            raise ValueError("engine_state_offload requires enabled EngineState layouts")
+        if dram_flags[0] and (not state_flags[0] or offload_flags[0]):
+            raise ValueError("engine_state_dram requires EngineState layouts with offload HBM scope off")
+        cfg.engine_state_enabled = state_flags[0]
+        cfg.engine_state_offload = offload_flags[0]
+        cfg.engine_contract = None
+        if cfg.engine_state_enabled:
+            cfg.cpu_enabled = dram_flags[0]
+            from kvcompass_ascend.engine_state import layout_contract
 
-        contracts = [layout_contract(layout) for layout in layouts.values()]
-        if any(contract != contracts[0] for contract in contracts):
-            raise ValueError("DP state contracts differ")
-        cfg.engine_contract = contracts[0]
+            contracts = [layout_contract(layout) for layout in layouts.values()]
+            if any(contract != contracts[0] for contract in contracts):
+                raise ValueError("DP state contracts differ")
+            cfg.engine_contract = contracts[0]
     cfg.validate()
     return cfg
 

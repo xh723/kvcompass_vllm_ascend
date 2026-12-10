@@ -304,6 +304,8 @@ class RouterPolicy:
             return
         residual = max(0, prompt_len - decision.effective_belief[r] * decision.matches[r])
         cost = self.cfg.beta_ms_per_token[r] * residual + max(1, output_len) * self.cfg.running_ms_per_request
+        if decision.tiers[r] == DRAM:
+            cost += self.cfg.gamma_ms_per_token * decision.effective_belief[r] * decision.matches[r]
         self.reservations[request_id] = (r, max(1.0, cost))
         self.idle_since[r] = time.monotonic()
 

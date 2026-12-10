@@ -16,6 +16,8 @@ from .index import token_bytes
 
 SCHEMA = "kvcompass-engine-state-v1"
 LAYOUT_SCHEMA = "engine-layout-v2"
+DRAM_CONNECTOR_NAME = "KVCompassCPUOffloadConnector"
+DRAM_CONNECTOR_REVISION = 2
 MAX_MESSAGE = 16 * 1024 * 1024
 
 
@@ -29,7 +31,32 @@ def validate_replacement(replacement):
         raise ValueError("invalid cache replacement policy or protected fraction")
 
 
+def validate_dram_scope(dram, connector):
+    if not dram:
+        if connector is not None:
+            raise ValueError("DRAM connector contract requires DRAM scope")
+        return
+    if (
+        not isinstance(connector, dict)
+        or set(connector) != {"name", "revision", "cpu_blocks"}
+        or connector["name"] != DRAM_CONNECTOR_NAME
+        or type(connector["revision"]) is not int
+        or connector["revision"] != DRAM_CONNECTOR_REVISION
+        or type(connector["cpu_blocks"]) is not int
+        or connector["cpu_blocks"] <= 0
+    ):
+        raise ValueError("invalid DRAM connector contract; regenerate from the current rank layouts")
+
+
 def layout_contract(layout):
+    offload = layout.get("engine_state_offload", False)
+    if type(offload) is not bool:
+        raise ValueError("engine_state_offload layout flag must be boolean")
+    dram = layout.get("engine_state_dram", False)
+    if type(dram) is not bool or (offload and dram):
+        raise ValueError("invalid EngineState DRAM scope")
+    dram_connector = layout.get("dram_connector")
+    validate_dram_scope(dram, dram_connector)
     groups = []
     seen = set()
     for group in layout["groups"]:
@@ -103,6 +130,8 @@ def layout_contract(layout):
         # mp can rewrite EngineCore's data_parallel_size to one. It is not a global count.
         workers=layout.get("global_dp_size"),
         tensor_parallel_size=layout.get("tp_size"),
+        **({"engine_state_offload": True} if offload else {}),
+        **({"engine_state_dram": True, "dram_connector": dict(dram_connector)} if dram else {}),
     )
 
 
@@ -115,6 +144,11 @@ def validate_contract(contract, cfg):
         raise ValueError("engine-layout-v1 omits actual replacement settings; regenerate from rank layouts")
     if not isinstance(contract, dict) or contract.get("schema") != LAYOUT_SCHEMA:
         raise ValueError("invalid engine layout contract")
+    if contract.get("engine_state_offload", False) is not cfg.engine_state_offload:
+        raise ValueError("engine_state_offload contract differs from configuration")
+    if contract.get("engine_state_dram", False) is not cfg.engine_state_dram:
+        raise ValueError("engine_state_dram contract differs from configuration")
+    validate_dram_scope(cfg.engine_state_dram, contract.get("dram_connector"))
     validate_replacement(contract.get("replacement"))
     modes = {}
     for group in contract.get("groups", []):
@@ -158,6 +192,7 @@ class EngineRegistry:
     ):
         self.layout = copy.deepcopy(layout)
         self.contract = layout_contract(layout)
+        self.media = {"GPU", "CPU"} if self.contract.get("engine_state_dram") else {"GPU"}
         self.epoch = layout["engine_epoch"]
         self.rank = layout["rank"]
         self.max_nodes, self.log_bytes, self.log_entries = max_nodes, log_bytes, log_entries
@@ -176,19 +211,30 @@ class EngineRegistry:
     def _apply(self, event):
         kind = event.get("type")
         if kind == "AllBlocksCleared":
-            self.nodes.clear()
-            self.token_ids = 0
+            medium = event.get("medium")
+            if medium is None:
+                self.nodes.clear()
+                self.token_ids = 0
+            else:
+                if medium not in self.media:
+                    raise ValueError("cache reset names a tier outside the engine contract")
+                for key, node in self.nodes.items():
+                    if medium in node["media"]:
+                        remaining = [tier for tier in node["media"] if tier != medium]
+                        self.nodes[key] = {**node, "media": remaining}
+                self.compact()
             return
         group, medium = event.get("group_idx"), event.get("medium")
         if group not in {g["group_idx"] for g in self.contract["groups"]}:
             raise ValueError("event cache group outside actual layout")
-        if medium != "GPU" or event.get("locality") == "REMOTE" or event.get("ownership"):
+        if medium not in self.media or event.get("locality") == "REMOTE" or event.get("ownership"):
             return
         if kind == "BlockRemoved":
             for raw in event["block_hashes"]:
                 key = (group, hash_id(raw))
-                if key in self.nodes:
-                    self.nodes[key] = {**self.nodes[key], "media": []}
+                node = self.nodes.get(key)
+                if node is not None and medium in node["media"]:
+                    self.nodes[key] = {**node, "media": [tier for tier in node["media"] if tier != medium]}
             return
         if kind != "BlockStored":
             raise ValueError("unsupported engine cache event")
@@ -212,13 +258,14 @@ class EngineRegistry:
                 hash=raw,
                 parent=parent,
                 tokens=tuple(tokens[index * block : (index + 1) * block]),
-                media=["GPU"],
+                media=[medium],
             )
             old = self.nodes.get(key)
             if old and any(old[k] != node[k] for k in ("parent", "tokens")):
                 raise ValueError("ambiguous engine descriptor")
             if old:
                 node["tokens"] = old["tokens"]
+                node["media"] = sorted({*old["media"], medium})
             else:
                 self.token_ids += len(node["tokens"])
             self.nodes[key] = node
