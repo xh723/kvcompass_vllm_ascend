@@ -11,8 +11,20 @@ from pathlib import Path
 from .membership import MembershipFilter
 from .native_build import binding_portability, bundled_root
 
-NONE, HBM, DRAM = 0, 1, 2
+NONE, HBM, DRAM, SSD = 0, 1, 2, 3
+VALID_TIERS = (NONE, HBM, DRAM, SSD)
 KEY_MASK = (1 << 63) - 1
+
+
+def reload_cost_ms(cfg, tier: int, reused_tokens: float) -> float:
+    """Return tier-specific reload latency (ms) for reused tokens; 0 for HBM or empty reuse."""
+    if reused_tokens <= 0 or tier in (NONE, HBM):
+        return 0.0
+    if tier == DRAM:
+        return cfg.gamma_ms_per_token * reused_tokens
+    if tier == SSD:
+        return cfg.ssd_fixed_overhead_ms + cfg.gamma_ssd_ms_per_token * reused_tokens
+    raise ValueError(f"unsupported cache tier: {tier!r}")
 
 
 def new_digest(namespace: str):
@@ -65,7 +77,7 @@ class ExactIndex:
         self.values: dict[int, int] = {}
 
     def set(self, key: int, rank: int, tier: int) -> None:
-        if not 0 <= rank < self.workers or tier not in (NONE, HBM, DRAM):
+        if not 0 <= rank < self.workers or tier not in VALID_TIERS:
             raise ValueError("invalid slot")
         value = (self.values.get(key, 0) & ~(3 << (2 * rank))) | (tier << (2 * rank))
         if value:
@@ -163,8 +175,36 @@ class NativeIndex:
         self.rebuild_total_ms += elapsed
         self.rebuild_max_ms = max(self.rebuild_max_ms, elapsed)
 
+    def _apply_slot_change(self, key: int, rank: int, tier: int):
+        try:
+            return self.cp.apply_slot_change(key, rank, tier)
+        except ValueError as exc:
+            # Upstream AuthorityLudoTable validates tier in (0, 1, 2) even though the underlying
+            # C++ 2-bit slot mask (0b11) and packed value layout already support tier == SSD (3).
+            if tier != SSD or "invalid tier" not in str(exc):
+                raise
+            old = self.cp._effective_packed(key)
+            shift = 2 * rank
+            slot_mask = 3 << shift
+            new = (old & ~slot_mask) | ((tier & 3) << shift)
+            if old == new:
+                return type("NoOpResult", (), {"delta": None, "triggered_rebuild": False})()
+            if self.cp.building:
+                result = self.cp._fallback_write(key, new, old)
+            elif old == 0:
+                result = self.cp._fresh_insert(key, new)
+            elif new == 0:
+                result = self.cp._slot_clear_remove(key, old)
+            else:
+                result = self.cp._value_change(key, new, old)
+            if result.new_packed != 0:
+                self.cp._live_state[key] = result.new_packed
+            else:
+                self.cp._live_state.pop(key, None)
+            return result
+
     def set(self, key: int, rank: int, tier: int) -> None:
-        if not 0 <= rank < self.workers or tier not in (NONE, HBM, DRAM):
+        if not 0 <= rank < self.workers or tier not in VALID_TIERS:
             raise ValueError("invalid slot")
         if type(key) is not int or not 0 <= key <= KEY_MASK:
             raise ValueError("native key must be an unsigned 63-bit integer")
@@ -174,7 +214,7 @@ class NativeIndex:
         started = time.perf_counter()
         try:
             previous = self.cp._live_state.get(key, 0) if self.membership else 0
-            result = self.cp.apply_slot_change(key, rank, tier)
+            result = self._apply_slot_change(key, rank, tier)
             if result.delta:
                 self._apply(result.delta)
             if result.triggered_rebuild:

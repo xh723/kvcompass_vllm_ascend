@@ -17,7 +17,7 @@ import zmq
 import zmq.asyncio
 from zmq.utils.monitor import recv_monitor_message
 
-from .index import DRAM, HBM, NONE, digest_key, new_digest, token_bytes
+from .index import DRAM, HBM, NONE, SSD, digest_key, new_digest, token_bytes
 
 LOG = logging.getLogger(__name__)
 END_SEQ = b"\xff" * 8
@@ -39,6 +39,7 @@ class Node:
     tokens: tuple[int, ...]
     media: set[str] = field(default_factory=set)
     effective_tier: int = NONE
+    ssd_chain: bool = False
 
 
 class RankEvidence:
@@ -48,7 +49,9 @@ class RankEvidence:
         self.content: dict[str, tuple[Any, int]] = {}
         self.children: dict[str, set[tuple[int, str]]] = defaultdict(set)
         self.evidence: dict[tuple[int, int], dict[str, int]] = defaultdict(dict)
+        self.ssd_evidence: dict[tuple[int, int], set[str]] = defaultdict(set)
         self.published: dict[int, int] = {}
+        self.ssd_published: set[int] = set()
         self.key_depths: dict[int, int] = {}
         self.last_sync = 0.0
         self.reset_at = time.monotonic()
@@ -72,6 +75,7 @@ class Discovery:
         self.counters = Counter()
         self.observed_groups: dict[int, dict] = {}
         self.depth_holders: Counter[int] = Counter()
+        self.shared_ssd_holders: dict[int, set[int]] = defaultdict(set)
         self.on_invalidate = on_invalidate
         self.require_layout = require_layout
         self.invalidations = [Counter() for _ in range(cfg.workers)]
@@ -91,6 +95,12 @@ class Discovery:
         for key in state.published:
             self.index.set(key, rank, NONE)
             self._remove_depth(state.key_depths[key])
+        for key in state.ssd_published:
+            holders = self.shared_ssd_holders.get(key)
+            if holders is not None:
+                holders.discard(rank)
+                if not holders:
+                    del self.shared_ssd_holders[key]
         self.ranks[rank] = RankEvidence()
         self.ranks[rank].recovery_generation = state.recovery_generation + 1
         self.ranks[rank].recovering = True
@@ -122,6 +132,17 @@ class Discovery:
             and time.monotonic() - state.last_sync <= self.cfg.event_ttl_s
         )
 
+    def has_shared_ssd(self, key: int) -> bool:
+        holders = self.shared_ssd_holders.get(key)
+        return bool(holders) and any(self.fresh(r) for r in holders)
+
+    def _medium_enabled(self, medium) -> bool:
+        return (
+            medium == "GPU"
+            or (medium == "CPU" and self.cfg.cpu_enabled)
+            or (medium == "SSD" and self.cfg.ssd_enabled)
+        )
+
     def expire(self) -> None:
         now = time.monotonic()
         for rank, state in enumerate(self.ranks):
@@ -142,7 +163,7 @@ class Discovery:
             if medium is None:
                 self.clear_rank(rank)
                 return
-            if medium not in ("GPU", "CPU") or (medium == "CPU" and not self.cfg.cpu_enabled):
+            if not self._medium_enabled(medium):
                 self.counters["unsupported_medium"] += 1
                 return
             state = self.ranks[rank]
@@ -164,10 +185,9 @@ class Discovery:
         # need not follow the local HBM schema.
         medium = event.get("medium")
         if (
-            medium not in ("GPU", "CPU")
+            not self._medium_enabled(medium)
             or event.get("locality") == "REMOTE"
             or event.get("ownership")
-            or (medium == "CPU" and not self.cfg.cpu_enabled)
         ):
             self.counters["unsupported_medium"] += 1
             return
@@ -296,16 +316,29 @@ class Discovery:
                 state.unresolved_after_compaction.discard(name)
                 content_added = True
             digest, depth = state.content[name]
-            tier = HBM if "GPU" in node.media else DRAM if "CPU" in node.media else NONE
-            if tier and self.cfg.group_modes[group] == "full" and node.parent is not None:
+            tier = (
+                HBM
+                if "GPU" in node.media
+                else DRAM
+                if "CPU" in node.media
+                else SSD
+                if "SSD" in node.media
+                else NONE
+            )
+            ssd_chain = "SSD" in node.media
+            if self.cfg.group_modes[group] == "full" and node.parent is not None:
                 ancestor = state.nodes.get((group, node.parent))
-                if ancestor is None or not ancestor.effective_tier:
-                    tier = NONE
-                else:
-                    tier = max(tier, ancestor.effective_tier)
-            changed = node.effective_tier != tier
+                if tier:
+                    if ancestor is None or not ancestor.effective_tier:
+                        tier = NONE
+                    else:
+                        tier = max(tier, ancestor.effective_tier)
+                if ssd_chain:
+                    ssd_chain = bool(ancestor is not None and ancestor.ssd_chain)
+            changed = node.effective_tier != tier or node.ssd_chain != ssd_chain
             if changed:
                 node.effective_tier = tier
+                node.ssd_chain = ssd_chain
                 if self.cfg.cut_mode == "observed" or depth in self.cfg.cuts:
                     key = digest_key(digest)
                     if tier:
@@ -316,6 +349,14 @@ class Discovery:
                         evidence.pop(name, None)
                         if not evidence:
                             del state.evidence[(group, key)]
+                    if ssd_chain:
+                        state.ssd_evidence[(group, key)].add(name)
+                    else:
+                        ssd_names = state.ssd_evidence.get((group, key))
+                        if ssd_names is not None:
+                            ssd_names.discard(name)
+                            if not ssd_names:
+                                del state.ssd_evidence[(group, key)]
                     self._publish(rank, key)
             if changed or content_added:
                 pending.extend(state.children.get(name, ()))
@@ -338,6 +379,21 @@ class Discovery:
             tier = max(tiers) if tiers else NONE
         if self.require_layout and not state.layout_verified:
             tier = NONE
+        ssd_backed = (
+            bool(self.cfg.group_modes)
+            and (not self.require_layout or state.layout_verified)
+            and all(bool(state.ssd_evidence.get((group, key))) for group in self.cfg.group_modes)
+        )
+        if ssd_backed:
+            state.ssd_published.add(key)
+            self.shared_ssd_holders[key].add(rank)
+        elif key in state.ssd_published:
+            state.ssd_published.discard(key)
+            holders = self.shared_ssd_holders.get(key)
+            if holders is not None:
+                holders.discard(rank)
+                if not holders:
+                    del self.shared_ssd_holders[key]
         if tier:
             state.published[key] = tier
             if not previous:

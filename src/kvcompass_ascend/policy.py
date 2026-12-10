@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass
 from prometheus_client.parser import text_string_to_metric_families
 
 from .cache_pressure import PRESSURE_METRICS, CachePressure
-from .index import DRAM, NONE, prefix_keys
+from .index import DRAM, HBM, NONE, SSD, prefix_keys, reload_cost_ms
 from .load_model import decode_penalty, phase_v2_queue, service_ms
 
 
@@ -141,15 +141,31 @@ class RouterPolicy:
         cuts = self.discovery.query_cuts(len(tokens))
         keys = prefix_keys(tokens, cuts, self.cfg.namespace, trusted_token_ids=self.trusted_token_ids)
         hashed = time.perf_counter_ns() if started else 0
+        best_saving = [0.0] * self.cfg.workers if self.cfg.ssd_enabled else None
         for cut, key in keys.items():
             packed = self.discovery.index.lookup(key)
+            shared_ssd = (
+                self.cfg.ssd_enabled
+                and self.cfg.ssd_scope == "shared"
+                and self.discovery.has_shared_ssd(key)
+            )
             for r in range(self.cfg.workers):
-                tier = (packed >> (2 * r)) & 3
-                if tier in (1, 2) and self.discovery.fresh(r):
-                    # Each published cut already validates its complete attention chain
-                    # and checkpoint endpoint. Sparse Mamba checkpoints need not exist
-                    # at all shallower cuts.
-                    matches[r], tiers[r] = cut, tier
+                raw_tier = (packed >> (2 * r)) & 3
+                if not self.cfg.ssd_enabled:
+                    if raw_tier in (HBM, DRAM) and self.discovery.fresh(r):
+                        # Each published cut already validates its complete attention chain
+                        # and checkpoint endpoint. Sparse Mamba checkpoints need not exist
+                        # at all shallower cuts.
+                        matches[r], tiers[r] = cut, raw_tier
+                    continue
+                tier = raw_tier if (raw_tier in (HBM, DRAM, SSD) and self.discovery.fresh(r)) else NONE
+                if tier == NONE and shared_ssd:
+                    tier = SSD
+                if tier != NONE:
+                    saving = self.cfg.beta_ms_per_token[r] * cut - reload_cost_ms(self.cfg, tier, cut)
+                    if saving > best_saving[r]:
+                        best_saving[r] = saving
+                        matches[r], tiers[r] = cut, tier
         if started:
             self.lookup_timing_us = {
                 "identity": (hashed - started) / 1000,
@@ -189,7 +205,7 @@ class RouterPolicy:
         for r in range(self.cfg.workers):
             effective = beliefs[r] * matches[r]
             residual = self.cfg.beta_ms_per_token[r] * max(0, len(tokens) - effective)
-            reload_ms = self.cfg.gamma_ms_per_token * effective if tiers[r] == DRAM else 0.0
+            reload_ms = reload_cost_ms(self.cfg, tiers[r], effective)
             forecast = self.cfg.network_ms[r] + q[r] + service_ms(self.cfg, r) + residual + reload_ms
             forecasts.append(forecast)
             score = self.cfg.network_ms[r] + q[r] + service_ms(self.cfg, r) + (1 + lam) * residual + reload_ms
@@ -252,7 +268,7 @@ class RouterPolicy:
                 for r in range(self.cfg.workers):
                     reused = beliefs[r] * matches[r]
                     residual = self.cfg.beta_ms_per_token[r] * (len(tokens) - reused)
-                    reload = self.cfg.gamma_ms_per_token * reused if tiers[r] == DRAM else 0
+                    reload = reload_cost_ms(self.cfg, tiers[r], reused)
                     common = self.cfg.network_ms[r] + proposed_q[r] + model["service_ms"][r] + reload
                     proposed_forecast.append(common + residual)
                     proposed_scores.append(common + (1 + proposed_lam) * residual)
@@ -304,8 +320,7 @@ class RouterPolicy:
             return
         residual = max(0, prompt_len - decision.effective_belief[r] * decision.matches[r])
         cost = self.cfg.beta_ms_per_token[r] * residual + max(1, output_len) * self.cfg.running_ms_per_request
-        if decision.tiers[r] == DRAM:
-            cost += self.cfg.gamma_ms_per_token * decision.effective_belief[r] * decision.matches[r]
+        cost += reload_cost_ms(self.cfg, decision.tiers[r], decision.effective_belief[r] * decision.matches[r])
         self.reservations[request_id] = (r, max(1.0, cost))
         self.idle_since[r] = time.monotonic()
 

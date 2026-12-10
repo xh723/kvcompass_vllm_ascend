@@ -4,6 +4,7 @@ import math
 import time
 
 from .engine_state import contract_digest
+from .index import DRAM, SSD, reload_cost_ms
 
 
 def validate_engine_model(cfg):
@@ -15,6 +16,11 @@ def validate_engine_model(cfg):
             raise ValueError("engine cost model identity/beta differs")
     if cfg.cpu_enabled and model.get("gamma_ms_per_token") != cfg.gamma_ms_per_token:
         raise ValueError("DRAM engine cost model gamma_ms_per_token differs")
+    if cfg.ssd_enabled and (
+        model.get("gamma_ssd_ms_per_token") != cfg.gamma_ssd_ms_per_token
+        or model.get("ssd_fixed_overhead_ms") != cfg.ssd_fixed_overhead_ms
+    ):
+        raise ValueError("SSD engine cost model reload parameters differ")
     if cfg.engine_contract is None or model.get("engine_contract_sha256") != contract_digest(
         cfg.engine_contract
     ):
@@ -93,8 +99,11 @@ def build_features(cfg, snapshots, entries, native_inflight, *, epochs=None, now
                 work += cfg.beta_ms_per_token[rank] * (prompt - computed)
                 if waiting_remote:
                     waiting_remote_kv_requests += 1
-                    if cfg.cpu_enabled and remote_tokens:
-                        work += cfg.gamma_ms_per_token * remote_tokens
+                    if remote_tokens:
+                        if cfg.cpu_enabled:
+                            work += reload_cost_ms(cfg, DRAM, remote_tokens)
+                        elif cfg.ssd_enabled:
+                            work += reload_cost_ms(cfg, SSD, remote_tokens)
                 if request["running"]:
                     running_prefill_tokens += prompt - computed
                 else:

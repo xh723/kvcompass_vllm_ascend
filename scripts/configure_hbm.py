@@ -46,6 +46,7 @@ def variants(
     control.engine_state_enabled = True
     control.engine_state_offload = bool(contracts[0].get("engine_state_offload", False))
     control.cpu_enabled = bool(contracts[0].get("engine_state_dram", False))
+    control.ssd_enabled = bool(contracts[0].get("engine_state_ssd", False))
     control.engine_contract = contracts[0]
     if engine_state_period_s is not None:
         control.engine_state_period_s = engine_state_period_s

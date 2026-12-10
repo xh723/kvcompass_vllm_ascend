@@ -28,6 +28,7 @@ def assess(status, *, expected_mode="active", expected_config=None, max_age_s=3,
             status.get("engine_state_offload", False) is expected_config.engine_state_offload
         )
         checks["dram_scope"] = status.get("engine_state_dram", False) is expected_config.engine_state_dram
+        checks["ssd_scope"] = status.get("engine_state_ssd", False) is expected_config.engine_state_ssd
     if expected_config and expected_config.index_backend == "native":
         checks["native_loaded"] = status.get("index_backend", "").startswith("native-ludo")
         checks["membership_filter_matches"] = bool(

@@ -23,7 +23,7 @@ from .active import (
     validate_options,
 )
 from .events import Discovery, EventSubscriber
-from .index import DRAM, HBM, make_index
+from .index import DRAM, HBM, SSD, make_index
 from .native_build import save_progress
 from .policy import RouterPolicy
 from .prefix_learning import PrefixLearning
@@ -74,8 +74,12 @@ class InProcessRuntime:
         prefix_learning_alignment=0,
     ):
         cfg.validate()
-        if cfg.migration_enabled or (cfg.cpu_enabled and not cfg.engine_state_dram):
-            raise ValueError("in-process DRAM requires EngineState and migration_enabled=false")
+        if (
+            cfg.migration_enabled
+            or (cfg.cpu_enabled and not cfg.engine_state_dram)
+            or (cfg.ssd_enabled and not cfg.engine_state_ssd)
+        ):
+            raise ValueError("in-process SSD or DRAM requires EngineState and migration_enabled=false")
         if cfg.policy == "internal":
             raise ValueError("use off/shadow for the native baseline; active requires a selection policy")
         if mode not in ("shadow", "active"):
@@ -544,11 +548,15 @@ class InProcessRuntime:
                         and (record["actual_external_cached_tokens"] or 0) > 0
                     ):
                         self.counters["dram_tier_drift"] += 1
+                elif self.cfg.engine_state_ssd and actual_decision.tiers[rank] == SSD:
+                    # Routing explicitly priced an SSD-tier reload; verify against total realized reuse.
+                    actual_cached = record["actual_cached_tokens"]
                 elif (
                     actual_cached is None
                     and self.cfg.engine_state_enabled
                     and not self.cfg.engine_state_offload
                     and not self.cfg.engine_state_dram
+                    and not self.cfg.engine_state_ssd
                 ):
                     actual_cached = record["actual_cached_tokens"]
                 self.policy.finish(rid, actual_decision, actual_cached)
@@ -622,6 +630,8 @@ class InProcessRuntime:
             and self.cfg.affinity_enabled,
             "engine_state_enabled": self.cfg.engine_state_enabled,
             "engine_state_dram": self.cfg.engine_state_dram,
+            "engine_state_ssd": self.cfg.engine_state_ssd,
+            "ssd_scope": self.cfg.ssd_scope,
             "engine_state_offload": self.cfg.engine_state_offload,
             "engine_contract_sha256": __import__("hashlib")
             .sha256(json.dumps(self.cfg.engine_contract, sort_keys=True).encode())

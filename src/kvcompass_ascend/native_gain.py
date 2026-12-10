@@ -2,7 +2,7 @@
 
 import math
 
-from .index import DRAM
+from .index import reload_cost_ms
 from .load_model import service_ms
 
 
@@ -29,7 +29,7 @@ def native_gain_evidence(cfg, decision, native_view, prompt_tokens):
             raise ValueError("invalid reuse or queue estimate")
         reused = match * belief
         prefill = cfg.beta_ms_per_token[rank] * (prompt_tokens - reused)
-        reload_ms = cfg.gamma_ms_per_token * reused if decision["tiers"][rank] == DRAM else 0.0
+        reload_ms = reload_cost_ms(cfg, decision["tiers"][rank], reused)
         effective.append(reused)
         residual.append(prefill)
         estimates.append(cfg.network_ms[rank] + queue + service_ms(cfg, rank) + prefill + reload_ms)

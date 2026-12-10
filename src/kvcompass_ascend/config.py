@@ -45,6 +45,8 @@ class Config:
     cut_mode: str = "fixed"
     affinity_enabled: bool = False
     cpu_enabled: bool = False
+    ssd_enabled: bool = False
+    ssd_scope: str = "per_rank"
     index_backend: str = "exact"
     original_root: str | None = None
     native_build_dir: str | None = None
@@ -68,6 +70,8 @@ class Config:
     metrics_ttl_s: float = 2.0
     beta_ms_per_token: list[float] = field(default_factory=lambda: [0.1] * 4)
     gamma_ms_per_token: float = 0.0
+    gamma_ssd_ms_per_token: float = 0.0
+    ssd_fixed_overhead_ms: float = 0.0
     network_ms: list[float] = field(default_factory=lambda: [0.0] * 4)
     queue_ms_per_request: float = 10.0
     running_ms_per_request: float = 1.0
@@ -100,6 +104,10 @@ class Config:
     def engine_state_dram(self) -> bool:
         return self.engine_state_enabled and self.cpu_enabled
 
+    @property
+    def engine_state_ssd(self) -> bool:
+        return self.engine_state_enabled and self.ssd_enabled
+
     @classmethod
     def load(cls, path: str | Path) -> "Config":
         raw = strict_json(Path(path).read_text(encoding="utf-8"))
@@ -122,12 +130,17 @@ class Config:
         for name in (
             "affinity_enabled",
             "cpu_enabled",
+            "ssd_enabled",
             "migration_enabled",
             "engine_state_enabled",
             "engine_state_offload",
         ):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be boolean")
+        if self.ssd_scope not in ("per_rank", "shared"):
+            raise ValueError("ssd_scope must be per_rank or shared")
+        if not self.ssd_enabled and self.ssd_scope != "per_rank":
+            raise ValueError("ssd_scope requires ssd_enabled=true")
         if not isinstance(self.namespace, str) or not self.namespace.strip():
             raise ValueError("namespace must be nonempty")
         if not isinstance(self.served_model, str) or not self.served_model.strip():
@@ -261,15 +274,29 @@ class Config:
             "migration_idle_s",
         ):
             finite_number(getattr(self, name), name, positive=True)
-        for name in ("running_ms_per_request", "gamma_ms_per_token", "lambda_max"):
+        for name in (
+            "running_ms_per_request",
+            "gamma_ms_per_token",
+            "gamma_ssd_ms_per_token",
+            "ssd_fixed_overhead_ms",
+            "lambda_max",
+        ):
             finite_number(getattr(self, name), name)
         finite_number(self.belief_alpha, "belief_alpha", positive=True)
         if not math.isfinite(self.running_ms_per_request) or self.running_ms_per_request < 0:
             raise ValueError("running_ms_per_request must be finite and nonnegative")
-        if not 0 < self.belief_alpha <= 1 or self.lambda_max < 0 or self.gamma_ms_per_token < 0:
+        if (
+            not 0 < self.belief_alpha <= 1
+            or self.lambda_max < 0
+            or self.gamma_ms_per_token < 0
+            or self.gamma_ssd_ms_per_token < 0
+            or self.ssd_fixed_overhead_ms < 0
+        ):
             raise ValueError("invalid belief/capacity/reload parameters")
         if self.cpu_enabled and self.gamma_ms_per_token <= 0:
             raise ValueError("CPU tier requires a measured positive gamma_ms_per_token")
+        if self.ssd_enabled and self.gamma_ssd_ms_per_token <= 0:
+            raise ValueError("SSD tier requires a measured positive gamma_ssd_ms_per_token")
         if self.migration_enabled and not self.affinity_enabled:
             raise ValueError("migration requires verified cache discovery")
         if (
@@ -299,6 +326,10 @@ class Config:
             native_filter_bits=0,
             hbm_load_mode="off",
             hbm_load_model=None,
+            ssd_enabled=False,
+            ssd_scope="per_rank",
+            gamma_ssd_ms_per_token=0.0,
+            ssd_fixed_overhead_ms=0.0,
         )
         for name, value in defaults.items():
             if result[name] == value:
@@ -335,6 +366,7 @@ def with_shared_beta(cfg: Config) -> Config:
         and cfg.prefill_reservation_release == "first_token"
         and not cfg.affinity_admission_enabled
         and not cfg.cpu_enabled
+        and not cfg.ssd_enabled
         and not cfg.migration_enabled
     ):
         raise ValueError("shared beta requires a legacy exact V1 control with admission/CPU/migration off")

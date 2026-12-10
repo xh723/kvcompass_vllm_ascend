@@ -55,6 +55,9 @@ def layout_contract(layout):
     dram = layout.get("engine_state_dram", False)
     if type(dram) is not bool or (offload and dram):
         raise ValueError("invalid EngineState DRAM scope")
+    ssd = layout.get("engine_state_ssd", False)
+    if type(ssd) is not bool:
+        raise ValueError("engine_state_ssd layout flag must be boolean")
     dram_connector = layout.get("dram_connector")
     validate_dram_scope(dram, dram_connector)
     groups = []
@@ -132,6 +135,7 @@ def layout_contract(layout):
         tensor_parallel_size=layout.get("tp_size"),
         **({"engine_state_offload": True} if offload else {}),
         **({"engine_state_dram": True, "dram_connector": dict(dram_connector)} if dram else {}),
+        **({"engine_state_ssd": True} if ssd else {}),
     )
 
 
@@ -148,6 +152,8 @@ def validate_contract(contract, cfg):
         raise ValueError("engine_state_offload contract differs from configuration")
     if contract.get("engine_state_dram", False) is not cfg.engine_state_dram:
         raise ValueError("engine_state_dram contract differs from configuration")
+    if contract.get("engine_state_ssd", False) is not cfg.engine_state_ssd:
+        raise ValueError("engine_state_ssd contract differs from configuration")
     validate_dram_scope(cfg.engine_state_dram, contract.get("dram_connector"))
     validate_replacement(contract.get("replacement"))
     modes = {}
@@ -192,7 +198,11 @@ class EngineRegistry:
     ):
         self.layout = copy.deepcopy(layout)
         self.contract = layout_contract(layout)
-        self.media = {"GPU", "CPU"} if self.contract.get("engine_state_dram") else {"GPU"}
+        self.media = {"GPU"}
+        if self.contract.get("engine_state_dram"):
+            self.media.add("CPU")
+        if self.contract.get("engine_state_ssd"):
+            self.media.add("SSD")
         self.epoch = layout["engine_epoch"]
         self.rank = layout["rank"]
         self.max_nodes, self.log_bytes, self.log_entries = max_nodes, log_bytes, log_entries

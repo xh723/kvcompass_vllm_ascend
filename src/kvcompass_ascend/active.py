@@ -3,7 +3,7 @@
 import math
 import time
 
-from .index import DRAM
+from .index import reload_cost_ms
 from .load_model import in_scope, service_ms, v2_scope_reason
 from .native_gain import native_gain_evidence
 
@@ -108,8 +108,8 @@ class PhaseReservations:
         reused = 0 if decision is None else decision.matches[rank] * decision.effective_belief[rank]
         cfg = self.policy.cfg
         work = cfg.beta_ms_per_token[rank] * max(0, prompt_tokens - reused)
-        if decision is not None and decision.tiers[rank] == DRAM:
-            work += cfg.gamma_ms_per_token * reused
+        if decision is not None:
+            work += reload_cost_ms(cfg, decision.tiers[rank], reused)
         prefill = work + service_ms(cfg, rank)
         # One decode occupancy unit, not max_tokens times an uncalibrated coefficient.
         decode = 0.0 if cfg.load_model == "calibrated_phase" else max(1.0, cfg.running_ms_per_request)

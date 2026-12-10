@@ -309,6 +309,7 @@ def fit_manifest(manifest, cfg, base, *, progress=None):
         and cfg.affinity_enabled
         and not cfg.affinity_admission_enabled
         and not cfg.cpu_enabled
+        and not cfg.ssd_enabled
         and not cfg.migration_enabled,
         "need the matching V1 legacy exact control config",
     )

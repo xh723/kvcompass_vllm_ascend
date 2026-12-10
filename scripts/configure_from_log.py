@@ -23,6 +23,7 @@ def retarget_base(cfg, *, workers, served_model, namespace):
         or cfg.affinity_admission_enabled
         or cfg.prefill_reservation_release != "first_token"
         or cfg.cpu_enabled
+        or cfg.ssd_enabled
         or cfg.migration_enabled
         or cfg.engine_state_offload
         or cfg.engine_contract is not None
@@ -85,6 +86,11 @@ def generate_config(cfg, text):
         raise ValueError("DP layouts must agree on engine_state_dram")
     if not state_flags and (dram_flags[0] or cfg.engine_state_dram):
         raise ValueError("engine_state_dram requires explicit EngineState layouts")
+    ssd_flags = [layout.get("engine_state_ssd", False) for layout in layouts.values()]
+    if any(type(flag) is not bool or flag != ssd_flags[0] for flag in ssd_flags):
+        raise ValueError("DP layouts must agree on engine_state_ssd")
+    if not state_flags and (ssd_flags[0] or cfg.engine_state_ssd):
+        raise ValueError("engine_state_ssd requires explicit EngineState layouts")
     if state_flags:
         if len(state_flags) != len(layouts) or any(
             type(flag) is not bool or flag != state_flags[0] for flag in state_flags
@@ -94,11 +100,14 @@ def generate_config(cfg, text):
             raise ValueError("engine_state_offload requires enabled EngineState layouts")
         if dram_flags[0] and (not state_flags[0] or offload_flags[0]):
             raise ValueError("engine_state_dram requires EngineState layouts with offload HBM scope off")
+        if ssd_flags[0] and not state_flags[0]:
+            raise ValueError("engine_state_ssd requires enabled EngineState layouts")
         cfg.engine_state_enabled = state_flags[0]
         cfg.engine_state_offload = offload_flags[0]
         cfg.engine_contract = None
         if cfg.engine_state_enabled:
             cfg.cpu_enabled = dram_flags[0]
+            cfg.ssd_enabled = ssd_flags[0]
             from kvcompass_ascend.engine_state import layout_contract
 
             contracts = [layout_contract(layout) for layout in layouts.values()]

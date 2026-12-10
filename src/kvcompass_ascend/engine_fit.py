@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from .config import strict_json
 from .engine_load import scope_reason
 from .engine_state import contract_digest
+from .index import DRAM, SSD, reload_cost_ms
 from .journal_fit import error_summary, fit_rank
 
 
@@ -77,11 +78,16 @@ def read_trial(entry, cfg, base):
         if type(cached) is not int or type(length) is not int or not 0 <= cached <= length:
             raise ValueError("cost source lacks real cache feedback")
         reload_ms = 0.0
-        if cfg.cpu_enabled:
+        if cfg.cpu_enabled or cfg.ssd_enabled:
             external = finish.get("actual_external_cached_tokens")
             if type(external) is not int or not 0 <= external <= cached:
-                raise ValueError("DRAM cost source lacks real external cache feedback")
-            reload_ms = cfg.gamma_ms_per_token * external
+                raise ValueError("external-tier cost source lacks real external cache feedback")
+            if external:
+                tier = DRAM if cfg.cpu_enabled and not cfg.ssd_enabled else SSD
+                if cfg.cpu_enabled and cfg.ssd_enabled:
+                    tiers = (dispatch.get("decision") or {}).get("tiers")
+                    tier = SSD if (isinstance(tiers, list) and len(tiers) > rank and tiers[rank] == SSD) else DRAM
+                reload_ms = reload_cost_ms(cfg, tier, external)
         if not dispatch["monotonic_ns"] <= first["monotonic_ns"] <= finish["monotonic_ns"]:
             raise ValueError("invalid cost source clock")
         if dispatch["request_id"] in preempted:
@@ -142,6 +148,14 @@ def fit(train, validation, cfg, *, min_train=24, min_validation=12):
         workers=cfg.workers,
         beta_ms_per_token=cfg.beta_ms_per_token[:],
         **({"gamma_ms_per_token": cfg.gamma_ms_per_token} if cfg.cpu_enabled else {}),
+        **(
+            {
+                "gamma_ssd_ms_per_token": cfg.gamma_ssd_ms_per_token,
+                "ssd_fixed_overhead_ms": cfg.ssd_fixed_overhead_ms,
+            }
+            if cfg.ssd_enabled
+            else {}
+        ),
         engine_contract_sha256=contract_digest(cfg.engine_contract),
         output_tokens=512,
         min_prompt_tokens=min(r["prompt_tokens"] for r in samples),
