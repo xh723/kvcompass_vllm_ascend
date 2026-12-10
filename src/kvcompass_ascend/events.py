@@ -138,7 +138,25 @@ class Discovery:
         kind = event.get("type")
         self.counters[str(kind)] += 1
         if kind == "AllBlocksCleared":
-            self.clear_rank(rank)
+            medium = event.get("medium")
+            if medium is None:
+                self.clear_rank(rank)
+                return
+            if medium not in ("GPU", "CPU") or (medium == "CPU" and not self.cfg.cpu_enabled):
+                self.counters["unsupported_medium"] += 1
+                return
+            state = self.ranks[rank]
+            changed = []
+            for ident, node in state.nodes.items():
+                if medium in node.media:
+                    node.media.remove(medium)
+                    changed.append(ident)
+                    if not node.media:
+                        state.removals_since_compaction += 1
+            if changed:
+                self._propagate(rank, changed)
+            if self.require_layout and state.removals_since_compaction:
+                self._compact(rank)
             return
         if kind not in ("BlockStored", "BlockRemoved"):
             raise ValueError(f"unsupported event {kind!r}")

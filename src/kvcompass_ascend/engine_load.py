@@ -13,6 +13,8 @@ def validate_engine_model(cfg):
     for key in ("namespace", "served_model", "workers", "beta_ms_per_token"):
         if model.get(key) != getattr(cfg, key):
             raise ValueError("engine cost model identity/beta differs")
+    if cfg.cpu_enabled and model.get("gamma_ms_per_token") != cfg.gamma_ms_per_token:
+        raise ValueError("DRAM engine cost model gamma_ms_per_token differs")
     if cfg.engine_contract is None or model.get("engine_contract_sha256") != contract_digest(
         cfg.engine_contract
     ):
@@ -62,13 +64,15 @@ def build_features(cfg, snapshots, entries, native_inflight, *, epochs=None, now
             if requests and not 0 <= now - snapshot["observed_monotonic"] <= cfg.metrics_ttl_s:
                 raise ValueError("progress_stale")
             ids, work, decodes, lengths = set(), 0.0, 0, []
-            waiting_prefill_tokens = running_prefill_tokens = 0
+            waiting_prefill_tokens = running_prefill_tokens = waiting_remote_kv_requests = 0
             for request in requests:
                 rid, prompt, computed = (
                     request["request_id"],
                     request["prompt_tokens"],
                     request["computed_tokens"],
                 )
+                waiting_remote = request.get("waiting_remote_kv", False)
+                remote_tokens = request.get("remote_kv_tokens", 0)
                 if (
                     not request.get("supported_text", True)
                     or not isinstance(rid, str)
@@ -79,11 +83,18 @@ def build_features(cfg, snapshots, entries, native_inflight, *, epochs=None, now
                     or not 0 <= computed <= prompt
                     or request["remaining_prefill_tokens"] != prompt - computed
                     or type(request["running"]) is not bool
+                    or type(waiting_remote) is not bool
+                    or type(remote_tokens) is not int
+                    or not 0 <= remote_tokens <= computed
                 ):
                     raise ValueError("progress_invalid")
                 ids.add(rid)
                 all_ids[rid] = rank
                 work += cfg.beta_ms_per_token[rank] * (prompt - computed)
+                if waiting_remote:
+                    waiting_remote_kv_requests += 1
+                    if cfg.cpu_enabled and remote_tokens:
+                        work += cfg.gamma_ms_per_token * remote_tokens
                 if request["running"]:
                     running_prefill_tokens += prompt - computed
                 else:
@@ -95,6 +106,7 @@ def build_features(cfg, snapshots, entries, native_inflight, *, epochs=None, now
                     prefill_work_ms=work,
                     waiting_prefill_tokens=waiting_prefill_tokens,
                     running_prefill_tokens=running_prefill_tokens,
+                    waiting_remote_kv_requests=waiting_remote_kv_requests,
                     decode_count=decodes,
                     engine_requests=len(ids),
                     request_ids=ids,

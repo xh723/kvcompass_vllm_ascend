@@ -16,7 +16,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.simple.worker import
     SimpleCPUOffloadNPUWorker,
 )
 
-logger = getLogger(__name__)
+logger = getLogger("vllm.kvcompass_ascend.dram_connector")
 
 
 def _layer_specs(config):

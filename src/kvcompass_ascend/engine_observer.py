@@ -93,6 +93,8 @@ def request_progress(scheduler, retired):
         if any(type(v) is not int or v < 0 for v in (prompt, scheduled, inflight)):
             raise ValueError("invalid native host progress")
         completed = max(0, scheduled - inflight)
+        waiting_remote_kv = getattr(getattr(request, "status", None), "name", None) == "WAITING_FOR_REMOTE_KVS"
+        remote_kv_tokens = min(prompt, completed) if waiting_remote_kv else 0
         rows.append(
             dict(
                 request_id=rid,
@@ -102,6 +104,8 @@ def request_progress(scheduler, retired):
                 in_flight_tokens=inflight,
                 remaining_prefill_tokens=max(0, prompt - completed),
                 running=rid in running,
+                waiting_remote_kv=waiting_remote_kv,
+                remote_kv_tokens=remote_kv_tokens,
                 preemptions=getattr(request, "num_preemptions", 0),
                 supported_text=not any(
                     getattr(request, name, None)
@@ -149,7 +153,6 @@ def install_engine_state(
         raise ValueError("authoritative engine state requires native KV cache events on every pool")
     if offload:
         observe_offload_admission(scheduler, registry)
-        registry.progress = {"available": False, "reason": "offload EngineState covers local HBM residency"}
     cursors, retired = {}, {}
 
     def observe_pending():
@@ -175,15 +178,11 @@ def install_engine_state(
 
     if dram:
         sample_dram = install_dram_observer(scheduler.connector.scheduler_manager, registry, observe_pending)
-        registry.progress = {"available": False, "reason": "DRAM EngineState observes cache residency"}
 
     def sample():
         observe_pending()
-        if offload:
-            return
         if dram:
             sample_dram()
-            return
         try:
             progress = request_progress(scheduler, retired)
         except Exception as exc:

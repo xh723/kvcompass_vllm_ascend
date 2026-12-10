@@ -23,7 +23,7 @@ from .active import (
     validate_options,
 )
 from .events import Discovery, EventSubscriber
-from .index import DRAM, make_index
+from .index import DRAM, HBM, make_index
 from .native_build import save_progress
 from .policy import RouterPolicy
 from .prefix_learning import PrefixLearning
@@ -534,9 +534,16 @@ class InProcessRuntime:
             ):
                 actual_decision = replace(decision, rank=record["dispatch_rank"])
                 actual_cached = record["actual_local_cached_tokens"]
-                if self.cfg.engine_state_dram and actual_decision.tiers[rank] == DRAM:
-                    # This connector reads only local DRAM in addition to HBM.
+                if self.cfg.engine_state_dram:
+                    # Standalone DRAM connector serves only rank-local CPU memory in addition to HBM.
+                    # Count local HBM+DRAM hits as realized local reuse even if an HBM entry demoted
+                    # to local DRAM in flight, while recording tier drift separately for diagnostics.
                     actual_cached = record["actual_cached_tokens"]
+                    if (
+                        actual_decision.tiers[rank] == HBM
+                        and (record["actual_external_cached_tokens"] or 0) > 0
+                    ):
+                        self.counters["dram_tier_drift"] += 1
                 elif (
                     actual_cached is None
                     and self.cfg.engine_state_enabled

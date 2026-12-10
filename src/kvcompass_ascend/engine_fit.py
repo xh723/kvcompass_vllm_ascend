@@ -76,6 +76,12 @@ def read_trial(entry, cfg, base):
             raise ValueError("cost source rank/output/feedback differs")
         if type(cached) is not int or type(length) is not int or not 0 <= cached <= length:
             raise ValueError("cost source lacks real cache feedback")
+        reload_ms = 0.0
+        if cfg.cpu_enabled:
+            external = finish.get("actual_external_cached_tokens")
+            if type(external) is not int or not 0 <= external <= cached:
+                raise ValueError("DRAM cost source lacks real external cache feedback")
+            reload_ms = cfg.gamma_ms_per_token * external
         if not dispatch["monotonic_ns"] <= first["monotonic_ns"] <= finish["monotonic_ns"]:
             raise ValueError("invalid cost source clock")
         if dispatch["request_id"] in preempted:
@@ -107,7 +113,7 @@ def read_trial(entry, cfg, base):
                 work=[r["prefill_work_ms"] for r in features["per_rank"]],
                 decode=[r["decode_count"] for r in features["per_rank"]],
                 y=(first["monotonic_ns"] - dispatch["monotonic_ns"]) / 1e6,
-                residual_ms=cfg.beta_ms_per_token[rank] * (length - cached),
+                residual_ms=cfg.beta_ms_per_token[rank] * (length - cached) + reload_ms,
             )
         )
     return dict(
@@ -135,6 +141,7 @@ def fit(train, validation, cfg, *, min_train=24, min_validation=12):
         served_model=cfg.served_model,
         workers=cfg.workers,
         beta_ms_per_token=cfg.beta_ms_per_token[:],
+        **({"gamma_ms_per_token": cfg.gamma_ms_per_token} if cfg.cpu_enabled else {}),
         engine_contract_sha256=contract_digest(cfg.engine_contract),
         output_tokens=512,
         min_prompt_tokens=min(r["prompt_tokens"] for r in samples),

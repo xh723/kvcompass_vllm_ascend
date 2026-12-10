@@ -307,3 +307,7 @@ def test_scheduler_role_backfills_ascend_hybrid_coordinator_contract(connector_m
     assert lazy.group_block_sizes == (1024, 1024)
     assert lazy.enable_partial_hash_hits is False
     assert all(m.cache_hit_alignment_tokens == 1024 for m in lazy.single_type_managers)
+
+
+def test_dram_connector_uses_vllm_logger_namespace(connector_module):
+    assert connector_module.logger.name == "vllm.kvcompass_ascend.dram_connector"

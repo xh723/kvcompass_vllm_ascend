@@ -120,6 +120,9 @@ if __name__ == "__main__":
     parser.add_argument(
         "--namespace", help="new model/topology/precision identity; requires both other overrides"
     )
+    parser.add_argument("--engine-state-period-s", type=float, help="override EngineState poll interval")
+    parser.add_argument("--index-capacity", type=int, help="override discovery index capacity")
+    parser.add_argument("--max-nodes-per-rank", type=int, help="override per-rank metadata node limit")
     args = parser.parse_args()
     config = Config.load(args.config)
     overrides = (args.workers, args.served_model, args.namespace)
@@ -135,6 +138,13 @@ if __name__ == "__main__":
     config = generate_config(config, Path(args.log).read_text(encoding="utf-8"))
     if args.cut_mode:
         config.cut_mode = args.cut_mode
+    if args.engine_state_period_s is not None:
+        config.engine_state_period_s = args.engine_state_period_s
+    if args.index_capacity is not None:
+        config.index_capacity = args.index_capacity
+    if args.max_nodes_per_rank is not None:
+        config.max_nodes_per_rank = args.max_nodes_per_rank
+    config.validate()
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     with Path(args.output).open("x" if retargeting else "w", encoding="utf-8") as stream:
         stream.write(json.dumps(config.to_dict(), indent=2))

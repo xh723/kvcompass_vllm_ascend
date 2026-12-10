@@ -144,14 +144,11 @@ class Config:
             raise ValueError("membership filter applies only to native")
         if self.engine_state_offload and (
             not self.engine_state_enabled
-            or self.hbm_load_mode != "off"
-            or self.hbm_load_model is not None
             or self.cpu_enabled
             or self.migration_enabled
         ):
             raise ValueError(
-                "offload EngineState requires engine_state_enabled and HBM progress, "
-                "CPU routing and migration off"
+                "offload EngineState requires engine_state_enabled with standalone CPU routing and migration off"
             )
         if self.engine_contract is not None:
             from .engine_state import validate_contract
@@ -166,11 +163,10 @@ class Config:
             or self.affinity_admission_enabled
             or self.policy != "kvcompass"
             or not self.affinity_enabled
-            or self.cpu_enabled
             or self.migration_enabled
         ):
             raise ValueError(
-                "HBM progress model requires verified engine state and first-token legacy baseline"
+                "engine progress model requires verified engine state and first-token legacy baseline"
             )
         if self.hbm_load_model is not None or self.hbm_load_mode == "active":
             from .engine_load import validate_engine_model

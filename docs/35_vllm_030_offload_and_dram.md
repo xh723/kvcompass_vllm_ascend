@@ -16,14 +16,15 @@
 5. **AscendStoreConnector 外部三级卸载**：
    - [engine_observer.py](../src/kvcompass_ascend/engine_observer.py) 校验 0.30.0 `AscendStoreConnector`（`kv_both`、`memcache`、`use_layerwise=False`、`load_async=True` 严格布尔值），并通过 `observe_offload_admission` 与 `invalid_block_ids` 守护本地 HBM 目录不被未完成外部回载污染。
 
-## 2. 叠加三级卸载（AscendStoreConnector / MemCache）
+## 2. 叠加三级卸载（AscendStoreConnector / MemCache + DirStore SSD）
 
-- **PUB/replay 兼容模式**：`KVCOMPASS_ENGINE_STATE_ENABLED=0`，配置中 `engine_state_enabled=false`、`engine_contract=null`、`hbm_load_mode="off"`、`cpu_enabled=false`、`migration_enabled=false`。`events.py` 自动过滤缺少本地 `group_idx` 的外部 connector 事件；`inprocess.py` 按 `actual_local_cached_tokens` 更新 HBM belief。
-- **EngineState 本地 HBM 快照模式**：设置 `KVCOMPASS_ENGINE_STATE_ENABLED=1`、`KVCOMPASS_ENGINE_STATE_OFFLOAD=1`（connector 配置中 `load_async` 必须为 JSON 布尔值 `true`），配置设置 `engine_state_enabled=true`、`engine_state_offload=true`、`hbm_load_mode="off"`、`cpu_enabled=false`。
+- **PUB/replay 兼容模式**：`KVCOMPASS_ENGINE_STATE_ENABLED=0`，配置中 `engine_state_enabled=false`、`engine_contract=null`、`hbm_load_mode="off"`、`cpu_enabled=false`、`migration_enabled=false`。`events.py` 自动过滤缺少本地 `group_idx` 的外部 connector 事件；`inprocess.py` 按 `actual_local_cached_tokens` 更新 HBM belief（远端 MemCache DRAM/SSD 命中不误记为本 rank HBM 驻留）。
+- **EngineState 本地 HBM 快照 + 实时引擎进度模式**：设置 `KVCOMPASS_ENGINE_STATE_ENABLED=1`、`KVCOMPASS_ENGINE_STATE_OFFLOAD=1`（connector 配置中 `load_async` 必须为 JSON 布尔值 `true`），配置设置 `engine_state_enabled=true`、`engine_state_offload=true`、`cpu_enabled=false`。
+  - `engine_observer.py` 现已为三级卸载同步采集实时 `request_progress`（包含 `WAITING_FOR_REMOTE_KVS` 等待 MemCache DRAM/SSD 回载或 Rewarm 的请求计数与剩余 prefill token 数），支持通过 `scripts/configure_hbm.py` 生成 `observe` / `native_raw` / `native_filtered` 变体并在完成独立拟合验证后开启 `hbm_load_mode="active"`，在本地 HBM miss 需要走共享 MemCache 池时实现更精准的跨 rank 负载均衡。
 
 ## 3. 独立 HBM / Host DRAM 两级调度
 
-启动器 [serve_backend.sh](../scripts/serve_backend.sh) 在启用 `KVCOMPASS_ENGINE_STATE_DRAM=1` 时自动加载 `KVCompassCPUOffloadConnector`（`kvcompass_ascend.dram_connector`）：
+启动器 [serve_backend.sh](../scripts/serve_backend.sh) 在启用 `KVCOMPASS_ENGINE_STATE_DRAM=1` 时自动加载 `KVCompassCPUOffloadConnector`（`kvcompass_ascend.dram_connector`），其 worker 注册日志输出在 `vllm.kvcompass_ascend.dram_connector` 命名空间下，可在启动日志中直接核对 `KVCompass DRAM: registered ...`（段数、`bytes/block`、`HBM blocks`、`CPU blocks`）：
 
 ```bash
 export KVCOMPASS_ENGINE_STATE_ENABLED=1
@@ -34,8 +35,14 @@ export KVCOMPASS_DRAM_CPU_BYTES=85899345920
 export KVCOMPASS_DRAM_LAZY_OFFLOAD=0   # 默认 0 (eager)；可设为 1 对照 lazy offload
 ```
 
-1. **绑定 0.30.0 DRAM 契约**：以 `engine_contract=null`、`cpu_enabled=true`、正的 `gamma_ms_per_token` 配置为基底，先以 `KVCOMPASS_INPROCESS_MODE=off` 启动一次采集日志，再用 `scripts/configure_from_log.py` 绑定契约，确认全部 rank 的 `engine_state_dram=true` 且 `dram_connector.revision == 2`。
-2. **功能探针与 γ 校准**：使用 [probe_dram_affinity.py](../scripts/probe_dram_affinity.py) 通过 12 项功能门（含 HBM 驱逐后主动选中 DRAM holder、`local=0`、`external >= minimum_hit` 及确定性输出一致），再在同 rank、空闲、同匹配深度下配对 HBM vs DRAM 拟合 `gamma_ms_per_token`（ms/token）。
-3. **对照试验口径**：
+1. **绑定 0.30.0 DRAM 契约与可调参数**：以 `engine_contract=null`、`cpu_enabled=true`、正的 `gamma_ms_per_token` 配置为基底，先以 `KVCOMPASS_INPROCESS_MODE=off` 启动一次采集日志，再用 `scripts/configure_from_log.py`（支持 `--engine-state-period-s`、`--index-capacity`、`--max-nodes-per-rank`）绑定契约，确认全部 rank 的 `engine_state_dram=true` 且 `dram_connector.revision == 2`。
+2. **HBM→DRAM 降级 `belief` 与按层清空语义**：
+   - 独立 DRAM 模式下，`inprocess.py` 将本 rank 上 `HBM→DRAM` 飞行中降级但成功命中本地 DRAM 的请求计为有效本地复用（不再误判为 0 命中而拉低 `belief`），并累加 `counters["dram_tier_drift"]` 供观测轮询滞后；外部三级卸载仍严格仅以 `actual_local_cached_tokens` 衡量本地 HBM belief。
+   - `events.py` 对带 `medium="GPU"/"CPU"` 的 `AllBlocksCleared` 执行按层清空，不误清另一存储层，也不会丢失 `layout_verified`。
+3. **实时引擎进度模型与无键 Ludo 变体**：
+   - `engine_observer.py`、`engine_load.py`、`engine_fit.py` 与 `scripts/configure_hbm.py` 均已打通独立 DRAM 与三级卸载模式：在 DRAM 模式下，`build_features` 会将 `WAITING_FOR_REMOTE_KVS` 请求的待回载字节按 `gamma_ms_per_token * remote_kv_tokens` 计入实时负载，`engine_fit` 会扣除 `gamma * actual_external_cached_tokens` 并把 `gamma_ms_per_token` 写入拟合模型校验字段。
+   - 使用 `scripts/configure_hbm.py --config <bound_dram_or_offload.json> --layout-log <log> --output-dir <dir> [--engine-state-period-s 0.025 --index-capacity 262144 --max-nodes-per-rank 524288]` 可一键生成 `exact`、`observe`、`native_raw`、`native_filtered` 四组对照配置。
+4. **功能探针与 γ 校准**：使用 [probe_dram_affinity.py](../scripts/probe_dram_affinity.py) 通过 12 项功能门（含 HBM 驱逐后主动选中 DRAM holder、`local=0`、`external >= minimum_hit` 及确定性输出一致），再在同 rank、空闲、同匹配深度下配对 HBM vs DRAM 拟合 `gamma_ms_per_token`（ms/token）。
+5. **对照试验口径**：
    - 比较 **KVCompass 路由增益（带 DRAM 后端）**：`native + DRAM` vs `KVCompass active + DRAM`（两臂开启相同的 `KVCompassCPUOffloadConnector` 与 `KVCOMPASS_DRAM_CPU_BYTES`）。
    - 比较 **DRAM 分层本身净收益**：需额外保留 `native (HBM-only)` 与 `KVCompass active (HBM-only)` 两组无 DRAM 基线，以及 `KVCOMPASS_DRAM_LAZY_OFFLOAD=0/1` 对照，确认 D2H 卸载开销与 DRAM 回载收益的净差值。
