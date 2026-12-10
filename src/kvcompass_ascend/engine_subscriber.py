@@ -72,9 +72,9 @@ def add_descriptor(discovery, rank, record):
     if group not in discovery.cfg.group_modes or name is None or name == parent:
         raise ValueError("invalid snapshot descriptor")
     allowed_media = {"GPU"}
-    if discovery.cfg.engine_state_dram:
+    if discovery.cfg.engine_state_enabled and discovery.cfg.cpu_enabled:
         allowed_media.add("CPU")
-    if discovery.cfg.engine_state_ssd:
+    if discovery.cfg.engine_state_enabled and discovery.cfg.ssd_enabled:
         allowed_media.add("SSD")
     if not isinstance(media, list) or set(media) - allowed_media or not tokens:
         raise ValueError("snapshot contains unsupported state")
@@ -98,6 +98,12 @@ def commit_snapshot(discovery, staging, rank):
     for key in previous.published:
         discovery.index.set(key, rank, NONE)
         discovery._remove_depth(previous.key_depths[key])
+    for key in previous.dram_published:
+        holders = discovery.shared_dram_holders.get(key)
+        if holders is not None:
+            holders.discard(rank)
+            if not holders:
+                del discovery.shared_dram_holders[key]
     for key in previous.ssd_published:
         holders = discovery.shared_ssd_holders.get(key)
         if holders is not None:
@@ -107,6 +113,8 @@ def commit_snapshot(discovery, staging, rank):
     for key, tier in target.published.items():
         discovery.index.set(key, rank, tier)
         discovery.depth_holders[target.key_depths[key]] += 1
+    for key in target.dram_published:
+        discovery.shared_dram_holders[key].add(rank)
     for key in target.ssd_published:
         discovery.shared_ssd_holders[key].add(rank)
     target.recovery_generation = previous.recovery_generation

@@ -81,6 +81,11 @@ def generate_config(cfg, text):
         raise ValueError("DP layouts must agree on engine_state_offload")
     if not state_flags and (offload_flags[0] or cfg.engine_state_offload):
         raise ValueError("engine_state_offload requires explicit EngineState layouts")
+    offload_tiers_flags = [layout.get("engine_state_offload_tiers", False) for layout in layouts.values()]
+    if any(type(flag) is not bool or flag != offload_tiers_flags[0] for flag in offload_tiers_flags):
+        raise ValueError("DP layouts must agree on engine_state_offload_tiers")
+    if not state_flags and (offload_tiers_flags[0] or cfg.engine_state_offload_tiers):
+        raise ValueError("engine_state_offload_tiers requires explicit EngineState layouts")
     dram_flags = [layout.get("engine_state_dram", False) for layout in layouts.values()]
     if any(type(flag) is not bool or flag != dram_flags[0] for flag in dram_flags):
         raise ValueError("DP layouts must agree on engine_state_dram")
@@ -98,6 +103,8 @@ def generate_config(cfg, text):
             raise ValueError("DP layouts must agree on engine_state_enabled")
         if offload_flags[0] and not state_flags[0]:
             raise ValueError("engine_state_offload requires enabled EngineState layouts")
+        if offload_tiers_flags[0] and (not offload_flags[0] or dram_flags[0]):
+            raise ValueError("engine_state_offload_tiers requires engine_state_offload without standalone DRAM")
         if dram_flags[0] and (not state_flags[0] or offload_flags[0]):
             raise ValueError("engine_state_dram requires EngineState layouts with offload HBM scope off")
         if ssd_flags[0] and not state_flags[0]:
@@ -106,8 +113,11 @@ def generate_config(cfg, text):
         cfg.engine_state_offload = offload_flags[0]
         cfg.engine_contract = None
         if cfg.engine_state_enabled:
-            cfg.cpu_enabled = dram_flags[0]
-            cfg.ssd_enabled = ssd_flags[0]
+            cfg.cpu_enabled = dram_flags[0] or offload_tiers_flags[0]
+            cfg.ssd_enabled = ssd_flags[0] or offload_tiers_flags[0]
+            if offload_tiers_flags[0]:
+                cfg.cpu_scope = "shared"
+                cfg.ssd_scope = "shared"
             from kvcompass_ascend.engine_state import layout_contract
 
             contracts = [layout_contract(layout) for layout in layouts.values()]
@@ -132,6 +142,11 @@ if __name__ == "__main__":
     parser.add_argument("--engine-state-period-s", type=float, help="override EngineState poll interval")
     parser.add_argument("--index-capacity", type=int, help="override discovery index capacity")
     parser.add_argument("--max-nodes-per-rank", type=int, help="override per-rank metadata node limit")
+    parser.add_argument("--cpu-scope", choices=("per_rank", "shared"), help="override DRAM visibility scope")
+    parser.add_argument("--ssd-scope", choices=("per_rank", "shared"), help="override SSD visibility scope")
+    parser.add_argument("--gamma", type=float, help="override gamma_ms_per_token (DRAM reload ms/token)")
+    parser.add_argument("--gamma-ssd", type=float, help="override gamma_ssd_ms_per_token (SSD reload ms/token)")
+    parser.add_argument("--ssd-fixed-overhead-ms", type=float, help="override fixed per-request SSD overhead ms")
     args = parser.parse_args()
     config = Config.load(args.config)
     overrides = (args.workers, args.served_model, args.namespace)
@@ -144,6 +159,12 @@ if __name__ == "__main__":
         )
         if Path(args.output).exists():
             parser.error("retarget output already exists; choose a new model-specific output path")
+    if args.gamma is not None:
+        config.gamma_ms_per_token = args.gamma
+    if args.gamma_ssd is not None:
+        config.gamma_ssd_ms_per_token = args.gamma_ssd
+    if args.ssd_fixed_overhead_ms is not None:
+        config.ssd_fixed_overhead_ms = args.ssd_fixed_overhead_ms
     config = generate_config(config, Path(args.log).read_text(encoding="utf-8"))
     if args.cut_mode:
         config.cut_mode = args.cut_mode
@@ -153,6 +174,10 @@ if __name__ == "__main__":
         config.index_capacity = args.index_capacity
     if args.max_nodes_per_rank is not None:
         config.max_nodes_per_rank = args.max_nodes_per_rank
+    if args.cpu_scope is not None:
+        config.cpu_scope = args.cpu_scope
+    if args.ssd_scope is not None:
+        config.ssd_scope = args.ssd_scope
     config.validate()
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     with Path(args.output).open("x" if retargeting else "w", encoding="utf-8") as stream:

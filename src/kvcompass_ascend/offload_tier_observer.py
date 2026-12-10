@@ -1,0 +1,308 @@
+"""Observe MemCache DRAM and DirStore SSD residency behind AscendStoreConnector."""
+
+import atexit
+import logging
+import os
+import threading
+from collections import OrderedDict, defaultdict
+
+from .events import hash_id
+
+logger = logging.getLogger("vllm.kvcompass_ascend.offload_tier_observer")
+DEFAULT_MEMCACHE_SSD_MEDIA_TYPE = 2
+
+
+def _resolve_ssd_media_type() -> int:
+    try:
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
+            MEMCACHE_SSD_MEDIA_TYPE,
+        )
+
+        return int(MEMCACHE_SSD_MEDIA_TYPE)
+    except Exception:
+        return DEFAULT_MEMCACHE_SSD_MEDIA_TYPE
+
+
+def validate_offload_tier_backend(scheduler):
+    """Verify AscendStoreConnector exposes read-only MemCache key-info queries."""
+    connector = getattr(scheduler, "connector", None)
+    pool_scheduler = getattr(connector, "connector_scheduler", None)
+    store_scheduler = getattr(pool_scheduler, "store_scheduler", None)
+    if pool_scheduler is None or store_scheduler is None:
+        raise ValueError("offload tier observation requires AscendStoreConnector scheduler client")
+    if not callable(getattr(pool_scheduler, "_generate_store_query_keys", None)):
+        raise ValueError("AscendStoreConnector scheduler lacks _generate_store_query_keys")
+    if not callable(getattr(store_scheduler, "batch_get_key_info", None)):
+        raise ValueError("MemCache scheduler client lacks batch_get_key_info")
+    return pool_scheduler, store_scheduler
+
+
+def classify_memcache_infos(infos, *, ssd_media_type: int = DEFAULT_MEMCACHE_SSD_MEDIA_TYPE) -> str | None:
+    """Classify one block's per-shard MemCache key infos into 'CPU' (DRAM), 'SSD', or None."""
+    if not infos:
+        return None
+    saw_ssd_only = False
+    for info in infos:
+        if info is None:
+            return None
+        size_attr = getattr(info, "size", 0)
+        size = size_attr() if callable(size_attr) else size_attr
+        if type(size) is not int or size <= 0:
+            return None
+        types_attr = getattr(info, "type_list", ())
+        types = tuple(types_attr() if callable(types_attr) else types_attr)
+        gvas_attr = getattr(info, "gva_list", ())
+        gvas = tuple(gvas_attr() if callable(gvas_attr) else gvas_attr)
+        has_gva = any(type(gva) is int and gva > 0 for gva in gvas)
+        has_ssd = ssd_media_type in types
+        has_non_ssd_type = any(t != ssd_media_type for t in types)
+        if has_gva or has_non_ssd_type:
+            continue
+        if has_ssd:
+            saw_ssd_only = True
+            continue
+        return None
+    return "SSD" if saw_ssd_only else "CPU"
+
+
+class OffloadTierObserver:
+    """Non-blocking background reconciler for external MemCache DRAM and DirStore SSD tiers."""
+
+    def __init__(
+        self,
+        pool_scheduler,
+        store_scheduler,
+        registry,
+        *,
+        poll_interval_s: float = 0.25,
+        batch_size: int = 256,
+        max_tracked: int = 65536,
+        max_miss_polls: int = 4,
+        ssd_media_type: int | None = None,
+    ):
+        self.pool_scheduler = pool_scheduler
+        self.store_scheduler = store_scheduler
+        self.registry = registry
+        self.poll_interval_s = max(0.02, float(poll_interval_s))
+        self.batch_size = max(1, int(batch_size))
+        self.max_tracked = max(1, int(max_tracked))
+        self.max_miss_polls = max(1, int(max_miss_polls))
+        self.ssd_media_type = _resolve_ssd_media_type() if ssd_media_type is None else int(ssd_media_type)
+        self.lock = threading.Lock()
+        self.tracked: OrderedDict[tuple[int, str], dict] = OrderedDict()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.poll_errors = 0
+        self.last_error: str | None = None
+
+    def observe_gpu_events(self, events) -> None:
+        """Record GPU block descriptors in O(1) memory; never performs network/store I/O."""
+        if not events:
+            return
+        with self.lock:
+            for event in events:
+                kind = event.get("type")
+                if kind == "AllBlocksCleared":
+                    medium = event.get("medium")
+                    if medium in (None, "GPU"):
+                        for entry in self.tracked.values():
+                            entry["in_gpu"] = False
+                    continue
+                if event.get("medium") not in (None, "GPU"):
+                    continue
+                group = event.get("group_idx")
+                if type(group) is not int:
+                    continue
+                if kind == "BlockRemoved":
+                    for raw in event.get("block_hashes") or ():
+                        key = (group, hash_id(raw))
+                        entry = self.tracked.get(key)
+                        if entry is not None:
+                            entry["in_gpu"] = False
+                    continue
+                if kind != "BlockStored":
+                    continue
+                if (
+                    event.get("lora_id") not in (None, 0)
+                    or event.get("lora_name")
+                    or any(event.get("extra_keys") or [])
+                ):
+                    continue
+                hashes = event.get("block_hashes") or ()
+                tokens = event.get("token_ids") or ()
+                size = event.get("block_size")
+                if type(size) is not int or size <= 0 or len(tokens) != len(hashes) * size:
+                    continue
+                parent = event.get("parent_block_hash")
+                for index, raw in enumerate(hashes):
+                    hid = hash_id(raw)
+                    if hid is None or hid == hash_id(parent):
+                        continue
+                    key = (group, hid)
+                    entry = self.tracked.get(key)
+                    if entry is not None:
+                        entry["in_gpu"] = True
+                        entry["miss_polls"] = 0
+                        self.tracked.move_to_end(key)
+                    else:
+                        self.tracked[key] = {
+                            "group": group,
+                            "raw_hash": raw,
+                            "parent": parent,
+                            "tokens": tuple(tokens[index * size : (index + 1) * size]),
+                            "in_gpu": True,
+                            "external_medium": None,
+                            "miss_polls": 0,
+                        }
+                    parent = raw
+            while len(self.tracked) > self.max_tracked:
+                # Evict oldest non-external entry first; otherwise drop oldest tracked item.
+                victim = next(
+                    (k for k, v in self.tracked.items() if v["external_medium"] is None and not v["in_gpu"]),
+                    next(iter(self.tracked)),
+                )
+                self.tracked.pop(victim, None)
+
+    def _next_batch(self) -> list[tuple[tuple[int, str], dict]]:
+        with self.lock:
+            if not self.tracked:
+                return []
+            batch = []
+            count = min(self.batch_size, len(self.tracked))
+            for _ in range(count):
+                key, entry = self.tracked.popitem(last=False)
+                self.tracked[key] = entry
+                batch.append((key, dict(entry)))
+            return batch
+
+    def poll_once(self) -> list[dict]:
+        """Query MemCache metadata (for_load=False, no Rewarm) for one batch and ingest deltas."""
+        if self.registry.error is not None:
+            return []
+        batch = self._next_batch()
+        if not batch:
+            return []
+        by_group: dict[int, list[tuple[tuple[int, str], dict]]] = defaultdict(list)
+        for item in batch:
+            by_group[item[1]["group"]].append(item)
+
+        flat_keys: list[str] = []
+        spans: list[tuple[tuple[int, str], dict, int, int]] = []
+        for group, items in by_group.items():
+            raw_hashes = [entry["raw_hash"] for _, entry in items]
+            keys_by_block = self.pool_scheduler._generate_store_query_keys(
+                raw_hashes, include_layers=False, kv_cache_group_id=group
+            )
+            if len(keys_by_block) != len(items):
+                raise RuntimeError("MemCache query key count mismatch")
+            for (key, entry), block_keys in zip(items, keys_by_block):
+                start = len(flat_keys)
+                flat_keys.extend(block_keys)
+                spans.append((key, entry, start, len(flat_keys)))
+
+        if not flat_keys:
+            return []
+
+        infos = self.store_scheduler.batch_get_key_info(flat_keys, for_load=False)
+        if not infos:
+            # Lazy store initialization may return [] before first worker init completes.
+            return []
+        if len(infos) != len(flat_keys):
+            raise RuntimeError(
+                f"MemCache batch_get_key_info length mismatch: expected={len(flat_keys)}, actual={len(infos)}"
+            )
+
+        events: list[dict] = []
+        with self.lock:
+            for key, snapshot_entry, start, end in spans:
+                live = self.tracked.get(key)
+                if live is None:
+                    continue
+                observed = classify_memcache_infos(infos[start:end], ssd_media_type=self.ssd_media_type)
+                previous = live["external_medium"]
+                if observed == previous:
+                    if observed is None and not live["in_gpu"]:
+                        live["miss_polls"] += 1
+                        if live["miss_polls"] >= self.max_miss_polls:
+                            self.tracked.pop(key, None)
+                    else:
+                        live["miss_polls"] = 0
+                    continue
+
+                if observed is not None:
+                    events.append(
+                        {
+                            "type": "BlockStored",
+                            "medium": observed,
+                            "group_idx": snapshot_entry["group"],
+                            "block_hashes": [snapshot_entry["raw_hash"]],
+                            "parent_block_hash": snapshot_entry["parent"],
+                            "token_ids": snapshot_entry["tokens"],
+                            "block_size": len(snapshot_entry["tokens"]),
+                        }
+                    )
+                if previous is not None:
+                    events.append(
+                        {
+                            "type": "BlockRemoved",
+                            "medium": previous,
+                            "group_idx": snapshot_entry["group"],
+                            "block_hashes": [snapshot_entry["raw_hash"]],
+                        }
+                    )
+                live["external_medium"] = observed
+                live["miss_polls"] = 0
+                if observed is None and not live["in_gpu"]:
+                    self.tracked.pop(key, None)
+
+        if events:
+            self.registry.ingest(events)
+        return events
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.poll_interval_s):
+            try:
+                self.poll_once()
+            except Exception as exc:
+                self.poll_errors += 1
+                self.last_error = type(exc).__name__ + ": " + str(exc)
+                if self.poll_errors <= 3 or self.poll_errors % 50 == 0:
+                    logger.warning("KVCompass offload tier observer poll failed (%d): %s", self.poll_errors, exc)
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(
+            target=self._run, name="kvcompass-offload-tiers", daemon=True
+        )
+        self._thread.start()
+        logger.info(
+            "KVCompass offload tiers: started MemCache DRAM/SSD observer (poll=%.2fs, batch=%d, ssd_media_type=%d)",
+            self.poll_interval_s,
+            self.batch_size,
+            self.ssd_media_type,
+        )
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+
+
+def install_offload_tier_observer(scheduler, registry, *, start_thread: bool = True) -> OffloadTierObserver:
+    pool_scheduler, store_scheduler = validate_offload_tier_backend(scheduler)
+    poll_s = float(os.environ.get("KVCOMPASS_OFFLOAD_TIER_POLL_S", "0.25"))
+    batch = int(os.environ.get("KVCOMPASS_OFFLOAD_TIER_BATCH", "256"))
+    observer = OffloadTierObserver(
+        pool_scheduler,
+        store_scheduler,
+        registry,
+        poll_interval_s=poll_s,
+        batch_size=batch,
+    )
+    if start_thread:
+        observer.start()
+        atexit.register(observer.close)
+    scheduler._kvcompass_offload_tier_observer = observer
+    return observer

@@ -129,6 +129,9 @@ class InspectAsyncScheduler(AsyncScheduler):
         state_offload = os.environ.get("KVCOMPASS_ENGINE_STATE_OFFLOAD", "0")
         if state_offload not in ("0", "1"):
             raise ValueError("KVCOMPASS_ENGINE_STATE_OFFLOAD must be 0/1")
+        state_offload_tiers = os.environ.get("KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS", "0")
+        if state_offload_tiers not in ("0", "1"):
+            raise ValueError("KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS must be 0/1")
         state_dram = os.environ.get("KVCOMPASS_ENGINE_STATE_DRAM", "0")
         if state_dram not in ("0", "1"):
             raise ValueError("KVCOMPASS_ENGINE_STATE_DRAM must be 0/1")
@@ -137,6 +140,13 @@ class InspectAsyncScheduler(AsyncScheduler):
             if not record["engine_state_enabled"]:
                 raise ValueError("KVCOMPASS_ENGINE_STATE_OFFLOAD requires KVCOMPASS_ENGINE_STATE_ENABLED=1")
             record["engine_state_offload"] = True
+        if state_offload_tiers == "1":
+            if state_offload != "1" or state_dram == "1":
+                raise ValueError(
+                    "KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS requires KVCOMPASS_ENGINE_STATE_OFFLOAD=1 and DRAM=0"
+                )
+            record["engine_state_offload_tiers"] = True
+            record["engine_state_ssd"] = True
         if state_dram == "1":
             if not record["engine_state_enabled"] or state_offload == "1":
                 raise ValueError("KVCOMPASS_ENGINE_STATE_DRAM requires EngineState and offload HBM scope off")

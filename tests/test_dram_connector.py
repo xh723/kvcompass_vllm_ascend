@@ -248,6 +248,9 @@ def test_rejects_wrong_vllm_version(connector_module, monkeypatch):
     monkeypatch.setattr(sys.modules["vllm"], "__version__", "0.23.0")
     with pytest.raises(ValueError, match="vLLM 0.30.0"):
         connector_module.KVCompassCPUOffloadConnector(None, "worker", None)
+    monkeypatch.setattr(sys.modules["vllm"], "__version__", "0.31.2+ascend")
+    connector = connector_module.KVCompassCPUOffloadConnector(None, "worker", None)
+    assert connector.worker_handler is not None
 
 
 def test_rejects_legacy_shared_by_without_layers(connector_module):

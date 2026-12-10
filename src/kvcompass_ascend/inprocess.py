@@ -76,7 +76,7 @@ class InProcessRuntime:
         cfg.validate()
         if (
             cfg.migration_enabled
-            or (cfg.cpu_enabled and not cfg.engine_state_dram)
+            or (cfg.cpu_enabled and not (cfg.engine_state_dram or cfg.engine_state_offload_tiers))
             or (cfg.ssd_enabled and not cfg.engine_state_ssd)
         ):
             raise ValueError("in-process SSD or DRAM requires EngineState and migration_enabled=false")
@@ -519,8 +519,10 @@ class InProcessRuntime:
                     first_frame_tokens=len(output.new_token_ids),
                 )
             if output.finish_reason is not None:
-                # Pinned v0.30.0 FinishReason.ERROR == 3. Aborts/errors are not cache misses.
-                record["engine_error"] = output.finish_reason == 3
+                # Support both enum FinishReason.ERROR and pinned integer code 3 across vLLM releases.
+                record["engine_error"] = (
+                    getattr(output.finish_reason, "name", None) == "ERROR" or output.finish_reason == 3
+                )
                 finished.add(output.request_id)
         for rid in finished:
             record = self.pending.pop(rid, None)
@@ -548,8 +550,11 @@ class InProcessRuntime:
                         and (record["actual_external_cached_tokens"] or 0) > 0
                     ):
                         self.counters["dram_tier_drift"] += 1
-                elif self.cfg.engine_state_ssd and actual_decision.tiers[rank] == SSD:
-                    # Routing explicitly priced an SSD-tier reload; verify against total realized reuse.
+                elif (
+                    (self.cfg.engine_state_offload_tiers or self.cfg.engine_state_ssd)
+                    and actual_decision.tiers[rank] in (DRAM, SSD)
+                ):
+                    # Routing explicitly priced an external DRAM/SSD reload; verify against total realized reuse.
                     actual_cached = record["actual_cached_tokens"]
                 elif (
                     actual_cached is None
@@ -630,7 +635,9 @@ class InProcessRuntime:
             and self.cfg.affinity_enabled,
             "engine_state_enabled": self.cfg.engine_state_enabled,
             "engine_state_dram": self.cfg.engine_state_dram,
+            "engine_state_offload_tiers": self.cfg.engine_state_offload_tiers,
             "engine_state_ssd": self.cfg.engine_state_ssd,
+            "cpu_scope": self.cfg.cpu_scope,
             "ssd_scope": self.cfg.ssd_scope,
             "engine_state_offload": self.cfg.engine_state_offload,
             "engine_contract_sha256": __import__("hashlib")

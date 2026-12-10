@@ -64,6 +64,8 @@ def read_trial(entry, cfg, base):
             dispatch["prompt_tokens"],
             finish.get("actual_cached_tokens"),
         )
+        requested_output = dispatch.get("requested_output_tokens")
+        generated_output = finish.get("generated_tokens")
         if (
             type(rank) is not int
             or not 0 <= rank < cfg.workers
@@ -71,8 +73,9 @@ def read_trial(entry, cfg, base):
             or finish.get("engine_index") != rank
             or finish.get("abort_requested")
             or finish.get("engine_error")
-            or dispatch.get("requested_output_tokens") != 512
-            or finish.get("generated_tokens") != 512
+            or type(requested_output) is not int
+            or requested_output <= 0
+            or generated_output != requested_output
         ):
             raise ValueError("cost source rank/output/feedback differs")
         if type(cached) is not int or type(length) is not int or not 0 <= cached <= length:
@@ -115,6 +118,7 @@ def read_trial(entry, cfg, base):
             dict(
                 rank=rank,
                 prompt_tokens=length,
+                output_tokens=requested_output,
                 features=features,
                 work=[r["prefill_work_ms"] for r in features["per_rank"]],
                 decode=[r["decode_count"] for r in features["per_rank"]],
@@ -141,6 +145,10 @@ def fit(train, validation, cfg, *, min_train=24, min_validation=12):
     samples = [row for trial in train for row in trial["samples"]]
     if not samples:
         raise ValueError("no usable completed-progress observations")
+    output_lengths = {row.get("output_tokens", 512) for row in samples}
+    if len(output_lengths) != 1:
+        raise ValueError("fit observations must share one consistent output_tokens length")
+    output_tokens = next(iter(output_lengths))
     model = dict(
         schema="engine-load-v1",
         namespace=cfg.namespace,
@@ -157,7 +165,7 @@ def fit(train, validation, cfg, *, min_train=24, min_validation=12):
             else {}
         ),
         engine_contract_sha256=contract_digest(cfg.engine_contract),
-        output_tokens=512,
+        output_tokens=output_tokens,
         min_prompt_tokens=min(r["prompt_tokens"] for r in samples),
         max_prompt_tokens=max(r["prompt_tokens"] for r in samples),
         max_total_inflight=max(1, max(r["features"]["total_inflight"] for r in samples)),
@@ -189,7 +197,7 @@ def fit(train, validation, cfg, *, min_train=24, min_validation=12):
         for row in val_samples:
             if row["rank"] != rank:
                 continue
-            reason = scope_reason(candidate, row["features"], row["prompt_tokens"], 512)
+            reason = scope_reason(candidate, row["features"], row["prompt_tokens"], row.get("output_tokens", output_tokens))
             if reason:
                 excluded[reason] += 1
                 continue

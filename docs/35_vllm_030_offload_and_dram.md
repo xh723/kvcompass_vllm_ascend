@@ -47,13 +47,21 @@ export KVCOMPASS_DRAM_LAZY_OFFLOAD=0   # 默认 0 (eager)；可设为 1 对照 l
    - 比较 **KVCompass 路由增益（带 DRAM 后端）**：`native + DRAM` vs `KVCompass active + DRAM`（两臂开启相同的 `KVCompassCPUOffloadConnector` 与 `KVCOMPASS_DRAM_CPU_BYTES`）。
    - 比较 **DRAM 分层本身净收益**：需额外保留 `native (HBM-only)` 与 `KVCompass active (HBM-only)` 两组无 DRAM 基线，以及 `KVCOMPASS_DRAM_LAZY_OFFLOAD=0/1` 对照，确认 D2H 卸载开销与 DRAM 回载收益的净差值。
 
-## 4. 三级存储（SSD = 3）调度底座（面向 MemCache DirStore SSD 适配）
+## 4. 三级卸载叠加完整三级调度（HBM + 共享 MemCache DRAM + 共享 DirStore SSD）
 
-为承接后续升级到 vLLM Ascend 0.30.0 的三级卸载（MemCache + DirStore SSD），当前仓库已在零内存扩容的前提下打通完整的 SSD 调度底座：
+为同时保证**独立部署（HBM+DRAM，走 `KVCompassCPUOffloadConnector`）**与**叠加三级卸载（`AscendStoreConnector` + MemCache/DirStore SSD，走 HBM+DRAM+SSD 完整三级调度）**两条路径均能跑通并各自产生收益，当前分支已完成完整闭环实现：
 
-1. **2-bit 原生四态编码**：[index.py](../src/kvcompass_ascend/index.py) 利用每个 worker 已有 2-bit 槽位的第 4 个空置编码定义 `NONE=0, HBM=1, DRAM=2, SSD=3`（`0b00..0b11`），`ExactIndex` 与 `NativeIndex`（含对未修改上游 `AuthorityLudoTable` 的 2-bit 兼容路径）均直接支持。
-2. **显式配置与两种作用域**：[config.py](../src/kvcompass_ascend/config.py) 新增默认关闭的 `ssd_enabled`、`ssd_scope`（`"per_rank"` 或 `"shared"`）、`gamma_ssd_ms_per_token`、`ssd_fixed_overhead_ms`（不影响既有 HBM/DRAM 配置的 canonical fingerprint）。
-   - `ssd_scope="per_rank"`：适用于多机或按 NUMA/本地 NVMe 隔离的节点本地 SSD；
-   - `ssd_scope="shared"`：适用于单机 8 卡共享同一 MemCache DirStore SSD 池——任一新鲜 rank 上报完整 `"SSD"` 链路后，其余无本地 HBM/DRAM 的 rank 自动可见共享 SSD 命中，用于在 HBM 热点卡高排队时果断分流到空闲卡走外部回载，并避免 `PhaseReservations` 高估排队负载；当上报 rank 过期或收到 `BlockRemoved(medium="SSD")` 时立即 fail-closed。
-3. **三级统一成本与净收益选路**：[policy.py](../src/kvcompass_ascend/policy.py)、[active.py](../src/kvcompass_ascend/active.py)、[native_gain.py](../src/kvcompass_ascend/native_gain.py)、[engine_load.py](../src/kvcompass_ascend/engine_load.py) 与 [engine_fit.py](../src/kvcompass_ascend/engine_fit.py) 统一通过 `reload_cost_ms()` 对 `HBM / DRAM / SSD` 计费（`SSD` 为 `ssd_fixed_overhead_ms + gamma_ssd_ms_per_token * reused`）；启用 SSD 时 `lookup()` 按单请求净收益 `beta * cut - reload_cost_ms` 选出各 rank 最优切分，自动拒绝短前缀负收益 SSD 命中，并在浅层 HBM 与深层 SSD 间择优。
-4. **事件与契约接入点（第二步对接 MemCache 0.30.0）**：[engine_state.py](../src/kvcompass_ascend/engine_state.py)、[engine_subscriber.py](../src/kvcompass_ascend/engine_subscriber.py) 与 [events.py](../src/kvcompass_ascend/events.py) 已支持 `engine_state_ssd` 契约字段与 `medium="SSD"` 的 `BlockStored` / `BlockRemoved` / 按层 `AllBlocksCleared`；待 MemCache 0.30.0 侧暴露真实 DirStore SSD 写入/Rewarm/驱逐状态后，直接喂入 `EngineRegistry` 即可闭环生效。
+1. **2-bit 原生四态编码与共享双层作用域**：
+   - [index.py](../src/kvcompass_ascend/index.py) 利用每个 worker 已有 2-bit 槽位定义 `NONE=0, HBM=1, DRAM=2, SSD=3`（`0b00..0b11`），`ExactIndex` 与 `NativeIndex` 均直接支持。
+   - [config.py](../src/kvcompass_ascend/config.py) 新增默认关闭的 `cpu_scope`（`"per_rank"` / `"shared"`）、`ssd_enabled`、`ssd_scope`（`"per_rank"` / `"shared"`）、`gamma_ssd_ms_per_token`、`ssd_fixed_overhead_ms`（不影响既有配置的 canonical fingerprint）。
+   - 独立 DRAM（`engine_state_dram=true`）强制 `cpu_scope="per_rank"`（本卡私有 pinned DRAM）；三级卸载观测模式（`engine_state_offload_tiers=true`）使用 `cpu_scope="shared"` + `ssd_scope="shared"`，支持混合链路（前段共享 MemCache DRAM + 后段共享 DirStore SSD 自动按最差层 `SSD` 计费），并在上报 rank 过期或 MemCache 驱逐时立即 fail-closed。
+2. **非阻塞 MemCache 实时层级观测器**：[offload_tier_observer.py](../src/kvcompass_ascend/offload_tier_observer.py)
+   - 设置 `KVCOMPASS_ENGINE_STATE_ENABLED=1`、`KVCOMPASS_ENGINE_STATE_OFFLOAD=1`、`KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS=1`、`KVCOMPASS_ENGINE_STATE_DRAM=0` 后自动启用。
+   - 复用 `AscendStoreConnector` 自身的 `pool_scheduler._generate_store_query_keys(..., include_layers=False)` 与只读元数据客户端 `store_scheduler.batch_get_key_info(keys, for_load=False)`（**不触发 SSD→DRAM Rewarm**、不阻塞 `scheduler.schedule()`），后台按 `KVCOMPASS_OFFLOAD_TIER_POLL_S`（默认 `0.25s`）批量对账 MemCache 的 DRAM 写入、DRAM→SSD 下沉、Rewarm 晋升回 DRAM 及 DirStore LRU 驱逐，并原子写入 `EngineRegistry`。
+3. **三级统一成本与净收益选路**：[policy.py](../src/kvcompass_ascend/policy.py)、[active.py](../src/kvcompass_ascend/active.py)、[native_gain.py](../src/kvcompass_ascend/native_gain.py)、[engine_load.py](../src/kvcompass_ascend/engine_load.py) 与 [engine_fit.py](../src/kvcompass_ascend/engine_fit.py) 统一通过 `reload_cost_ms()` 对 `HBM / DRAM / SSD` 计费，按单请求净收益 `beta * cut - reload_cost_ms` 选出各 rank 最优切分，自动拒绝短前缀负收益外部回载并在浅层 HBM 与深层 DRAM/SSD 间择优。
+4. **一键部署脚本与契约绑定**：
+   - 使用 [deploy_offload_kvcompass_030.sh](../scripts/deploy_offload_kvcompass_030.sh)（已适配 0.30.0+、`--speculative-config`、默认重启 `MetaService` 避免清盘后元数据污染、`KVCOMPASS_TRACE_CACHE_LOOKUPS=0`、`KVCOMPASS_ENGINE_STATE_DRAM=0` 与自动识别 CANN 路径）：
+     1. 先以 `KVCOMPASS_INPROCESS_MODE=off KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS=1 bash scripts/deploy_offload_kvcompass_030.sh` 跑原生对照臂并采集布局日志；
+     2. 用 `scripts/configure_from_log.py --config <base> --log <log> --output <bound> --gamma <memcache_dram_gamma> --gamma-ssd <dirstore_ssd_gamma> --ssd-fixed-overhead-ms <ssd_fixed> --engine-state-period-s 0.025` 绑定三级卸载契约（自动写入 `engine_state_offload_tiers=true, cpu_enabled=true, cpu_scope="shared", ssd_enabled=true, ssd_scope="shared"`）；
+     3. 再以 `KVCOMPASS_INPROCESS_MODE=active KVCOMPASS_CONFIG=<bound> bash scripts/deploy_offload_kvcompass_030.sh` 启动完整三级调度并过 `python -m kvcompass_ascend.readiness` 门控。
+5. **去硬编码改造**：`dram_connector.py` / `dram_observer.py` / `engine_observer.py` 改为 `>= 0.30` 能力校验（不再写死精确 `0.30.0` 版本串）；`engine_fit.py` 自动从采样中推导一致的 `output_tokens`（不再写死 `512`）；`inprocess.py` 同时兼容 `FinishReason.ERROR` 枚举与整数码 `3`。

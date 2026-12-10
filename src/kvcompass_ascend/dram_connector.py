@@ -255,12 +255,27 @@ def _ensure_ascend_coordinator_contract():
     cls._kvcompass_coordinator_compat = True
 
 
+def _supports_vllm_030_plus(version):
+    if not isinstance(version, str):
+        return False
+    base = version.split("+", 1)[0]
+    parts = []
+    for token in base.split("."):
+        digits = "".join(ch for ch in token if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+        if len(parts) == 2:
+            break
+    return len(parts) == 2 and tuple(parts) >= (0, 30)
+
+
 class KVCompassCPUOffloadConnector(AscendSimpleCPUOffloadConnector):
-    """Use vLLM 0.30's native offload scheduler with the corrected Ascend worker."""
+    """Use vLLM 0.30+'s native offload scheduler with the corrected Ascend worker."""
 
     def __init__(self, vllm_config, role, kv_cache_config=None):
-        if vllm.__version__.split("+", 1)[0] != "0.30.0":
-            raise ValueError("KVCompass CPU offload requires vLLM 0.30.0")
+        if not _supports_vllm_030_plus(getattr(vllm, "__version__", None)):
+            raise ValueError("KVCompass CPU offload requires vLLM 0.30.0 or newer")
         if role == KVConnectorRole.SCHEDULER:
             _ensure_ascend_coordinator_contract()
         super().__init__(vllm_config, role, kv_cache_config)

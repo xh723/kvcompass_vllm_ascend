@@ -141,9 +141,15 @@ class RouterPolicy:
         cuts = self.discovery.query_cuts(len(tokens))
         keys = prefix_keys(tokens, cuts, self.cfg.namespace, trusted_token_ids=self.trusted_token_ids)
         hashed = time.perf_counter_ns() if started else 0
-        best_saving = [0.0] * self.cfg.workers if self.cfg.ssd_enabled else None
+        net_saving_mode = self.cfg.ssd_enabled or self.cfg.cpu_scope == "shared"
+        best_saving = [0.0] * self.cfg.workers if net_saving_mode else None
         for cut, key in keys.items():
             packed = self.discovery.index.lookup(key)
+            shared_dram = (
+                self.cfg.cpu_enabled
+                and self.cfg.cpu_scope == "shared"
+                and self.discovery.has_shared_dram(key)
+            )
             shared_ssd = (
                 self.cfg.ssd_enabled
                 and self.cfg.ssd_scope == "shared"
@@ -151,7 +157,7 @@ class RouterPolicy:
             )
             for r in range(self.cfg.workers):
                 raw_tier = (packed >> (2 * r)) & 3
-                if not self.cfg.ssd_enabled:
+                if not net_saving_mode:
                     if raw_tier in (HBM, DRAM) and self.discovery.fresh(r):
                         # Each published cut already validates its complete attention chain
                         # and checkpoint endpoint. Sparse Mamba checkpoints need not exist
@@ -159,8 +165,13 @@ class RouterPolicy:
                         matches[r], tiers[r] = cut, raw_tier
                     continue
                 tier = raw_tier if (raw_tier in (HBM, DRAM, SSD) and self.discovery.fresh(r)) else NONE
-                if tier == NONE and shared_ssd:
-                    tier = SSD
+                if tier == NONE:
+                    if shared_dram:
+                        tier = DRAM
+                    elif shared_ssd:
+                        tier = SSD
+                elif tier == SSD and shared_dram:
+                    tier = DRAM
                 if tier != NONE:
                     saving = self.cfg.beta_ms_per_token[r] * cut - reload_cost_ms(self.cfg, tier, cut)
                     if saving > best_saving[r]:

@@ -12,9 +12,21 @@ CONNECTOR_MODULE = "kvcompass_ascend.dram_connector"
 MANAGER_MODULE = "vllm.v1.simple_kv_offload.manager"
 
 
-def _is_vllm_030(layout):
+def _is_vllm_030_plus(layout):
     version = layout.get("vllm_version")
-    return version is None or (isinstance(version, str) and version.split("+", 1)[0] == "0.30.0")
+    if version is None:
+        return True
+    if not isinstance(version, str):
+        return False
+    parts = []
+    for token in version.split("+", 1)[0].split("."):
+        digits = "".join(ch for ch in token if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+        if len(parts) == 2:
+            break
+    return len(parts) == 2 and tuple(parts) >= (0, 30)
 
 
 def describe_dram_connector(scheduler, layout):
@@ -22,7 +34,7 @@ def describe_dram_connector(scheduler, layout):
     connector = getattr(scheduler, "connector", None)
     manager = getattr(connector, "scheduler_manager", None)
     if (
-        not _is_vllm_030(layout)
+        not _is_vllm_030_plus(layout)
         or config is None
         or config.kv_connector != DRAM_CONNECTOR_NAME
         or getattr(config, "kv_connector_module_path", None) != CONNECTOR_MODULE

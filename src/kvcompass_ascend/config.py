@@ -45,6 +45,7 @@ class Config:
     cut_mode: str = "fixed"
     affinity_enabled: bool = False
     cpu_enabled: bool = False
+    cpu_scope: str = "per_rank"
     ssd_enabled: bool = False
     ssd_scope: str = "per_rank"
     index_backend: str = "exact"
@@ -102,7 +103,11 @@ class Config:
 
     @property
     def engine_state_dram(self) -> bool:
-        return self.engine_state_enabled and self.cpu_enabled
+        return self.engine_state_enabled and self.cpu_enabled and not self.engine_state_offload
+
+    @property
+    def engine_state_offload_tiers(self) -> bool:
+        return self.engine_state_enabled and self.engine_state_offload and self.cpu_enabled
 
     @property
     def engine_state_ssd(self) -> bool:
@@ -137,6 +142,12 @@ class Config:
         ):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be boolean")
+        if self.cpu_scope not in ("per_rank", "shared"):
+            raise ValueError("cpu_scope must be per_rank or shared")
+        if not self.cpu_enabled and self.cpu_scope != "per_rank":
+            raise ValueError("cpu_scope requires cpu_enabled=true")
+        if self.engine_state_dram and self.cpu_scope != "per_rank":
+            raise ValueError("standalone DRAM connector uses rank-local CPU memory; set cpu_scope=per_rank")
         if self.ssd_scope not in ("per_rank", "shared"):
             raise ValueError("ssd_scope must be per_rank or shared")
         if not self.ssd_enabled and self.ssd_scope != "per_rank":
@@ -157,11 +168,10 @@ class Config:
             raise ValueError("membership filter applies only to native")
         if self.engine_state_offload and (
             not self.engine_state_enabled
-            or self.cpu_enabled
             or self.migration_enabled
         ):
             raise ValueError(
-                "offload EngineState requires engine_state_enabled with standalone CPU routing and migration off"
+                "offload EngineState requires engine_state_enabled with migration off"
             )
         if self.engine_contract is not None:
             from .engine_state import validate_contract
@@ -326,6 +336,7 @@ class Config:
             native_filter_bits=0,
             hbm_load_mode="off",
             hbm_load_model=None,
+            cpu_scope="per_rank",
             ssd_enabled=False,
             ssd_scope="per_rank",
             gamma_ssd_ms_per_token=0.0,

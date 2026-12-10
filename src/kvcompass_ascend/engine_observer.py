@@ -10,9 +10,21 @@ from inspect import signature
 from .engine_state import EngineRegistry, EngineStateServer
 
 
-def _is_vllm_030(layout):
+def _is_vllm_030_plus(layout):
     version = layout.get("vllm_version")
-    return version is None or (isinstance(version, str) and version.split("+", 1)[0] == "0.30.0")
+    if version is None:
+        return True
+    if not isinstance(version, str):
+        return False
+    parts = []
+    for token in version.split("+", 1)[0].split("."):
+        digits = "".join(ch for ch in token if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+        if len(parts) == 2:
+            break
+    return len(parts) == 2 and tuple(parts) >= (0, 30)
 
 
 def validate_offload_connector(scheduler, layout):
@@ -20,7 +32,7 @@ def validate_offload_connector(scheduler, layout):
     connector = getattr(scheduler, "connector", None)
     pool_scheduler = getattr(connector, "connector_scheduler", None)
     if (
-        not _is_vllm_030(layout)
+        not _is_vllm_030_plus(layout)
         or config is None
         or config.kv_connector != "AscendStoreConnector"
         or config.kv_role != "kv_both"
@@ -31,7 +43,7 @@ def validate_offload_connector(scheduler, layout):
         or getattr(connector, "use_layerwise", None) is not False
         or pool_scheduler is None
     ):
-        raise ValueError("offload EngineState requires vLLM 0.30 AscendStoreConnector kv_both with MemCache")
+        raise ValueError("offload EngineState requires vLLM 0.30+ AscendStoreConnector kv_both with MemCache")
     if getattr(pool_scheduler, "load_async", None) is not True:
         raise ValueError("offload EngineState requires non-layerwise asynchronous KV loads (load_async=true)")
 
@@ -131,6 +143,7 @@ def install_engine_state(
     if getattr(scheduler, "_kvcompass_engine_registry", None) is not None:
         return scheduler._kvcompass_engine_registry
     offload = layout.get("engine_state_offload", False)
+    offload_tiers = layout.get("engine_state_offload_tiers", False)
     dram = layout.get("engine_state_dram", False)
     if offload:
         validate_offload_connector(scheduler, layout)
@@ -140,6 +153,8 @@ def install_engine_state(
         layout["dram_connector"] = describe_dram_connector(scheduler, layout)
     elif scheduler.vllm_config.kv_transfer_config is not None:
         raise ValueError("engine state supports standalone local HBM only")
+    if offload_tiers and not offload:
+        raise ValueError("engine_state_offload_tiers requires engine_state_offload")
     if converter is None:
         from msgspec.structs import asdict
 
@@ -151,8 +166,15 @@ def install_engine_state(
     pools.update(m.block_pool for m in scheduler.kv_cache_manager.coordinator.single_type_managers)
     if any(not pool.enable_kv_cache_events for pool in pools):
         raise ValueError("authoritative engine state requires native KV cache events on every pool")
+    offload_tier_observer = None
     if offload:
         observe_offload_admission(scheduler, registry)
+        if offload_tiers:
+            from .offload_tier_observer import install_offload_tier_observer
+
+            offload_tier_observer = install_offload_tier_observer(
+                scheduler, registry, start_thread=start_server
+            )
     cursors, retired = {}, {}
 
     def observe_pending():
@@ -167,11 +189,13 @@ def install_engine_state(
                     raise ValueError("native cache queue truncated outside the observed drain")
                 if first < len(queue):
                     events = [converter(event) for event in queue[first:]]
-                    if dram:
+                    if dram or offload_tiers:
                         for event in events:
                             if event["type"] == "AllBlocksCleared":
                                 event["medium"] = "GPU"
                     registry.ingest(events)
+                    if offload_tier_observer is not None:
+                        offload_tier_observer.observe_gpu_events(events)
                 cursors[id(pool)] = (queue, len(queue))
         except Exception as exc:
             registry.fail(exc)
@@ -246,6 +270,8 @@ def install_engine_state(
             try:
                 return shutdown(*args, **kwargs)
             finally:
+                if offload_tier_observer is not None:
+                    offload_tier_observer.close()
                 server.close()
 
         scheduler.shutdown = closed

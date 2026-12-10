@@ -74,6 +74,7 @@ def test_original_configuration_canonical_fingerprint_is_preserved(cfg):
         "native_filter_bits",
         "hbm_load_mode",
         "hbm_load_model",
+        "cpu_scope",
         "ssd_enabled",
         "ssd_scope",
         "gamma_ssd_ms_per_token",

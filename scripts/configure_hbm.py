@@ -45,8 +45,9 @@ def variants(
     control = copy.deepcopy(cfg)
     control.engine_state_enabled = True
     control.engine_state_offload = bool(contracts[0].get("engine_state_offload", False))
-    control.cpu_enabled = bool(contracts[0].get("engine_state_dram", False))
-    control.ssd_enabled = bool(contracts[0].get("engine_state_ssd", False))
+    offload_tiers = bool(contracts[0].get("engine_state_offload_tiers", False))
+    control.cpu_enabled = bool(contracts[0].get("engine_state_dram", False)) or offload_tiers
+    control.ssd_enabled = bool(contracts[0].get("engine_state_ssd", False)) or offload_tiers
     control.engine_contract = contracts[0]
     if engine_state_period_s is not None:
         control.engine_state_period_s = engine_state_period_s

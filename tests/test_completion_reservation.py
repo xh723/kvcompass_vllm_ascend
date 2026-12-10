@@ -39,6 +39,7 @@ def test_existing_controls_keep_their_default_semantics_and_canonical_fingerprin
         "native_filter_bits",
         "hbm_load_mode",
         "hbm_load_model",
+        "cpu_scope",
         "ssd_enabled",
         "ssd_scope",
         "gamma_ssd_ms_per_token",

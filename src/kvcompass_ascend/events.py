@@ -39,6 +39,7 @@ class Node:
     tokens: tuple[int, ...]
     media: set[str] = field(default_factory=set)
     effective_tier: int = NONE
+    dram_chain: bool = False
     ssd_chain: bool = False
 
 
@@ -49,8 +50,10 @@ class RankEvidence:
         self.content: dict[str, tuple[Any, int]] = {}
         self.children: dict[str, set[tuple[int, str]]] = defaultdict(set)
         self.evidence: dict[tuple[int, int], dict[str, int]] = defaultdict(dict)
+        self.dram_evidence: dict[tuple[int, int], set[str]] = defaultdict(set)
         self.ssd_evidence: dict[tuple[int, int], set[str]] = defaultdict(set)
         self.published: dict[int, int] = {}
+        self.dram_published: set[int] = set()
         self.ssd_published: set[int] = set()
         self.key_depths: dict[int, int] = {}
         self.last_sync = 0.0
@@ -75,6 +78,7 @@ class Discovery:
         self.counters = Counter()
         self.observed_groups: dict[int, dict] = {}
         self.depth_holders: Counter[int] = Counter()
+        self.shared_dram_holders: dict[int, set[int]] = defaultdict(set)
         self.shared_ssd_holders: dict[int, set[int]] = defaultdict(set)
         self.on_invalidate = on_invalidate
         self.require_layout = require_layout
@@ -95,6 +99,12 @@ class Discovery:
         for key in state.published:
             self.index.set(key, rank, NONE)
             self._remove_depth(state.key_depths[key])
+        for key in state.dram_published:
+            holders = self.shared_dram_holders.get(key)
+            if holders is not None:
+                holders.discard(rank)
+                if not holders:
+                    del self.shared_dram_holders[key]
         for key in state.ssd_published:
             holders = self.shared_ssd_holders.get(key)
             if holders is not None:
@@ -131,6 +141,10 @@ class Discovery:
             and (not self.require_layout or (state.layout_verified and state.coverage == "complete"))
             and time.monotonic() - state.last_sync <= self.cfg.event_ttl_s
         )
+
+    def has_shared_dram(self, key: int) -> bool:
+        holders = self.shared_dram_holders.get(key)
+        return bool(holders) and any(self.fresh(r) for r in holders)
 
     def has_shared_ssd(self, key: int) -> bool:
         holders = self.shared_ssd_holders.get(key)
@@ -325,7 +339,11 @@ class Discovery:
                 if "SSD" in node.media
                 else NONE
             )
-            ssd_chain = "SSD" in node.media
+            dram_chain = "CPU" in node.media
+            # Shared MemCache DRAM blocks can precede SSD blocks along a shared external prefix chain,
+            # while rank-local DRAM (cpu_scope="per_rank") must never leak into shared SSD visibility.
+            shared_cpu = "CPU" in node.media and self.cfg.cpu_scope == "shared"
+            ssd_chain = "SSD" in node.media or shared_cpu
             if self.cfg.group_modes[group] == "full" and node.parent is not None:
                 ancestor = state.nodes.get((group, node.parent))
                 if tier:
@@ -333,11 +351,18 @@ class Discovery:
                         tier = NONE
                     else:
                         tier = max(tier, ancestor.effective_tier)
+                if dram_chain:
+                    dram_chain = bool(ancestor is not None and ancestor.dram_chain)
                 if ssd_chain:
                     ssd_chain = bool(ancestor is not None and ancestor.ssd_chain)
-            changed = node.effective_tier != tier or node.ssd_chain != ssd_chain
+            changed = (
+                node.effective_tier != tier
+                or node.dram_chain != dram_chain
+                or node.ssd_chain != ssd_chain
+            )
             if changed:
                 node.effective_tier = tier
+                node.dram_chain = dram_chain
                 node.ssd_chain = ssd_chain
                 if self.cfg.cut_mode == "observed" or depth in self.cfg.cuts:
                     key = digest_key(digest)
@@ -349,6 +374,14 @@ class Discovery:
                         evidence.pop(name, None)
                         if not evidence:
                             del state.evidence[(group, key)]
+                    if dram_chain:
+                        state.dram_evidence[(group, key)].add(name)
+                    else:
+                        dram_names = state.dram_evidence.get((group, key))
+                        if dram_names is not None:
+                            dram_names.discard(name)
+                            if not dram_names:
+                                del state.dram_evidence[(group, key)]
                     if ssd_chain:
                         state.ssd_evidence[(group, key)].add(name)
                     else:
@@ -379,6 +412,21 @@ class Discovery:
             tier = max(tiers) if tiers else NONE
         if self.require_layout and not state.layout_verified:
             tier = NONE
+        dram_backed = (
+            bool(self.cfg.group_modes)
+            and (not self.require_layout or state.layout_verified)
+            and all(bool(state.dram_evidence.get((group, key))) for group in self.cfg.group_modes)
+        )
+        if dram_backed:
+            state.dram_published.add(key)
+            self.shared_dram_holders[key].add(rank)
+        elif key in state.dram_published:
+            state.dram_published.discard(key)
+            holders = self.shared_dram_holders.get(key)
+            if holders is not None:
+                holders.discard(rank)
+                if not holders:
+                    del self.shared_dram_holders[key]
         ssd_backed = (
             bool(self.cfg.group_modes)
             and (not self.require_layout or state.layout_verified)

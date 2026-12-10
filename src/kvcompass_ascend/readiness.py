@@ -27,6 +27,9 @@ def assess(status, *, expected_mode="active", expected_config=None, max_age_s=3,
         checks["offload_scope"] = (
             status.get("engine_state_offload", False) is expected_config.engine_state_offload
         )
+        checks["offload_tiers_scope"] = (
+            status.get("engine_state_offload_tiers", False) is expected_config.engine_state_offload_tiers
+        )
         checks["dram_scope"] = status.get("engine_state_dram", False) is expected_config.engine_state_dram
         checks["ssd_scope"] = status.get("engine_state_ssd", False) is expected_config.engine_state_ssd
     if expected_config and expected_config.index_backend == "native":

@@ -55,6 +55,9 @@ def layout_contract(layout):
     dram = layout.get("engine_state_dram", False)
     if type(dram) is not bool or (offload and dram):
         raise ValueError("invalid EngineState DRAM scope")
+    offload_tiers = layout.get("engine_state_offload_tiers", False)
+    if type(offload_tiers) is not bool or (offload_tiers and (not offload or dram)):
+        raise ValueError("engine_state_offload_tiers requires engine_state_offload without standalone DRAM")
     ssd = layout.get("engine_state_ssd", False)
     if type(ssd) is not bool:
         raise ValueError("engine_state_ssd layout flag must be boolean")
@@ -134,6 +137,7 @@ def layout_contract(layout):
         workers=layout.get("global_dp_size"),
         tensor_parallel_size=layout.get("tp_size"),
         **({"engine_state_offload": True} if offload else {}),
+        **({"engine_state_offload_tiers": True} if offload_tiers else {}),
         **({"engine_state_dram": True, "dram_connector": dict(dram_connector)} if dram else {}),
         **({"engine_state_ssd": True} if ssd else {}),
     )
@@ -150,6 +154,8 @@ def validate_contract(contract, cfg):
         raise ValueError("invalid engine layout contract")
     if contract.get("engine_state_offload", False) is not cfg.engine_state_offload:
         raise ValueError("engine_state_offload contract differs from configuration")
+    if contract.get("engine_state_offload_tiers", False) is not cfg.engine_state_offload_tiers:
+        raise ValueError("engine_state_offload_tiers contract differs from configuration")
     if contract.get("engine_state_dram", False) is not cfg.engine_state_dram:
         raise ValueError("engine_state_dram contract differs from configuration")
     if contract.get("engine_state_ssd", False) is not cfg.engine_state_ssd:
@@ -199,9 +205,9 @@ class EngineRegistry:
         self.layout = copy.deepcopy(layout)
         self.contract = layout_contract(layout)
         self.media = {"GPU"}
-        if self.contract.get("engine_state_dram"):
+        if self.contract.get("engine_state_dram") or self.contract.get("engine_state_offload_tiers"):
             self.media.add("CPU")
-        if self.contract.get("engine_state_ssd"):
+        if self.contract.get("engine_state_ssd") or self.contract.get("engine_state_offload_tiers"):
             self.media.add("SSD")
         self.epoch = layout["engine_epoch"]
         self.rank = layout["rank"]
