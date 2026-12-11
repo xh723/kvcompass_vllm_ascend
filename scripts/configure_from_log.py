@@ -50,6 +50,28 @@ def pool_beta(cfg: Config) -> Config:
     return cfg
 
 
+def apply_admission(cfg: Config, mode: str) -> Config:
+    """Configure tier-aware affinity admission guard (off / native_pressure / native_gain)."""
+    if mode == "off":
+        cfg.affinity_admission_enabled = False
+        cfg.affinity_native_pressure_guard = False
+        cfg.affinity_native_gain_guard = False
+    elif mode == "native_pressure":
+        cfg.affinity_admission_enabled = True
+        cfg.affinity_max_inflight_skew = None
+        cfg.affinity_native_pressure_guard = True
+        cfg.affinity_native_gain_guard = False
+    elif mode == "native_gain":
+        cfg.affinity_admission_enabled = True
+        cfg.affinity_max_inflight_skew = None
+        cfg.affinity_native_pressure_guard = False
+        cfg.affinity_native_gain_guard = True
+    else:
+        raise ValueError(f"unsupported admission mode: {mode!r}")
+    cfg.validate()
+    return cfg
+
+
 def generate_config(cfg, text):
     layouts = parse_layouts(text, cfg.workers)
     groups = layouts[0]["groups"]
@@ -160,6 +182,11 @@ if __name__ == "__main__":
         action="store_true",
         help="pool per-rank beta_ms_per_token to their arithmetic mean for homogeneous replicas",
     )
+    parser.add_argument(
+        "--admission",
+        choices=("off", "native_pressure", "native_gain"),
+        help="configure tier-aware affinity admission guard (falls back to native LB when no cache advantage)",
+    )
     args = parser.parse_args()
     config = Config.load(args.config)
     overrides = (args.workers, args.served_model, args.namespace)
@@ -193,6 +220,8 @@ if __name__ == "__main__":
         config.ssd_scope = args.ssd_scope
     if args.pool_beta:
         config = pool_beta(config)
+    if args.admission is not None:
+        config = apply_admission(config, args.admission)
     config.validate()
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     with Path(args.output).open("x" if retargeting else "w", encoding="utf-8") as stream:

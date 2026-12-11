@@ -401,7 +401,8 @@ flowchart LR
 | `KVCOMPASS_DRAM_CPU_BYTES` / `KVCOMPASS_DRAM_LAZY_OFFLOAD` | `0` / `0` | 模式 B 每 DP rank 分配的 CPU DRAM 字节数，以及是否开启 `lazy_offload` |
 | `KVCOMPASS_ENGINE_STATE_OFFLOAD` | `0` | 模式 C 置 `1`（与 `AscendStoreConnector` 叠加时的权威本地 HBM + 延迟入池守护） |
 | `KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS` | `0` | 模式 C 置 `1` 开启 MemCache DRAM + DirStore SSD 非阻塞实时层级观测（`0` 为仅 HBM 消融） |
-| `KVCOMPASS_OFFLOAD_TIER_POLL_S` | `0.25` | 模式 C 层级观测器后台对账周期（秒） |
+| `KVCOMPASS_OFFLOAD_TIER_POLL_S` / `KVCOMPASS_OFFLOAD_TIER_BATCH` | `0.1` / `1024` | 模式 C 双队列优先级观测器轮询周期（秒）与单批上限（驱逐块优先即时对账） |
+| `KVCOMPASS_INFLIGHT_COALESCE` / `KVCOMPASS_INFLIGHT_COALESCE_MAX_SKEW` | `0`（模式 C 脚本默认 `1`） / `2` | 飞行中同前缀合流开关与相对原生 LB 最大 inflight 倾斜上限（防并发冷/SSD 重复读） |
 | `KVCOMPASS_ACTIVE_DISABLE_FILE` | `logs/active.disable` | 创建该文件即时热降级回退原生，删除后自动恢复 |
 
 ### 常见排障清单

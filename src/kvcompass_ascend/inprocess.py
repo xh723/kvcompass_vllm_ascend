@@ -23,7 +23,16 @@ from .active import (
     validate_options,
 )
 from .events import Discovery, EventSubscriber
-from .index import DRAM, HBM, SSD, make_index
+from .index import DRAM, HBM, NONE, SSD, make_index
+from .inflight_coalesce import (
+    DEFAULT_COMPLETED_GRACE_S,
+    DEFAULT_MAX_SKEW,
+    DEFAULT_MIN_BLOCKS,
+    DEFAULT_TTL_S,
+    InFlightPrefixCoalescer,
+    prefix_checkpoints,
+    resolve_coalesce_block_size,
+)
 from .native_build import save_progress
 from .policy import RouterPolicy
 from .prefix_learning import PrefixLearning
@@ -72,6 +81,12 @@ class InProcessRuntime:
         prefix_audit_alignment=0,
         prefix_learning_mode="off",
         prefix_learning_alignment=0,
+        inflight_coalesce=False,
+        inflight_coalesce_block=0,
+        inflight_coalesce_min_blocks=DEFAULT_MIN_BLOCKS,
+        inflight_coalesce_max_skew=DEFAULT_MAX_SKEW,
+        inflight_coalesce_ttl_s=DEFAULT_TTL_S,
+        inflight_coalesce_grace_s=DEFAULT_COMPLETED_GRACE_S,
     ):
         cfg.validate()
         if (
@@ -137,6 +152,18 @@ class InProcessRuntime:
             if prefix_learning_mode != "off"
             else None
         )
+        if inflight_coalesce and mode == "active" and cfg.workers >= 2 and not passthrough:
+            block_size = resolve_coalesce_block_size(cfg, inflight_coalesce_block)
+            self.inflight_coalescer = InFlightPrefixCoalescer(
+                cfg.workers,
+                block_size,
+                min_blocks=inflight_coalesce_min_blocks,
+                max_skew=inflight_coalesce_max_skew,
+                ttl_s=inflight_coalesce_ttl_s,
+                completed_grace_s=inflight_coalesce_grace_s,
+            )
+        else:
+            self.inflight_coalescer = None
         self.budget_ms, self.max_prompt_tokens, self.max_query_cuts = (
             budget_ms,
             max_prompt_tokens,
@@ -268,6 +295,8 @@ class InProcessRuntime:
                 self.poll_control()
                 self.discovery.expire()
                 now = time.monotonic()
+                if self.inflight_coalescer is not None:
+                    self.inflight_coalescer.expire(now)
                 for rid, record in list(self.pending.items()):
                     if now - record["started"] > self.cfg.request_timeout_s + 30:
                         self.pending.pop(rid)
@@ -309,6 +338,16 @@ class InProcessRuntime:
             sketch_started = time.perf_counter_ns()
             prefix_sketch = sketch(request.prompt_token_ids, self.cfg.namespace, alignment)
             self.timings.record("prefix_sketch", (time.perf_counter_ns() - sketch_started) / 1000)
+        coalesce_checkpoints = None
+        if text_eligible and self.inflight_coalescer is not None:
+            coalesce_started = time.perf_counter_ns()
+            coalesce_checkpoints = prefix_checkpoints(
+                request.prompt_token_ids,
+                self.cfg.namespace,
+                self.inflight_coalescer.block_size,
+                min_blocks=self.inflight_coalescer.min_blocks,
+            )
+            self.timings.record("inflight_coalesce_hash", (time.perf_counter_ns() - coalesce_started) / 1000)
         if self.mode == "active":
             self.policy.native_inflight = [max(0, client.engine_inflight[e]) for e in client.core_engines]
             self.policy.phase_load = self.phases.snapshot()
@@ -324,6 +363,8 @@ class InProcessRuntime:
         native_view = None
         learning = None
         learning_override = None
+        coalesce = None
+        coalesce_override = None
         gate = active_guard(self, client, request, bypass) if self.mode == "active" else bypass
         if gate is None:
             if self.mode == "active":
@@ -349,13 +390,39 @@ class InProcessRuntime:
                         gate = "prefix_learning_" + learning["reason"]
                         if learning["reason"] == "eligible" and self.prefix_learning_mode == "active":
                             learning_override, gate = learning["candidate_rank"], None
+                    elif self.inflight_coalescer is not None and coalesce_checkpoints:
+                        no_rank_cache_diff = (
+                            len(set(decision.matches)) == 1
+                            and len(set(decision.tiers)) == 1
+                            and decision.tiers[0] in (NONE, DRAM, SSD)
+                        )
+                        if no_rank_cache_diff and (
+                            gate in (None, "no_native_cache_advantage", "no_cache_advantage", "native_already_best")
+                        ):
+                            now = time.monotonic()
+                            unhealthy = {
+                                r for r in range(self.cfg.workers) if now < self.policy.unhealthy_until[r]
+                            }
+                            coalesce = self.inflight_coalescer.recommend(
+                                coalesce_checkpoints,
+                                native_view,
+                                unhealthy_ranks=unhealthy,
+                                now=now,
+                            )
+                            if coalesce["reason"] == "eligible":
+                                coalesce_override, gate = coalesce["candidate_rank"], None
         elapsed = measured_us(start)
         override = None
         if self.mode == "active" and gate is None:
             if elapsed > self.budget_ms * 1000:
                 gate = "time_budget"
             else:
-                override = learning_override if learning_override is not None else decision.rank
+                if learning_override is not None:
+                    override = learning_override
+                elif coalesce_override is not None:
+                    override = coalesce_override
+                else:
+                    override = decision.rank
         candidate_override = override
         if self.passthrough and override is not None:
             override, gate = None, "passthrough"
@@ -371,6 +438,8 @@ class InProcessRuntime:
             "candidate_override_rank": candidate_override,
             "prefix_sketch": prefix_sketch,
             "prefix_learning": learning,
+            "coalesce_checkpoints": coalesce_checkpoints,
+            "inflight_coalesce": coalesce,
             "decision": decision,
             "engine_load_features": engine_features,
             "engine_load_forecast": self.policy.engine_forecast,
@@ -445,6 +514,7 @@ class InProcessRuntime:
             candidate_override_rank=record["candidate_override_rank"],
             prefix_sketch=record["prefix_sketch"],
             prefix_learning=record["prefix_learning"],
+            inflight_coalesce=record["inflight_coalesce"],
             request_rank_restored=request.data_parallel_rank == record["explicit_rank"],
             dispatch_rank=rank,
             recommended_rank=decision.rank if decision else None,
@@ -464,6 +534,12 @@ class InProcessRuntime:
         self.pending[request.request_id] = record
         if self.prefix_learning and record["text_eligible"]:
             self.prefix_learning.note(request.request_id, rank, record["prefix_sketch"], time.monotonic())
+        if self.inflight_coalescer is not None and record["text_eligible"] and record["coalesce_checkpoints"]:
+            self.inflight_coalescer.on_dispatch(
+                request.request_id, rank, record["coalesce_checkpoints"], time.monotonic()
+            )
+            if record["inflight_coalesce"] and record["inflight_coalesce"].get("reason") == "eligible":
+                self.counters["inflight_coalesced"] += 1
         if self.mode == "active" and record["text_eligible"]:
             # Fallbacks use cold work when no safe decision exists; explicit text also counts.
             estimate = self.phases.reserve(
@@ -531,6 +607,8 @@ class InProcessRuntime:
             self._verify_rank(record, rank)
             self.counters["finished"] += 1
             self.release(rid, "finish")
+            if self.inflight_coalescer is not None and (record["abort_requested"] or record["engine_error"]):
+                self.inflight_coalescer.on_remove(rid)
             decision = record["decision"]
             if (
                 decision is not None
@@ -670,6 +748,11 @@ class InProcessRuntime:
                 "prefix_learning_mode": self.prefix_learning_mode,
                 "prefix_learning_alignment": self.prefix_learning.alignment if self.prefix_learning else 0,
                 "prefix_learning_entries": len(self.prefix_learning.entries) if self.prefix_learning else 0,
+                "inflight_coalesce": (
+                    self.inflight_coalescer.snapshot()
+                    if self.inflight_coalescer is not None
+                    else {"enabled": False}
+                ),
                 "budget_ms": self.budget_ms,
                 "max_prompt_tokens": self.max_prompt_tokens,
                 "max_query_cuts": self.max_query_cuts,
@@ -733,6 +816,11 @@ class InProcessRuntime:
     def release(self, request_id, reason):
         if self.prefix_learning:
             self.prefix_learning.remove(request_id)
+        if self.inflight_coalescer is not None:
+            if reason == "finish":
+                self.inflight_coalescer.on_finish(request_id, time.monotonic())
+            else:
+                self.inflight_coalescer.on_remove(request_id)
         entry = self.phases.release(request_id)
         if entry is not None:
             self.counters["reservation_released"] += 1

@@ -86,8 +86,8 @@ class OffloadTierObserver:
         store_scheduler,
         registry,
         *,
-        poll_interval_s: float = 0.25,
-        batch_size: int = 256,
+        poll_interval_s: float = 0.1,
+        batch_size: int = 1024,
         max_tracked: int = 65536,
         max_miss_polls: int = 4,
         ssd_media_type: int | None = None,
@@ -102,6 +102,7 @@ class OffloadTierObserver:
         self.ssd_media_type = _resolve_ssd_media_type() if ssd_media_type is None else int(ssd_media_type)
         self.lock = threading.Lock()
         self.tracked: OrderedDict[tuple[int, str], dict] = OrderedDict()
+        self.priority_queue: OrderedDict[tuple[int, str], None] = OrderedDict()
         self._pools: list = []
         self._full_hashes: OrderedDict[tuple[int, str], bytes] = OrderedDict()
         self._max_full_hashes = max(4096, self.max_tracked * 2)
@@ -109,7 +110,14 @@ class OffloadTierObserver:
         self._thread: threading.Thread | None = None
         self.poll_errors = 0
         self.unresolved_hash_skips = 0
+        self.priority_polls = 0
+        self.background_polls = 0
+        self.polls_completed = 0
         self.last_error: str | None = None
+
+    def _mark_priority_locked(self, key: tuple[int, str]) -> None:
+        self.priority_queue[key] = None
+        self.priority_queue.move_to_end(key)
 
     def register_full_hash(self, group: int, full_bytes: bytes) -> None:
         """Index a full BlockHash (bytes) by both its raw bytes ID and 64-bit int event ID."""
@@ -181,8 +189,9 @@ class OffloadTierObserver:
                 if kind == "AllBlocksCleared":
                     medium = event.get("medium")
                     if medium in (None, "GPU"):
-                        for entry in self.tracked.values():
+                        for key, entry in self.tracked.items():
                             entry["in_gpu"] = False
+                            self._mark_priority_locked(key)
                     continue
                 if event.get("medium") not in (None, "GPU"):
                     continue
@@ -195,6 +204,7 @@ class OffloadTierObserver:
                         entry = self.tracked.get(key)
                         if entry is not None:
                             entry["in_gpu"] = False
+                            self._mark_priority_locked(key)
                     continue
                 if kind != "BlockStored":
                     continue
@@ -223,6 +233,8 @@ class OffloadTierObserver:
                         if entry.get("store_hash") is None and store_hash is not None:
                             entry["store_hash"] = store_hash
                         self.tracked.move_to_end(key)
+                        if entry.get("external_medium") is None:
+                            self._mark_priority_locked(key)
                     else:
                         self.tracked[key] = {
                             "group": group,
@@ -234,6 +246,7 @@ class OffloadTierObserver:
                             "external_medium": None,
                             "miss_polls": 0,
                         }
+                        self._mark_priority_locked(key)
                     parent = raw
             while len(self.tracked) > self.max_tracked:
                 # Evict oldest non-external entry first; otherwise drop oldest tracked item.
@@ -242,17 +255,59 @@ class OffloadTierObserver:
                     next(iter(self.tracked)),
                 )
                 self.tracked.pop(victim, None)
+                self.priority_queue.pop(victim, None)
 
     def _next_batch(self) -> list[tuple[tuple[int, str], dict]]:
         with self.lock:
             if not self.tracked:
+                self.priority_queue.clear()
                 return []
-            batch = []
-            count = min(self.batch_size, len(self.tracked))
-            for _ in range(count):
-                key, entry = self.tracked.popitem(last=False)
-                self.tracked[key] = entry
+            batch: list[tuple[tuple[int, str], dict]] = []
+            selected: set[tuple[int, str]] = set()
+
+            # 1. Drain urgent queue first (newly HBM-evicted blocks & newly stored unconfirmed blocks).
+            while self.priority_queue and len(batch) < self.batch_size:
+                key, _ = self.priority_queue.popitem(last=False)
+                entry = self.tracked.get(key)
+                if entry is None:
+                    continue
+                self.tracked.move_to_end(key)
+                selected.add(key)
                 batch.append((key, dict(entry)))
+                self.priority_polls += 1
+
+            # 2. Prioritize non-GPU (HBM-evicted) blocks for fast DRAM<->SSD/eviction reconciliation.
+            if len(batch) < self.batch_size:
+                need = self.batch_size - len(batch)
+                chosen: list[tuple[int, str]] = []
+                for key, entry in self.tracked.items():
+                    if key not in selected and not entry["in_gpu"]:
+                        chosen.append(key)
+                        if len(chosen) >= need:
+                            break
+                for key in chosen:
+                    entry = self.tracked[key]
+                    self.tracked.move_to_end(key)
+                    selected.add(key)
+                    batch.append((key, dict(entry)))
+                    self.background_polls += 1
+
+            # 3. Use remaining budget for GPU-resident blocks (lowest urgency while still in local HBM).
+            if len(batch) < self.batch_size:
+                need = self.batch_size - len(batch)
+                chosen = []
+                for key, entry in self.tracked.items():
+                    if key not in selected and entry["in_gpu"]:
+                        chosen.append(key)
+                        if len(chosen) >= need:
+                            break
+                for key in chosen:
+                    entry = self.tracked[key]
+                    self.tracked.move_to_end(key)
+                    selected.add(key)
+                    batch.append((key, dict(entry)))
+                    self.background_polls += 1
+
             return batch
 
     def poll_once(self) -> list[dict]:
@@ -282,6 +337,7 @@ class OffloadTierObserver:
                     live = self.tracked.get(key)
                     if live is not None and not live["in_gpu"] and live["external_medium"] is None:
                         self.tracked.pop(key, None)
+                        self.priority_queue.pop(key, None)
                     continue
                 by_group[entry["group"]].append((key, entry))
 
@@ -324,6 +380,7 @@ class OffloadTierObserver:
                         live["miss_polls"] += 1
                         if live["miss_polls"] >= self.max_miss_polls:
                             self.tracked.pop(key, None)
+                            self.priority_queue.pop(key, None)
                     else:
                         live["miss_polls"] = 0
                     continue
@@ -353,7 +410,9 @@ class OffloadTierObserver:
                 live["miss_polls"] = 0
                 if observed is None and not live["in_gpu"]:
                     self.tracked.pop(key, None)
+                    self.priority_queue.pop(key, None)
 
+        self.polls_completed += 1
         if events:
             self.registry.ingest(events)
         return events
@@ -393,8 +452,8 @@ def install_offload_tier_observer(
     scheduler, registry, *, pools=None, start_thread: bool = True
 ) -> OffloadTierObserver:
     pool_scheduler, store_scheduler = validate_offload_tier_backend(scheduler)
-    poll_s = float(os.environ.get("KVCOMPASS_OFFLOAD_TIER_POLL_S", "0.25"))
-    batch = int(os.environ.get("KVCOMPASS_OFFLOAD_TIER_BATCH", "256"))
+    poll_s = float(os.environ.get("KVCOMPASS_OFFLOAD_TIER_POLL_S", "0.1"))
+    batch = int(os.environ.get("KVCOMPASS_OFFLOAD_TIER_BATCH", "1024"))
     observer = OffloadTierObserver(
         pool_scheduler,
         store_scheduler,
