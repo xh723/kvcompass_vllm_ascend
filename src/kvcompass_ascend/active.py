@@ -5,7 +5,7 @@ import time
 
 from .index import reload_cost_ms
 from .load_model import in_scope, service_ms, v2_scope_reason
-from .native_gain import native_gain_evidence
+from .native_gain import cache_saving_ms, native_gain_evidence
 
 DEFAULT_MAX_QUERY_CUTS = 512
 
@@ -74,10 +74,14 @@ def affinity_admission(policy, decision, native_view=None, prompt_tokens=None):
         if native_view is None:
             return "native_pressure_unavailable", detail
         native_rank = native_view["rank"]
+        ref_beta = cfg.beta_ms_per_token[native_rank]
+        candidate_saving = cache_saving_ms(cfg, decision.tiers[rank], effective[rank], ref_beta)
+        native_saving = cache_saving_ms(cfg, decision.tiers[native_rank], effective[native_rank], ref_beta)
         detail["gain_over_native_tokens"] = effective[rank] - effective[native_rank]
+        detail["cache_saving_gain_over_native_ms"] = candidate_saving - native_saving
         if rank == native_rank:
             return "native_already_best", detail
-        if effective[rank] <= effective[native_rank]:
+        if effective[rank] <= 0 or candidate_saving <= native_saving:
             return "no_native_cache_advantage", detail
         if (
             native_view["waiting"][rank] > 0
@@ -86,7 +90,12 @@ def affinity_admission(policy, decision, native_view=None, prompt_tokens=None):
         ):
             return "kv_pressure", detail
         return None, detail
-    if effective[rank] <= min(effective):
+    ref_beta = min(cfg.beta_ms_per_token)
+    savings = [
+        cache_saving_ms(cfg, tier, eff, ref_beta) for tier, eff in zip(decision.tiers, effective)
+    ]
+    detail["cache_saving_ms"] = savings
+    if effective[rank] <= 0 or savings[rank] <= min(savings):
         return "no_cache_advantage", detail
     if (
         cfg.affinity_max_inflight_skew is not None

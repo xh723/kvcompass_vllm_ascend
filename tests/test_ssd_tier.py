@@ -10,7 +10,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from kvcompass_ascend.active import PhaseReservations
+from kvcompass_ascend.active import PhaseReservations, affinity_admission
 from kvcompass_ascend.config import Config
 from kvcompass_ascend.engine_fit import fit, read_trial
 from kvcompass_ascend.engine_load import build_features, validate_engine_model
@@ -609,3 +609,279 @@ def test_ssd_engine_load_fit_and_config_generators(tmp_path):
     variants = configure_hbm.variants(bound, {r: _layout(r, offload=True, ssd=True) for r in range(2)})
     assert variants["observe"].engine_state_ssd is True
     assert variants["native_filtered"].engine_state_ssd is True
+
+
+def test_shared_dram_and_ssd_belief_isolated_from_per_rank_hbm_belief(tmp_path):
+    cfg = Config(
+        workers=2,
+        group_modes={0: "full"},
+        cuts=[4, 8],
+        affinity_enabled=True,
+        cpu_enabled=True,
+        cpu_scope="shared",
+        gamma_ms_per_token=0.001,
+        ssd_enabled=True,
+        ssd_scope="shared",
+        gamma_ssd_ms_per_token=0.012,
+        ssd_fixed_overhead_ms=5.0,
+        engine_state_enabled=True,
+        engine_state_offload=True,
+        beta_ms_per_token=[0.1, 0.1],
+        network_ms=[0.0, 0.0],
+        belief_alpha=0.5,
+    )
+    discovery = Discovery(cfg, ExactIndex(2), require_layout=False)
+    for r in range(2):
+        discovery.heartbeat(r)
+    # Prefix is in shared DRAM (and evicted from rank 0's HBM).
+    discovery.apply(
+        0,
+        {
+            "type": "BlockStored",
+            "medium": "CPU",
+            "group_idx": 0,
+            "block_hashes": [b"d1", b"d2"],
+            "parent_block_hash": None,
+            "token_ids": [1, 2, 3, 4, 5, 6, 7, 8],
+            "block_size": 4,
+        },
+    )
+    policy = RouterPolicy(cfg, discovery)
+    policy.metrics_at = time.monotonic()
+    policy.metrics_error = None
+    # Simulate rank 0 having degraded HBM belief while rank 1 is at 1.0.
+    policy.belief = [0.5, 1.0]
+    decision = policy.decide([1, 2, 3, 4, 5, 6, 7, 8, 9])
+    assert decision.matches == [8, 8]
+    assert decision.tiers == [DRAM, DRAM]
+    # Shared DRAM must NOT inherit per-rank HBM belief skew: both ranks score identically.
+    assert decision.effective_belief == [1.0, 1.0]
+    assert decision.scores_ms[0] == pytest.approx(decision.scores_ms[1])
+
+    # Finishing a shared DRAM miss updates shared_belief[DRAM] without mutating per-rank HBM belief.
+    policy.finish("req-dram", Decision(0, [8, 8], [DRAM, DRAM], [0.0, 0.0], [0.0, 0.0], 0.0, "kvcompass", [1.0, 1.0]), 0)
+    assert policy.shared_belief[DRAM] == pytest.approx(0.5)
+    assert policy.shared_belief[SSD] == pytest.approx(1.0)
+    assert policy.belief == [0.5, 1.0]
+
+    # Now add rank 1 local HBM hit; rank 0 stays shared DRAM, rank 1 uses its own per-rank HBM belief.
+    discovery.apply(
+        1,
+        {
+            "type": "BlockStored",
+            "medium": "GPU",
+            "group_idx": 0,
+            "block_hashes": [b"d1", b"d2"],
+            "parent_block_hash": None,
+            "token_ids": [1, 2, 3, 4, 5, 6, 7, 8],
+            "block_size": 4,
+        },
+    )
+    mixed = policy.decide([1, 2, 3, 4, 5, 6, 7, 8, 9])
+    assert mixed.tiers == [DRAM, HBM]
+    assert mixed.effective_belief == [pytest.approx(0.5), pytest.approx(1.0)]
+
+    # Finishing an HBM request updates per-rank belief[1] without mutating shared DRAM/SSD belief.
+    policy.finish("req-hbm", Decision(1, [8, 8], [DRAM, HBM], [0.0, 0.0], [0.0, 0.0], 0.0, "kvcompass", [0.5, 1.0]), 0)
+    assert policy.belief == [0.5, pytest.approx(0.5)]
+    assert policy.shared_belief[DRAM] == pytest.approx(0.5)
+
+    # Verify InProcessRuntime snapshot exposes shared_belief cleanly.
+    runtime = InProcessRuntime(cfg, tmp_path / "j.jsonl", tmp_path / "s.json", {}, mode="shadow")
+    runtime.policy.shared_belief[DRAM] = 0.75
+    runtime.policy.shared_belief[SSD] = 0.85
+    snap = runtime.snapshot()
+    assert snap["shared_belief"] == {"dram": 0.75, "ssd": 0.85}
+
+
+def test_per_rank_dram_keeps_per_rank_belief_semantics():
+    cfg = _cfg(offload=False, dram=True, ssd_scope="per_rank")
+    cfg.belief_alpha = 0.5
+    discovery = Discovery(cfg, ExactIndex(2), require_layout=False)
+    for r in range(2):
+        discovery.heartbeat(r)
+    policy = RouterPolicy(cfg, discovery)
+    policy.belief = [0.6, 1.0]
+    policy.finish("req-local-dram", Decision(0, [8, 0], [DRAM, NONE], [0.0, 0.0], [0.0, 0.0], 0.0, "kvcompass", [0.6, 1.0]), 8)
+    assert policy.belief[0] == pytest.approx(0.8)
+    assert policy.shared_belief == {DRAM: 1.0, SSD: 1.0}
+
+
+def test_tier_aware_admission_guards_admit_hbm_over_shared_dram_or_ssd():
+    cfg = Config(
+        workers=2,
+        group_modes={0: "full"},
+        cuts=[4, 8],
+        affinity_enabled=True,
+        cpu_enabled=True,
+        cpu_scope="shared",
+        gamma_ms_per_token=0.001,
+        ssd_enabled=True,
+        ssd_scope="shared",
+        gamma_ssd_ms_per_token=0.012,
+        ssd_fixed_overhead_ms=8.0,
+        engine_state_enabled=True,
+        engine_state_offload=True,
+        beta_ms_per_token=[0.084, 0.084],
+        network_ms=[0.0, 0.0],
+        affinity_admission_enabled=True,
+        affinity_max_inflight_skew=None,
+        affinity_native_gain_guard=True,
+    )
+    # 1. Native gain guard: equal match length (20000), candidate=HBM vs native=SSD (saving +248ms).
+    d_hbm_vs_ssd = dict(
+        rank=1,
+        matches=[20000, 20000],
+        tiers=[SSD, HBM],
+        effective_belief=[1.0, 1.0],
+        queue_ms=[0.0, 50.0],
+        capacity_price=0.0,
+        scores_ms=[248.0, 50.0],
+    )
+    ev = native_gain_evidence(cfg, d_hbm_vs_ssd, {"rank": 0}, 20480)
+    assert ev["gate"] is None
+    assert ev["effective_gain_over_native_tokens"] == 0
+    assert ev["estimated_cache_saving_gain_ms"] == pytest.approx(248.0)
+    assert ev["estimated_net_saving_ms"] == pytest.approx(198.0)
+
+    # Extra queue exceeding tier advantage is still rejected as no_native_latency_advantage.
+    d_hbm_vs_dram_busy = dict(d_hbm_vs_ssd, tiers=[DRAM, HBM], queue_ms=[0.0, 50.0])
+    ev_busy = native_gain_evidence(cfg, d_hbm_vs_dram_busy, {"rank": 0}, 20480)
+    assert ev_busy["gate"] == "no_native_latency_advantage"
+    assert ev_busy["estimated_cache_saving_gain_ms"] == pytest.approx(20.0)
+    assert ev_busy["estimated_net_saving_ms"] == pytest.approx(-30.0)
+
+    # Shallower HBM (10000 -> 840ms) beats deeper SSD (11000 -> 924 - 140 = 784ms).
+    d_shallow_hbm = dict(
+        rank=1,
+        matches=[11000, 10000],
+        tiers=[SSD, HBM],
+        effective_belief=[1.0, 1.0],
+        queue_ms=[0.0, 0.0],
+        capacity_price=0.0,
+        scores_ms=[100.0, 44.0],
+    )
+    assert native_gain_evidence(cfg, d_shallow_hbm, {"rank": 0}, 20480)["gate"] is None
+
+    # Equal shared DRAM on both ranks -> no cache advantage, falls back to native for load balance.
+    d_equal_dram = dict(d_hbm_vs_ssd, tiers=[DRAM, DRAM], queue_ms=[0.0, 0.0])
+    assert native_gain_evidence(cfg, d_equal_dram, {"rank": 0}, 20480)["gate"] == "no_native_cache_advantage"
+
+    # Asymmetric beta alone with equal HBM match must NOT pass cache advantage guard.
+    cfg_asym = Config(**{**cfg.to_dict(), "beta_ms_per_token": [0.090, 0.080]})
+    d_equal_hbm = dict(d_hbm_vs_ssd, tiers=[HBM, HBM], queue_ms=[0.0, 0.0])
+    assert native_gain_evidence(cfg_asym, d_equal_hbm, {"rank": 0}, 20480)["gate"] == "no_native_cache_advantage"
+
+    # 2. Native pressure guard: equal length HBM vs shared SSD passes cache check; equal DRAM fails.
+    cfg_pressure = Config(
+        **{
+            **cfg.to_dict(),
+            "affinity_native_gain_guard": False,
+            "affinity_native_pressure_guard": True,
+        }
+    )
+    policy = RouterPolicy(cfg_pressure, Discovery(cfg_pressure, ExactIndex(2)))
+    native_view = {"rank": 0, "waiting": [0, 0], "kv_usage": [0.1, 0.1], "scores": [0.0, 0.0]}
+    gate, detail = affinity_admission(
+        policy,
+        Decision(1, [20000, 20000], [SSD, HBM], [0.0, 0.0], [248.0, 0.0], 0.0, "kvcompass", [1.0, 1.0]),
+        native_view,
+        20480,
+    )
+    assert gate is None and detail["cache_saving_gain_over_native_ms"] == pytest.approx(248.0)
+    gate_tie, _ = affinity_admission(
+        policy,
+        Decision(1, [20000, 20000], [DRAM, DRAM], [0.0, 0.0], [20.0, 20.0], 0.0, "kvcompass", [1.0, 1.0]),
+        native_view,
+        20480,
+    )
+    assert gate_tie == "no_native_cache_advantage"
+
+    # 3. Reuse-only admission: HBM vs shared SSD passes; equal shared DRAM falls back.
+    cfg_reuse = Config(
+        **{
+            **cfg.to_dict(),
+            "affinity_native_gain_guard": False,
+            "affinity_native_pressure_guard": False,
+        }
+    )
+    policy_reuse = RouterPolicy(cfg_reuse, Discovery(cfg_reuse, ExactIndex(2)))
+    gate_r, _ = affinity_admission(
+        policy_reuse,
+        Decision(1, [20000, 20000], [SSD, HBM], [0.0, 0.0], [248.0, 0.0], 0.0, "kvcompass", [1.0, 1.0]),
+    )
+    assert gate_r is None
+    gate_r_tie, _ = affinity_admission(
+        policy_reuse,
+        Decision(1, [20000, 20000], [DRAM, DRAM], [0.0, 0.0], [20.0, 20.0], 0.0, "kvcompass", [1.0, 1.0]),
+    )
+    assert gate_r_tie == "no_cache_advantage"
+
+
+def test_configure_from_log_pool_beta_averages_homogeneous_ranks(tmp_path):
+    base = Config(
+        workers=4,
+        beta_ms_per_token=[0.08825, 0.08445, 0.08173, 0.08319],
+        network_ms=[0.0] * 4,
+        gamma_ms_per_token=0.000855,
+        gamma_ssd_ms_per_token=0.011463,
+        ssd_fixed_overhead_ms=7.6,
+    )
+    pooled = configure_from_log.pool_beta(base)
+    expected = (0.08825 + 0.08445 + 0.08173 + 0.08319) / 4
+    assert pooled.beta_ms_per_token == [pytest.approx(expected)] * 4
+    assert len(set(pooled.beta_ms_per_token)) == 1
+
+    # CLI --pool-beta works end-to-end on a 3-tier offload layout log.
+    base_path = tmp_path / "base.json"
+    log_path = tmp_path / "layout.log"
+    out_path = tmp_path / "bound.json"
+    base_raw = Config(
+        workers=2,
+        beta_ms_per_token=[0.088, 0.082],
+        network_ms=[0.0, 0.0],
+    )
+    base_path.write_text(json.dumps(base_raw.to_dict()), encoding="utf-8")
+    layouts = []
+    for r in range(2):
+        lay = _layout(r, offload=True, ssd=True)
+        lay["engine_state_offload_tiers"] = True
+        layouts.append(f"EngineCore_DP{r} KVCOMPASS_LAYOUT {json.dumps(lay)}")
+    log_path.write_text("\n".join(layouts), encoding="utf-8")
+
+    import os
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root / "src") + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts" / "configure_from_log.py"),
+            "--config",
+            str(base_path),
+            "--log",
+            str(log_path),
+            "--output",
+            str(out_path),
+            "--gamma",
+            "0.000855",
+            "--gamma-ssd",
+            "0.011463",
+            "--ssd-fixed-overhead-ms",
+            "7.6",
+            "--pool-beta",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert str(out_path) in proc.stdout
+    loaded = Config.load(out_path)
+    assert loaded.beta_ms_per_token == [pytest.approx(0.085), pytest.approx(0.085)]
+    assert loaded.engine_state_offload_tiers is True
+    assert loaded.cpu_scope == "shared" and loaded.ssd_scope == "shared"

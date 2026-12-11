@@ -698,6 +698,10 @@ class InProcessRuntime:
             "metrics_fresh": self.policy.metrics_fresh(),
             "metrics_error": self.policy.metrics_error,
             "belief": self.policy.belief,
+            "shared_belief": {
+                "dram": self.policy.shared_belief[DRAM],
+                "ssd": self.policy.shared_belief[SSD],
+            },
             "discovery": self.discovery.snapshot(),
             "journal_queued": len(self.rows),
             "last_error": self.last_error,

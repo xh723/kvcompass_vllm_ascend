@@ -61,6 +61,7 @@ class RouterPolicy:
         self.metrics_error: str | None = "not yet scraped"
         self.cache_pressure = CachePressure(cfg.workers)
         self.belief = [1.0] * cfg.workers
+        self.shared_belief: dict[int, float] = {DRAM: 1.0, SSD: 1.0}
         self.reservations: dict[str, tuple[int, float]] = {}
         self.inflight_floor_ms = [0.0] * cfg.workers
         self.native_inflight = [0] * cfg.workers
@@ -205,7 +206,7 @@ class RouterPolicy:
         reason = mode
         if mode == "kvcompass_no_price":
             lam = 0.0
-        beliefs = [1.0] * self.cfg.workers if mode == "kvcompass_no_belief" else self.belief[:]
+        beliefs = [self._effective_belief(r, tiers[r], mode) for r in range(self.cfg.workers)]
         if not self.metrics_fresh() and mode.startswith("kvcompass"):
             # Stale load estimates are not evidence of an idle holder.
             mode, reason = "least_load", "stale_metrics_fallback"
@@ -335,6 +336,18 @@ class RouterPolicy:
         self.reservations[request_id] = (r, max(1.0, cost))
         self.idle_since[r] = time.monotonic()
 
+    def _is_shared_tier(self, tier: int) -> bool:
+        return (tier == DRAM and self.cfg.cpu_scope == "shared") or (
+            tier == SSD and self.cfg.ssd_scope == "shared"
+        )
+
+    def _effective_belief(self, rank: int, tier: int, mode: str) -> float:
+        if mode == "kvcompass_no_belief":
+            return 1.0
+        if self._is_shared_tier(tier):
+            return self.shared_belief[tier]
+        return self.belief[rank]
+
     def finish(
         self, request_id: str, decision: Decision, actual_cached: int | None, failed: bool = False
     ) -> None:
@@ -346,10 +359,14 @@ class RouterPolicy:
         if failed:
             self.unhealthy_until[rank] = time.monotonic() + self.cfg.metrics_ttl_s
         claimed = decision.matches[rank]
+        tier = decision.tiers[rank]
         if actual_cached is not None and claimed > 0 and not failed:
             ratio = min(1.0, max(0.0, actual_cached / claimed))
             alpha = self.cfg.belief_alpha
-            self.belief[rank] = (1 - alpha) * self.belief[rank] + alpha * ratio
+            if self._is_shared_tier(tier):
+                self.shared_belief[tier] = (1 - alpha) * self.shared_belief[tier] + alpha * ratio
+            else:
+                self.belief[rank] = (1 - alpha) * self.belief[rank] + alpha * ratio
 
     def update_engine_progress(self, rank, snapshot):
         if type(rank) is not int or not 0 <= rank < self.cfg.workers:

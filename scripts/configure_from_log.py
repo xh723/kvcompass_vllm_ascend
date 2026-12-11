@@ -42,6 +42,14 @@ def retarget_base(cfg, *, workers, served_model, namespace):
     return candidate
 
 
+def pool_beta(cfg: Config) -> Config:
+    """Pool per-rank beta_ms_per_token to their arithmetic mean for homogeneous replicas."""
+    mean = math.fsum(cfg.beta_ms_per_token) / cfg.workers
+    cfg.beta_ms_per_token = [mean] * cfg.workers
+    cfg.validate()
+    return cfg
+
+
 def generate_config(cfg, text):
     layouts = parse_layouts(text, cfg.workers)
     groups = layouts[0]["groups"]
@@ -147,6 +155,11 @@ if __name__ == "__main__":
     parser.add_argument("--gamma", type=float, help="override gamma_ms_per_token (DRAM reload ms/token)")
     parser.add_argument("--gamma-ssd", type=float, help="override gamma_ssd_ms_per_token (SSD reload ms/token)")
     parser.add_argument("--ssd-fixed-overhead-ms", type=float, help="override fixed per-request SSD overhead ms")
+    parser.add_argument(
+        "--pool-beta",
+        action="store_true",
+        help="pool per-rank beta_ms_per_token to their arithmetic mean for homogeneous replicas",
+    )
     args = parser.parse_args()
     config = Config.load(args.config)
     overrides = (args.workers, args.served_model, args.namespace)
@@ -178,6 +191,8 @@ if __name__ == "__main__":
         config.cpu_scope = args.cpu_scope
     if args.ssd_scope is not None:
         config.ssd_scope = args.ssd_scope
+    if args.pool_beta:
+        config = pool_beta(config)
     config.validate()
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     with Path(args.output).open("x" if retargeting else "w", encoding="utf-8") as stream:
