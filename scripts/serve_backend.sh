@@ -3,7 +3,8 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 mkdir -p logs results
 MODEL_PATH="${MODEL_PATH:-/softwarePlatform/models_directory/qwen3.5-9b/}"
-SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-qwen3.8}"
+SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-${SERVED_NAME:-qwen3.8}}"
+VLLM_PORT="${VLLM_PORT:-2411}"
 DP_SIZE="${DP_SIZE:-4}"
 TP_SIZE="${TP_SIZE:-2}"
 DEVICE_IDS="${DEVICE_IDS:-0,1,2,3,4,5,6,7}"
@@ -179,7 +180,7 @@ case "$EXECUTION_MODE" in
     *) echo "EXECUTION_MODE must be graph or eager" >&2; exit 1 ;;
 esac
 cmd=(vllm serve "$MODEL_PATH"
-    --served-model-name "$SERVED_MODEL_NAME" --host 0.0.0.0 --port 2411
+    --served-model-name "$SERVED_MODEL_NAME" --host 0.0.0.0 --port "$VLLM_PORT"
     --api-server-count 1 --distributed-executor-backend mp
     --data-parallel-size "$DP_SIZE" --data-parallel-size-local "$DP_SIZE" --tensor-parallel-size "$TP_SIZE"
     --device-ids "$DEVICE_IDS" --max-model-len "$MAX_MODEL_LEN"
@@ -208,6 +209,24 @@ if [[ -n "${QUANTIZATION:-}" ]]; then
     fi
     cmd+=(--quantization "$QUANTIZATION")
 fi
+for pair in \
+    "MAMBA_CACHE_DTYPE:--mamba-cache-dtype" \
+    "MAMBA_SSM_CACHE_DTYPE:--mamba-ssm-cache-dtype" \
+    "MM_PROCESSOR_CACHE_GB:--mm-processor-cache-gb" \
+    "ALLOWED_LOCAL_MEDIA_PATH:--allowed-local-media-path" \
+    "ADDITIONAL_CONFIG:--additional-config" \
+    "HF_OVERRIDES:--hf-overrides" \
+    "SPECULATIVE_CONFIG:--speculative-config"; do
+    var_name="${pair%%:*}"
+    flag_name="${pair#*:}"
+    var_val="${!var_name:-}"
+    if [[ -n "$var_val" ]]; then
+        [[ "$help_text" == *"$flag_name"* ]] || {
+            echo "Installed vLLM lacks $flag_name" >&2; exit 1;
+        }
+        cmd+=("$flag_name" "$var_val")
+    fi
+done
 if [[ "$KVCOMPASS_OBSERVE_EVENTS" == 1 ]]; then
     cmd+=(--scheduler-cls kvcompass_ascend.diagnostics.InspectAsyncScheduler
         --kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:6557","topic":"kvcompass","buffer_steps":10000}')

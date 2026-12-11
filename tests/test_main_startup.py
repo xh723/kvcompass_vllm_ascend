@@ -127,6 +127,8 @@ def native_launcher(tmp_path):
     (binary / "vllm").write_text(
         '#!/usr/bin/env bash\nif [[ "$*" == "serve --help=all" ]]; then\n'
         'printf "%s\\n" --kv-events-config --enable-prompt-tokens-details --mamba-cache-mode '
+        "--mamba-cache-dtype --mamba-ssm-cache-dtype --mm-processor-cache-gb --allowed-local-media-path "
+        "--additional-config --hf-overrides --speculative-config --kv-transfer-config "
         "--device-ids --scheduler-cls --profiler-config --quantization\nexit 0\nfi\n"
         'exec "$TEST_PYTHON" "$TEST_CAPTURE" "$@"\n',
         encoding="utf-8",
@@ -158,6 +160,14 @@ def native_launcher(tmp_path):
         MAX_NUM_BATCHED_TOKENS="4096",
         MAX_NUM_SEQS="128",
         GPU_MEMORY_UTILIZATION="0.9",
+        VLLM_PORT="2411",
+        MAMBA_CACHE_DTYPE="",
+        MAMBA_SSM_CACHE_DTYPE="",
+        MM_PROCESSOR_CACHE_GB="",
+        ALLOWED_LOCAL_MEDIA_PATH="",
+        ADDITIONAL_CONFIG="",
+        HF_OVERRIDES="",
+        SPECULATIVE_CONFIG="",
     )
 
     def launch(mode, **updates):
@@ -221,3 +231,27 @@ def test_optional_native_profiler_adds_only_its_plugin_and_preserves_space_in_pa
     }
     rejected = native_launcher("active", KVCOMPASS_BATCH_PROFILE="1", KVCOMPASS_NPU_PROFILE_DIR="")
     assert rejected.returncode != 0 and "requires KVCOMPASS_NPU_PROFILE_DIR" in rejected.stderr
+
+
+def test_optional_030_serve_flags_pass_through_when_explicitly_set(native_launcher):
+    result = native_launcher(
+        "off",
+        VLLM_PORT="2412",
+        MAMBA_CACHE_DTYPE="bfloat16",
+        MAMBA_SSM_CACHE_DTYPE="bfloat16",
+        MM_PROCESSOR_CACHE_GB="0",
+        ALLOWED_LOCAL_MEDIA_PATH="/",
+        ADDITIONAL_CONFIG='{"enable_cpu_binding":true}',
+        SPECULATIVE_CONFIG='{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}',
+    )
+    assert result.returncode == 0, result.stderr
+    args = json.loads(result.stdout)["args"]
+    assert args[args.index("--port") + 1] == "2412"
+    assert args[args.index("--mamba-cache-dtype") + 1] == "bfloat16"
+    assert args[args.index("--mamba-ssm-cache-dtype") + 1] == "bfloat16"
+    assert args[args.index("--mm-processor-cache-gb") + 1] == "0"
+    assert args[args.index("--allowed-local-media-path") + 1] == "/"
+    assert args[args.index("--additional-config") + 1] == '{"enable_cpu_binding":true}'
+    assert args[args.index("--speculative-config") + 1] == (
+        '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}'
+    )
