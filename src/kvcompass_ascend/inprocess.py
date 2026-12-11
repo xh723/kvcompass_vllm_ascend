@@ -23,11 +23,12 @@ from .active import (
     validate_options,
 )
 from .events import Discovery, EventSubscriber
-from .index import DRAM, HBM, NONE, SSD, make_index
+from .index import DRAM, HBM, NONE, SSD, make_index, reload_cost_ms
 from .inflight_coalesce import (
     DEFAULT_COMPLETED_GRACE_S,
     DEFAULT_MAX_SKEW,
     DEFAULT_MIN_BLOCKS,
+    DEFAULT_PREFILL_TOLERANCE,
     DEFAULT_TTL_S,
     InFlightPrefixCoalescer,
     prefix_checkpoints,
@@ -87,6 +88,7 @@ class InProcessRuntime:
         inflight_coalesce_max_skew=DEFAULT_MAX_SKEW,
         inflight_coalesce_ttl_s=DEFAULT_TTL_S,
         inflight_coalesce_grace_s=DEFAULT_COMPLETED_GRACE_S,
+        inflight_coalesce_prefill_tolerance=DEFAULT_PREFILL_TOLERANCE,
     ):
         cfg.validate()
         if (
@@ -161,6 +163,7 @@ class InProcessRuntime:
                 max_skew=inflight_coalesce_max_skew,
                 ttl_s=inflight_coalesce_ttl_s,
                 completed_grace_s=inflight_coalesce_grace_s,
+                prefill_tolerance=inflight_coalesce_prefill_tolerance,
             )
         else:
             self.inflight_coalescer = None
@@ -403,10 +406,28 @@ class InProcessRuntime:
                             unhealthy = {
                                 r for r in range(self.cfg.workers) if now < self.policy.unhealthy_until[r]
                             }
+                            native_rank = (
+                                native_view.get("rank")
+                                if isinstance(native_view, dict)
+                                else None
+                            )
+                            avoided_cost_fn = None
+                            if type(native_rank) is int and 0 <= native_rank < self.cfg.workers:
+                                native_tier = decision.tiers[native_rank]
+                                native_match = decision.matches[native_rank]
+                                native_beta = self.cfg.beta_ms_per_token[native_rank]
+
+                                def avoided_cost_fn(depth):
+                                    cached_part = min(depth, native_match)
+                                    cold_part = max(0, depth - cached_part)
+                                    return reload_cost_ms(self.cfg, native_tier, cached_part) + native_beta * cold_part
+
                             coalesce = self.inflight_coalescer.recommend(
                                 coalesce_checkpoints,
                                 native_view,
                                 unhealthy_ranks=unhealthy,
+                                prefill_work_ms=self.policy.phase_load.get("prefill_work_ms"),
+                                avoided_cost_fn=avoided_cost_fn,
                                 now=now,
                             )
                             if coalesce["reason"] == "eligible":

@@ -13,12 +13,13 @@ from collections import Counter, OrderedDict
 
 from .index import token_bytes
 
-DEFAULT_MIN_BLOCKS = 2
+DEFAULT_MIN_BLOCKS = 4
 DEFAULT_MAX_SKEW = 2
 DEFAULT_TTL_S = 30.0
 DEFAULT_COMPLETED_GRACE_S = 2.0
 DEFAULT_MAX_ENTRIES = 2048
 DEFAULT_MAX_KV_PRESSURE = 0.7
+DEFAULT_PREFILL_TOLERANCE = 1.5
 
 
 def resolve_coalesce_block_size(cfg, explicit_block: int = 0) -> int:
@@ -112,6 +113,7 @@ class InFlightPrefixCoalescer:
         completed_grace_s: float = DEFAULT_COMPLETED_GRACE_S,
         max_entries: int = DEFAULT_MAX_ENTRIES,
         max_kv_pressure: float = DEFAULT_MAX_KV_PRESSURE,
+        prefill_tolerance: float = DEFAULT_PREFILL_TOLERANCE,
     ):
         if workers < 2 or block_size <= 0 or min_blocks <= 0:
             raise ValueError("invalid in-flight coalescer geometry")
@@ -119,6 +121,8 @@ class InFlightPrefixCoalescer:
             raise ValueError("max_skew must be a nonnegative integer")
         if ttl_s <= 0 or completed_grace_s < 0 or max_entries <= 0:
             raise ValueError("invalid in-flight coalescer bounds")
+        if not math.isfinite(prefill_tolerance) or prefill_tolerance <= 0:
+            raise ValueError("prefill_tolerance must be positive and finite")
         self.workers = workers
         self.block_size = block_size
         self.min_blocks = min_blocks
@@ -127,6 +131,7 @@ class InFlightPrefixCoalescer:
         self.completed_grace_s = float(completed_grace_s)
         self.max_entries = int(max_entries)
         self.max_kv_pressure = float(max_kv_pressure)
+        self.prefill_tolerance = float(prefill_tolerance)
         self.requests: OrderedDict[str, dict] = OrderedDict()
         self.prefix_index: dict[bytes, OrderedDict[str, tuple[int, int]]] = {}
         self.counters: Counter[str] = Counter()
@@ -191,6 +196,8 @@ class InFlightPrefixCoalescer:
         native_view: dict | None,
         *,
         unhealthy_ranks: set[int] | tuple[int, ...] = (),
+        prefill_work_ms: list[float] | None = None,
+        avoided_cost_fn=None,
         now: float,
     ) -> dict:
         self.expire(now)
@@ -256,11 +263,18 @@ class InFlightPrefixCoalescer:
                     "inflight_peer": is_inflight,
                 }
 
-        # Filter peers by KV pressure and inflight skew bounds relative to native_rank.
+        # Filter peers by KV pressure, inflight skew, and prefill-queue net-gain bounds relative to native_rank.
         native_inflight = native_view["inflight"][native_rank]
-        safe: list[tuple[int, int, str, bool]] = []
+        use_prefill_guard = (
+            prefill_work_ms is not None
+            and len(prefill_work_ms) == self.workers
+            and callable(avoided_cost_fn)
+        )
+        native_prefill = float(prefill_work_ms[native_rank]) if use_prefill_guard else 0.0
+        safe: list[tuple[int, int, str, bool, float | None, float | None]] = []
         pressure_rejected = False
         skew_rejected = False
+        prefill_rejected = False
         for depth, rank, rid, is_inflight in matched_peers:
             if (
                 native_view["waiting"][rank] > 0
@@ -271,10 +285,23 @@ class InFlightPrefixCoalescer:
             if native_view["inflight"][rank] - native_inflight > self.max_skew:
                 skew_rejected = True
                 continue
-            safe.append((depth, rank, rid, is_inflight))
+            extra_prefill: float | None = None
+            avoided_cost: float | None = None
+            if use_prefill_guard:
+                extra_prefill = max(0.0, float(prefill_work_ms[rank]) - native_prefill)
+                avoided_cost = float(avoided_cost_fn(depth))
+                if extra_prefill > 0.0 and extra_prefill > avoided_cost * self.prefill_tolerance:
+                    prefill_rejected = True
+                    continue
+            safe.append((depth, rank, rid, is_inflight, extra_prefill, avoided_cost))
 
         if not safe:
-            reason = "kv_pressure_rejected" if pressure_rejected and not skew_rejected else "skew_or_pressure_rejected"
+            if prefill_rejected and not pressure_rejected and not skew_rejected:
+                reason = "prefill_queue_rejected"
+            elif pressure_rejected and not skew_rejected and not prefill_rejected:
+                reason = "kv_pressure_rejected"
+            else:
+                reason = "skew_or_pressure_rejected"
             self.counters[reason] += 1
             return {
                 **result,
@@ -282,10 +309,11 @@ class InFlightPrefixCoalescer:
                 "matched_depth": best_depth,
             }
 
-        # Prefer lowest inflight count, then lowest native score, then active inflight peer.
-        depth, rank, rid, is_inflight = min(
+        # Prefer lowest extra prefill queue, then lowest inflight count, then lowest native score.
+        depth, rank, rid, is_inflight, extra_prefill, avoided_cost = min(
             safe,
             key=lambda p: (
+                p[4] if p[4] is not None else 0.0,
                 native_view["inflight"][p[1]],
                 native_view["scores"][p[1]],
                 not p[3],
@@ -293,13 +321,17 @@ class InFlightPrefixCoalescer:
             ),
         )
         self.counters["eligible"] += 1
-        return {
+        out = {
             "reason": "eligible",
             "candidate_rank": rank,
             "source_request_id": rid,
             "matched_depth": depth,
             "inflight_peer": is_inflight,
         }
+        if use_prefill_guard:
+            out["extra_prefill_ms"] = extra_prefill
+            out["estimated_avoided_cost_ms"] = avoided_cost
+        return out
 
     def snapshot(self) -> dict:
         inflight_count = sum(1 for e in self.requests.values() if e["inflight"])
@@ -308,6 +340,7 @@ class InFlightPrefixCoalescer:
             "block_size": self.block_size,
             "min_blocks": self.min_blocks,
             "max_skew": self.max_skew,
+            "prefill_tolerance": self.prefill_tolerance,
             "ttl_s": self.ttl_s,
             "completed_grace_s": self.completed_grace_s,
             "tracked_requests": len(self.requests),

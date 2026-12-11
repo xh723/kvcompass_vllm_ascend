@@ -207,10 +207,13 @@ def register():
                     prefix_learning_alignment=int(os.environ.get("KVCOMPASS_PREFIX_LEARNING_ALIGNMENT", "0")),
                     inflight_coalesce=os.environ.get("KVCOMPASS_INFLIGHT_COALESCE", "0") == "1",
                     inflight_coalesce_block=int(os.environ.get("KVCOMPASS_INFLIGHT_COALESCE_BLOCK", "0")),
-                    inflight_coalesce_min_blocks=int(os.environ.get("KVCOMPASS_INFLIGHT_COALESCE_MIN_BLOCKS", "2")),
+                    inflight_coalesce_min_blocks=int(os.environ.get("KVCOMPASS_INFLIGHT_COALESCE_MIN_BLOCKS", "4")),
                     inflight_coalesce_max_skew=int(os.environ.get("KVCOMPASS_INFLIGHT_COALESCE_MAX_SKEW", "2")),
                     inflight_coalesce_ttl_s=float(os.environ.get("KVCOMPASS_INFLIGHT_COALESCE_TTL_S", "30.0")),
                     inflight_coalesce_grace_s=float(os.environ.get("KVCOMPASS_INFLIGHT_COALESCE_GRACE_S", "2.0")),
+                    inflight_coalesce_prefill_tolerance=float(
+                        os.environ.get("KVCOMPASS_INFLIGHT_COALESCE_PREFILL_TOLERANCE", "1.5")
+                    ),
                 )
                 state.attach_client(client)
                 state.start()

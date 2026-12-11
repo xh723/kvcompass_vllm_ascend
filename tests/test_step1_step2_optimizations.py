@@ -369,3 +369,81 @@ async def test_inprocess_runtime_step1_admission_plus_step2_inflight_coalesce(cf
     assert snap["active_options"]["inflight_coalesce"]["enabled"] is True
     assert snap["active_options"]["inflight_coalesce"]["tracked_requests"] == 0
     assert not state.pending and not state.policy.reservations
+
+
+def test_inflight_coalescer_prefill_queue_net_gain_guard():
+    # Default min_blocks is 4 (avoids coalescing tiny 2-block prefixes).
+    default_c = InFlightPrefixCoalescer(2, 384)
+    assert default_c.min_blocks == 4
+
+    coalescer = InFlightPrefixCoalescer(2, 384, min_blocks=4, max_skew=2, prefill_tolerance=1.25)
+    # Leader has a 32768-token prompt on rank 0; follower shares either 1536 tokens (short) or 20480 (deep).
+    leader_tokens = list(range(1, 32769))
+    short_shared = list(range(1, 1600)) + [999999] * 20000
+    deep_shared = list(range(1, 20500)) + [888888] * 500
+    cp_leader = prefix_checkpoints(leader_tokens, "ns", 384, min_blocks=4)
+    cp_short = prefix_checkpoints(short_shared, "ns", 384, min_blocks=4)
+    cp_deep = prefix_checkpoints(deep_shared, "ns", 384, min_blocks=4)
+    coalescer.on_dispatch("leader", 0, cp_leader, now=10.0)
+
+    native = {"rank": 1, "scores": [1, 0], "waiting": [0, 0], "inflight": [1, 0], "kv_usage": [0.2, 0.1]}
+    beta = 0.084
+
+    # 1. Cold short prefix (1536 tok -> ~129ms saving) behind a 2750ms cold prefill on rank 0 -> REJECTED!
+    res_short = coalescer.recommend(
+        cp_short,
+        native,
+        prefill_work_ms=[2750.0, 0.0],
+        avoided_cost_fn=lambda d: beta * d,
+        now=10.1,
+    )
+    assert res_short["reason"] == "prefill_queue_rejected"
+
+    # 2. Cold deep prefix (~18432 tok -> ~1548ms saving) behind a 1680ms single leader (<= 1548*1.25) -> ADMITTED!
+    res_deep = coalescer.recommend(
+        cp_deep,
+        native,
+        prefill_work_ms=[1680.0, 0.0],
+        avoided_cost_fn=lambda d: beta * d,
+        now=10.1,
+    )
+    assert res_deep["reason"] == "eligible" and res_deep["candidate_rank"] == 0
+    assert res_deep["extra_prefill_ms"] == pytest.approx(1680.0)
+    assert res_deep["estimated_avoided_cost_ms"] > 1400.0
+
+    # 3. Shared DRAM (~17ms saving) behind 500ms prefill queue -> REJECTED; with 0ms extra prefill -> ADMITTED!
+    res_dram_busy = coalescer.recommend(
+        cp_deep,
+        native,
+        prefill_work_ms=[500.0, 0.0],
+        avoided_cost_fn=lambda d: 0.000855 * d,
+        now=10.1,
+    )
+    assert res_dram_busy["reason"] == "prefill_queue_rejected"
+    res_dram_idle = coalescer.recommend(
+        cp_deep,
+        native,
+        prefill_work_ms=[0.0, 0.0],
+        avoided_cost_fn=lambda d: 0.000855 * d,
+        now=10.1,
+    )
+    assert res_dram_idle["reason"] == "eligible" and res_dram_idle["candidate_rank"] == 0
+
+    # 4. Shared SSD (~220ms saving) behind 260ms SSD loader -> ADMITTED; behind 2000ms cold prefill -> REJECTED!
+    res_ssd_ok = coalescer.recommend(
+        cp_deep,
+        native,
+        prefill_work_ms=[260.0, 0.0],
+        avoided_cost_fn=lambda d: 7.6 + 0.011463 * d,
+        now=10.1,
+    )
+    assert res_ssd_ok["reason"] == "eligible" and res_ssd_ok["candidate_rank"] == 0
+    res_ssd_congested = coalescer.recommend(
+        cp_deep,
+        native,
+        prefill_work_ms=[2000.0, 0.0],
+        avoided_cost_fn=lambda d: 7.6 + 0.011463 * d,
+        now=10.1,
+    )
+    assert res_ssd_congested["reason"] == "prefill_queue_rejected"
+    assert coalescer.snapshot()["counters"]["prefill_queue_rejected"] == 3
