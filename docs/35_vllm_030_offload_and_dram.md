@@ -54,11 +54,11 @@ export KVCOMPASS_DRAM_LAZY_OFFLOAD=0   # 默认 0 (eager)；可设为 1 对照 l
 1. **2-bit 原生四态编码与共享双层作用域**：
    - [index.py](../src/kvcompass_ascend/index.py) 利用每个 worker 已有 2-bit 槽位定义 `NONE=0, HBM=1, DRAM=2, SSD=3`（`0b00..0b11`），`ExactIndex` 与 `NativeIndex` 均直接支持。
    - [config.py](../src/kvcompass_ascend/config.py) 新增默认关闭的 `cpu_scope`（`"per_rank"` / `"shared"`）、`ssd_enabled`、`ssd_scope`（`"per_rank"` / `"shared"`）、`gamma_ssd_ms_per_token`、`ssd_fixed_overhead_ms`（不影响既有配置的 canonical fingerprint）。
-   - 独立 DRAM（`engine_state_dram=true`）强制 `cpu_scope="per_rank"`（本卡私有 pinned DRAM）；三级卸载观测模式（`engine_state_offload_tiers=true`）使用 `cpu_scope="shared"` + `ssd_scope="shared"`，支持混合链路（前段共享 MemCache DRAM + 后段共享 DirStore SSD 自动按最差层 `SSD` 计费），并在上报 rank 过期或 MemCache 驱逐时立即 fail-closed。
+   - 独立 DRAM 使用 `cpu_scope="per_rank"`。共享 MemCache 和 DirStore 使用 `cpu_scope="shared"` 与 `ssd_scope="shared"`，按本地联合切点之后的外层增量计费，详见[升级验收](36_tier_routing_validation.md)。
 2. **非阻塞 MemCache 实时层级观测器**：[offload_tier_observer.py](../src/kvcompass_ascend/offload_tier_observer.py)
    - 设置 `KVCOMPASS_ENGINE_STATE_ENABLED=1`、`KVCOMPASS_ENGINE_STATE_OFFLOAD=1`、`KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS=1`、`KVCOMPASS_ENGINE_STATE_DRAM=0` 后自动启用。
-   - 复用 `AscendStoreConnector` 自身的 `pool_scheduler._generate_store_query_keys(..., include_layers=False)` 与只读元数据客户端 `store_scheduler.batch_get_key_info(keys, for_load=False)`（**不触发 SSD→DRAM Rewarm**、不阻塞 `scheduler.schedule()`），后台按 `KVCOMPASS_OFFLOAD_TIER_POLL_S`（默认 `0.25s`）批量对账 MemCache 的 DRAM 写入、DRAM→SSD 下沉、Rewarm 晋升回 DRAM 及 DirStore LRU 驱逐，并原子写入 `EngineRegistry`。
-3. **三级统一成本与净收益选路**：[policy.py](../src/kvcompass_ascend/policy.py)、[active.py](../src/kvcompass_ascend/active.py)、[native_gain.py](../src/kvcompass_ascend/native_gain.py)、[engine_load.py](../src/kvcompass_ascend/engine_load.py) 与 [engine_fit.py](../src/kvcompass_ascend/engine_fit.py) 统一通过 `reload_cost_ms()` 对 `HBM / DRAM / SSD` 计费，按单请求净收益 `beta * cut - reload_cost_ms` 选出各 rank 最优切分，自动拒绝短前缀负收益外部回载并在浅层 HBM 与深层 DRAM/SSD 间择优。
+   - 按 worker 的分片几何复用 AscendStore 键格式，以 `batch_get_key_info(keys, for_load=False)` 后台只读对账。轮询间隔默认 0.1 秒，单批上限默认 1024。连续查询失败或证据过期时撤销对应外层声明。
+3. **按段估算**。选路、准入和预留共用 [policy.py](../src/kvcompass_ascend/policy.py) 的分段报价。引擎实际回载量只有外层合计，实时负载模型和离线拟合在介质未知时使用已配置的较大估值。
 4. **一键部署脚本、仓库内闭环标定与契约绑定**：
    - 使用 [calibrate_prefill.py](../scripts/calibrate_prefill.py)（支持 `--pool-beta` 同构均值池化）标定 `beta_ms_per_token`。
    - 使用 [calibrate_reload.py](../scripts/calibrate_reload.py) 直接完成 `gamma_ms_per_token`（`--tier dram` / `--tier offload_dram`）与 `gamma_ssd_ms_per_token` + `ssd_fixed_overhead_ms`（`--tier offload_ssd`）标定，支持对齐约束（`--require-mod` / `--avoid-mod`）、确定性输出 SHA256 校验、vLLM `/metrics` `local==0 && external>=min_hit` 门控、可选 `--drop-caches` 与 `--meta-metrics-url --require-ssd-hits`，以及**单长度逐档重启采集 + `--fit-from` 离线汇总回写配置**。

@@ -26,6 +26,7 @@ def assess(cfg, rows, status, require_passthrough=False):
         if row.get("type") == "finish":
             finishes[row["request_id"]].append(row)
     overrides, mismatches, gains, missing_preview = [], [], [], 0
+    coalesced = []
     for events in dispatches.values():
         row = events[0]
         if row.get("override_rank") is not None:
@@ -36,7 +37,23 @@ def assess(cfg, rows, status, require_passthrough=False):
                 missing_preview += 1
             elif native["rank"] != row["dispatch_rank"]:
                 mismatches.append(row["request_id"])
-        if row.get("override_rank") is not None and cfg.affinity_native_gain_guard:
+        hint = row.get("inflight_coalesce") or {}
+        if row.get("override_rank") is not None and hint.get("reason") == "eligible":
+            coalesced.append(
+                dict(
+                    request_id=row["request_id"],
+                    valid=bool(
+                        native
+                        and row.get("routing_mode") == "active"
+                        and row["dispatch_rank"] == row["override_rank"] == hint.get("candidate_rank")
+                        and row["dispatch_rank"] != native["rank"]
+                        and row.get("coalesce_applied", True) is True
+                    ),
+                )
+            )
+        elif row.get("override_rank") is not None and (
+            cfg.affinity_native_gain_guard or cfg.affinity_min_net_saving_ms is not None
+        ):
             evidence = None
             try:
                 evidence = native_gain_evidence(cfg, row["decision"], native, row["prompt_tokens"])
@@ -105,6 +122,7 @@ def assess(cfg, rows, status, require_passthrough=False):
         and all(status.get("counters", {}).get(k, 0) == 0 for k in ("journal_dropped", "observer_errors")),
         native_fallback_matches_preview=not mismatches,
         active_gain_contract=all(r["valid"] for r in gains),
+        coalescing_contract=all(r["valid"] for r in coalesced),
     )
     if require_passthrough:
         checks["verified_passthrough"] = bool(
@@ -123,6 +141,7 @@ def assess(cfg, rows, status, require_passthrough=False):
         fallback_preview_missing=missing_preview,
         fallback_preview_mismatches=mismatches,
         gain_contract=gains,
+        coalescing=coalesced,
         observer_timings=status.get("observer_timings", {"available": False}),
         preemption_timeline_available=previous is not None,
         preemption_intervals=timeline,

@@ -6,6 +6,19 @@ import time
 from .engine_state import contract_digest
 from .index import DRAM, SSD, reload_cost_ms
 
+# Older fits charged the local prefix again while waiting for remote KV.
+RELOAD_ACCOUNTING = "external-delta-v1"
+
+
+def external_reload_ms(cfg, external):
+    """Price only the external increment. PrefillStats does not identify the source medium."""
+    # A dispatch prediction is not evidence of where a transfer came from.
+    # For mixed deployments take the larger of the two configured estimates.
+    return max(
+        reload_cost_ms(cfg, DRAM, external) if cfg.cpu_enabled else 0.0,
+        reload_cost_ms(cfg, SSD, external) if cfg.ssd_enabled else 0.0,
+    )
+
 
 def validate_engine_model(cfg):
     model = cfg.hbm_load_model
@@ -21,6 +34,8 @@ def validate_engine_model(cfg):
         or model.get("ssd_fixed_overhead_ms") != cfg.ssd_fixed_overhead_ms
     ):
         raise ValueError("SSD engine cost model reload parameters differ")
+    if (cfg.cpu_enabled or cfg.ssd_enabled) and model.get("reload_accounting") != RELOAD_ACCOUNTING:
+        raise ValueError("engine reload accounting differs; refit from new observe epochs")
     if cfg.engine_contract is None or model.get("engine_contract_sha256") != contract_digest(
         cfg.engine_contract
     ):
@@ -71,6 +86,7 @@ def build_features(cfg, snapshots, entries, native_inflight, *, epochs=None, now
                 raise ValueError("progress_stale")
             ids, work, decodes, lengths = set(), 0.0, 0, []
             waiting_prefill_tokens = running_prefill_tokens = waiting_remote_kv_requests = 0
+            waiting_remote_kv_tokens, waiting_reload_ms = 0, 0.0
             for request in requests:
                 rid, prompt, computed = (
                     request["request_id"],
@@ -79,6 +95,16 @@ def build_features(cfg, snapshots, entries, native_inflight, *, epochs=None, now
                 )
                 waiting_remote = request.get("waiting_remote_kv", False)
                 remote_tokens = request.get("remote_kv_tokens", 0)
+                if waiting_remote and (
+                    type(remote_tokens) is not int
+                    or remote_tokens <= 0
+                    or type(request.get("local_kv_tokens")) is not int
+                    or request["local_kv_tokens"] < 0
+                    or request["local_kv_tokens"] + remote_tokens != computed
+                    or request.get("preemptions", 0) != 0
+                    or request["running"]
+                ):
+                    raise ValueError("remote_split_unavailable")
                 if (
                     not request.get("supported_text", True)
                     or not isinstance(rid, str)
@@ -91,7 +117,7 @@ def build_features(cfg, snapshots, entries, native_inflight, *, epochs=None, now
                     or type(request["running"]) is not bool
                     or type(waiting_remote) is not bool
                     or type(remote_tokens) is not int
-                    or not 0 <= remote_tokens <= computed
+                    or (not waiting_remote and remote_tokens != 0)
                 ):
                     raise ValueError("progress_invalid")
                 ids.add(rid)
@@ -99,11 +125,9 @@ def build_features(cfg, snapshots, entries, native_inflight, *, epochs=None, now
                 work += cfg.beta_ms_per_token[rank] * (prompt - computed)
                 if waiting_remote:
                     waiting_remote_kv_requests += 1
-                    if remote_tokens:
-                        if cfg.cpu_enabled:
-                            work += reload_cost_ms(cfg, DRAM, remote_tokens)
-                        elif cfg.ssd_enabled:
-                            work += reload_cost_ms(cfg, SSD, remote_tokens)
+                    waiting_remote_kv_tokens += remote_tokens
+                    # Apply the fixed SSD cost per transfer, not once per rank.
+                    waiting_reload_ms += external_reload_ms(cfg, remote_tokens)
                 if request["running"]:
                     running_prefill_tokens += prompt - computed
                 else:
@@ -112,10 +136,12 @@ def build_features(cfg, snapshots, entries, native_inflight, *, epochs=None, now
                 lengths.append(prompt)
             rows.append(
                 dict(
-                    prefill_work_ms=work,
+                    prefill_work_ms=work + waiting_reload_ms,
                     waiting_prefill_tokens=waiting_prefill_tokens,
                     running_prefill_tokens=running_prefill_tokens,
                     waiting_remote_kv_requests=waiting_remote_kv_requests,
+                    waiting_remote_kv_tokens=waiting_remote_kv_tokens,
+                    waiting_reload_ms=waiting_reload_ms,
                     decode_count=decodes,
                     engine_requests=len(ids),
                     request_ids=ids,
@@ -156,8 +182,15 @@ def build_features(cfg, snapshots, entries, native_inflight, *, epochs=None, now
             raise ValueError("progress_layout")
         if any(not math.isfinite(row["prefill_work_ms"]) or row["prefill_work_ms"] < 0 for row in rows):
             raise ValueError("progress_invalid_work")
+        medium = None
+        if cfg.engine_state_offload or cfg.ssd_enabled:
+            medium = "unknown"
+        elif cfg.cpu_enabled:
+            medium = "dram"
         return dict(
             available=True,
+            reload_accounting=RELOAD_ACCOUNTING,
+            external_medium=medium,
             per_rank=rows,
             total_inflight=sum(r["engine_requests"] + r["unacknowledged_requests"] for r in rows),
             scope="Engine remaining prefill plus unacknowledged API work, counted once; not NPU time",

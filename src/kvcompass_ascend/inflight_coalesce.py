@@ -2,8 +2,8 @@
 
 Coalesces concurrent identical-prefix requests onto the DP rank that is already
 prefilling or loading that prefix from shared DRAM/SSD before EngineState publishes
-its HBM blocks, avoiding duplicate prefills, duplicate SSD reads, and MemCache write
-amplification. Never claims cache residency or mutates authoritative HBM belief.
+its HBM blocks. This placement hint cannot guarantee single-flight reads or
+prefills. Never claims cache residency or mutates authoritative HBM belief.
 """
 
 import hashlib
@@ -34,7 +34,11 @@ def resolve_coalesce_block_size(cfg, explicit_block: int = 0) -> int:
             if type(val) is int and val > 0:
                 return val
         groups = contract.get("groups") or []
-        sizes = [g["block_size"] for g in groups if isinstance(g, dict) and type(g.get("block_size")) is int and g["block_size"] > 0]
+        sizes = [
+            g["block_size"]
+            for g in groups
+            if isinstance(g, dict) and type(g.get("block_size")) is int and g["block_size"] > 0
+        ]
         if sizes:
             return math.lcm(*sizes)
     cuts = getattr(cfg, "cuts", None) or []
@@ -43,7 +47,9 @@ def resolve_coalesce_block_size(cfg, explicit_block: int = 0) -> int:
     return 256
 
 
-def _checkpoint_depths(usable_tokens: int, block_size: int, min_blocks: int, max_checkpoints: int) -> list[int]:
+def _checkpoint_depths(
+    usable_tokens: int, block_size: int, min_blocks: int, max_checkpoints: int
+) -> list[int]:
     min_depth = block_size * min_blocks
     if usable_tokens < min_depth:
         return []
@@ -156,9 +162,7 @@ class InFlightPrefixCoalescer:
         for rid in expired:
             self._remove_request(rid)
 
-    def on_dispatch(
-        self, rid: str, rank: int, checkpoints: list[tuple[int, bytes]], now: float
-    ) -> None:
+    def on_dispatch(self, rid: str, rank: int, checkpoints: list[tuple[int, bytes]], now: float) -> None:
         if not checkpoints or not 0 <= rank < self.workers:
             return
         self.expire(now)
@@ -263,12 +267,10 @@ class InFlightPrefixCoalescer:
                     "inflight_peer": is_inflight,
                 }
 
-        # Filter peers by KV pressure, inflight skew, and prefill-queue net-gain bounds relative to native_rank.
+        # Filter peers by KV pressure, inflight skew and extra prefill work relative to native.
         native_inflight = native_view["inflight"][native_rank]
         use_prefill_guard = (
-            prefill_work_ms is not None
-            and len(prefill_work_ms) == self.workers
-            and callable(avoided_cost_fn)
+            prefill_work_ms is not None and len(prefill_work_ms) == self.workers and callable(avoided_cost_fn)
         )
         native_prefill = float(prefill_work_ms[native_rank]) if use_prefill_guard else 0.0
         safe: list[tuple[int, int, str, bool, float | None, float | None]] = []
@@ -276,10 +278,7 @@ class InFlightPrefixCoalescer:
         skew_rejected = False
         prefill_rejected = False
         for depth, rank, rid, is_inflight in matched_peers:
-            if (
-                native_view["waiting"][rank] > 0
-                and native_view["kv_usage"][rank] > self.max_kv_pressure
-            ):
+            if native_view["waiting"][rank] > 0 and native_view["kv_usage"][rank] > self.max_kv_pressure:
                 pressure_rejected = True
                 continue
             if native_view["inflight"][rank] - native_inflight > self.max_skew:

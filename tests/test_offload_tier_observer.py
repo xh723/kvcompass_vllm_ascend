@@ -413,12 +413,16 @@ def test_configure_from_log_and_hbm_bind_offload_tiers_and_fit_supports_non_512_
                 rid = f"{name}-{rank}-{idx}"
                 work = [float(10 * (idx % 5)), float(10 * ((idx + 1) % 5))]
                 decode = [idx % 3, (idx + 1) % 3]
-                y_ms = 5.0 + 0.4 * work[rank] + 1.5 * decode[rank] + 0.1 * 100
+                # A predicted DRAM hit cannot identify the actual transfer medium.
+                external = 40 if idx % 2 == 0 else 0
+                residual_ms = 0.1 * (100 - 20 - external) + 0.02 * external
+                y_ms = 5.0 + 0.4 * work[rank] + 1.5 * decode[rank] + residual_ms
                 t0 = 1_000_000_000 + count * 1_000_000_000
                 t1 = t0 + int(y_ms * 1_000_000)
                 t2 = t1 + 10_000_000
                 features = {
                     "available": True,
+                    "reload_accounting": "external-delta-v1",
                     "total_inflight": 4,
                     "per_rank": [
                         {
@@ -440,6 +444,7 @@ def test_configure_from_log_and_hbm_bind_offload_tiers_and_fit_supports_non_512_
                             "dispatch_rank": rank,
                             "prompt_tokens": 100,
                             "requested_output_tokens": 256,
+                            "decision": {"tiers": [DRAM, DRAM]},
                             "monotonic_ns": t0,
                             "engine_load_features": features,
                         },
@@ -451,9 +456,9 @@ def test_configure_from_log_and_hbm_bind_offload_tiers_and_fit_supports_non_512_
                             "engine_index": rank,
                             "monotonic_ns": t2,
                             "generated_tokens": 256,
-                            "actual_cached_tokens": 0,
-                            "actual_local_cached_tokens": 0,
-                            "actual_external_cached_tokens": 0,
+                            "actual_cached_tokens": 20 + external,
+                            "actual_local_cached_tokens": 20,
+                            "actual_external_cached_tokens": external,
                             "abort_requested": False,
                             "engine_error": False,
                         },
@@ -479,9 +484,24 @@ def test_configure_from_log_and_hbm_bind_offload_tiers_and_fit_supports_non_512_
         )
         return read_trial({"journal": jpath.name, "status": spath.name}, obs_cfg, tmp_path)
 
-    model, summary = fit([make_trial("t", 10.0, 501)], [make_trial("v", 20.0, 502)], obs_cfg, min_train=12, min_validation=12)
+    train = make_trial("t", 10.0, 501)
+    assert train["samples"][0]["residual_ms"] == pytest.approx(4.8)
+    assert train["samples"][1]["residual_ms"] == pytest.approx(8.0)
+    model, summary = fit([train], [make_trial("v", 20.0, 502)], obs_cfg, min_train=12, min_validation=12)
     assert summary["accepted"] is True
     assert model["output_tokens"] == 256
+    assert model["reload_accounting"] == "external-delta-v1"
+    entries = [json.loads(line) for line in (tmp_path / "t.jsonl").read_text().splitlines()]
+    inputs = {"journal": "t.jsonl", "status": "t.status.json"}
+    entries[3]["actual_local_cached_tokens"] = 21
+    (tmp_path / "t.jsonl").write_text("\n".join(json.dumps(r) for r in entries))
+    with pytest.raises(ValueError, match="external cache feedback"):
+        read_trial(inputs, obs_cfg, tmp_path)
+    entries[3]["actual_local_cached_tokens"] = 20
+    entries[1]["engine_load_features"].pop("reload_accounting")
+    (tmp_path / "t.jsonl").write_text("\n".join(json.dumps(r) for r in entries))
+    with pytest.raises(ValueError, match="reload accounting"):
+        read_trial(inputs, obs_cfg, tmp_path)
 
 
 def test_offload_tier_observer_resolves_64bit_int_event_hashes_to_full_32byte_memcache_keys():

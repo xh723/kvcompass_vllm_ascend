@@ -2,15 +2,32 @@
 
 import math
 
-from .index import reload_cost_ms
+from .index import DRAM, SSD, reload_cost_ms
 from .load_model import service_ms
 
 
-def cache_saving_ms(cfg, tier: int, reused: float, ref_beta: float) -> float:
-    """Net prefill-vs-reload cache saving evaluated at a symmetric reference beta."""
-    if reused <= 0:
-        return 0.0
-    return ref_beta * reused - reload_cost_ms(cfg, tier, reused)
+def _quoted_reload(cfg, decision, rank, reused):
+    quotes = decision.get("tier_quotes")
+    if quotes is None:  # Historical journal or single-tier policy.
+        return reload_cost_ms(cfg, decision["tiers"][rank], reused)
+    if len(quotes) != cfg.workers:
+        raise ValueError("tier quote shape differs from workers")
+    quote = quotes[rank]
+    counts = [quote[k] for k in ("hbm", "dram", "ssd")]
+    d, s = quote["expected_dram"], quote["expected_ssd"]
+    cost = reload_cost_ms(cfg, DRAM, d) + reload_cost_ms(cfg, SSD, s)
+    if (
+        any(type(n) is not int or n < 0 for n in counts)
+        or sum(counts) != decision["matches"][rank]
+        or not math.isclose(quote["expected_tokens"], reused, abs_tol=1e-8)
+        or not (0 <= d <= counts[1] and 0 <= s <= counts[2])
+        or not -1e-8 <= reused - d - s <= counts[0] + 1e-8
+        or not math.isclose(quote["reload_ms"], cost, abs_tol=1e-8)
+        or not math.isfinite(cost)
+        or cost < 0
+    ):
+        raise ValueError("invalid tier quote")
+    return cost
 
 
 def native_gain_evidence(cfg, decision, native_view, prompt_tokens):
@@ -37,11 +54,11 @@ def native_gain_evidence(cfg, decision, native_view, prompt_tokens):
             raise ValueError("invalid reuse or queue estimate")
         reused = match * belief
         prefill = cfg.beta_ms_per_token[rank] * (prompt_tokens - reused)
-        reload_ms = reload_cost_ms(cfg, decision["tiers"][rank], reused)
+        reload_ms = _quoted_reload(cfg, decision, rank, reused)
         effective.append(reused)
         residual.append(prefill)
         estimates.append(cfg.network_ms[rank] + queue + service_ms(cfg, rank) + prefill + reload_ms)
-        cache_savings.append(cache_saving_ms(cfg, decision["tiers"][rank], reused, ref_beta))
+        cache_savings.append(ref_beta * reused - reload_ms)
     if any(not math.isfinite(value) for value in (*estimates, *cache_savings)):
         raise ValueError("unpriced latency estimate is not finite")
     gain_tokens = effective[candidate] - effective[native]
@@ -51,7 +68,7 @@ def native_gain_evidence(cfg, decision, native_view, prompt_tokens):
         gate = "native_already_best"
     elif effective[candidate] <= 0 or cache_saving_gain_ms <= 0:
         gate = "no_native_cache_advantage"
-    elif net_ms <= 0:
+    elif net_ms <= (cfg.affinity_min_net_saving_ms or 0):
         gate = "no_native_latency_advantage"
     else:
         gate = None
@@ -64,6 +81,7 @@ def native_gain_evidence(cfg, decision, native_view, prompt_tokens):
         estimated_prefill_saving_ms=residual[native] - residual[candidate],
         estimated_extra_queue_ms=decision["queue_ms"][candidate] - decision["queue_ms"][native],
         estimated_net_saving_ms=net_ms,
+        min_net_saving_ms=cfg.affinity_min_net_saving_ms or 0.0,
         unpriced_estimates_ms=estimates,
         capacity_price_used_for_admission=False,
     )

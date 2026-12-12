@@ -23,7 +23,7 @@ from .active import (
     validate_options,
 )
 from .events import Discovery, EventSubscriber
-from .index import DRAM, HBM, NONE, SSD, make_index, reload_cost_ms
+from .index import DRAM, HBM, NONE, SSD, make_index
 from .inflight_coalesce import (
     DEFAULT_COMPLETED_GRACE_S,
     DEFAULT_MAX_SKEW,
@@ -386,6 +386,9 @@ class InProcessRuntime:
                     gate, admission = affinity_admission(
                         self.policy, decision, native_view, len(request.prompt_token_ids)
                     )
+                    if admission is not None:
+                        # Preserve the original guard result even when a later stage supersedes it.
+                        admission["gate"] = gate
                     if self.prefix_learning and not any(decision.matches):
                         learning = self.prefix_learning.recommend(
                             prefix_sketch, native_view, time.monotonic()
@@ -398,29 +401,27 @@ class InProcessRuntime:
                             len(set(decision.matches)) == 1
                             and len(set(decision.tiers)) == 1
                             and decision.tiers[0] in (NONE, DRAM, SSD)
+                            and (not decision.tier_quotes or len(set(decision.tier_quotes)) == 1)
                         )
                         if no_rank_cache_diff and (
-                            gate in (None, "no_native_cache_advantage", "no_cache_advantage", "native_already_best")
+                            gate
+                            in (
+                                None,
+                                "no_native_cache_advantage",
+                                "no_cache_advantage",
+                                "native_already_best",
+                            )
                         ):
                             now = time.monotonic()
                             unhealthy = {
                                 r for r in range(self.cfg.workers) if now < self.policy.unhealthy_until[r]
                             }
-                            native_rank = (
-                                native_view.get("rank")
-                                if isinstance(native_view, dict)
-                                else None
-                            )
+                            native_rank = native_view.get("rank") if isinstance(native_view, dict) else None
                             avoided_cost_fn = None
                             if type(native_rank) is int and 0 <= native_rank < self.cfg.workers:
-                                native_tier = decision.tiers[native_rank]
-                                native_match = decision.matches[native_rank]
-                                native_beta = self.cfg.beta_ms_per_token[native_rank]
 
                                 def avoided_cost_fn(depth):
-                                    cached_part = min(depth, native_match)
-                                    cold_part = max(0, depth - cached_part)
-                                    return reload_cost_ms(self.cfg, native_tier, cached_part) + native_beta * cold_part
+                                    return decision.avoided_prefix_ms(self.cfg, native_rank, depth)
 
                             coalesce = self.inflight_coalescer.recommend(
                                 coalesce_checkpoints,
@@ -432,6 +433,9 @@ class InProcessRuntime:
                             )
                             if coalesce["reason"] == "eligible":
                                 coalesce_override, gate = coalesce["candidate_rank"], None
+                            elif coalesce["reason"] == "already_colocated" and gate is None:
+                                # With admission off, a score tie could otherwise split this family.
+                                gate = "coalesce_already_colocated"
         elapsed = measured_us(start)
         override = None
         if self.mode == "active" and gate is None:
@@ -510,12 +514,31 @@ class InProcessRuntime:
         record.update(dispatch_rank=rank, native_selector_us=native_us)
         decision = record["decision"]
         routing_mode = "active" if record["override_rank"] is not None else "native"
+        preview = record["load_snapshot"]["native_lb"]
+        changed = rank != preview["rank"] if preview else None
+        coalesce = record["inflight_coalesce"]
+        applied = False
         if self.mode == "active":
             self.counters["active_selected" if routing_mode == "active" else "native_fallback"] += 1
+            if preview:
+                self.counters["native_preview_available"] += 1
+                if routing_mode == "active":
+                    self.counters["active_changed_native_rank" if changed else "active_same_native_rank"] += 1
+                elif changed:
+                    self.counters["native_preview_mismatch"] += 1
+            elif routing_mode == "active":
+                self.counters["active_without_native_preview"] += 1
+            if record["admission"] is not None:
+                self.counters["admission_" + (record["admission"]["gate"] or "accepted")] += 1
+            if coalesce and coalesce["reason"] == "eligible":
+                self.counters["inflight_coalesce_eligible"] += 1
+                applied = changed is True and record["override_rank"] == rank == coalesce["candidate_rank"]
+                self.counters["inflight_coalesced" if applied else "inflight_coalesce_not_applied"] += 1
             if record["fallback_reason"]:
                 self.counters["fallback_" + record["fallback_reason"]] += 1
             if record["override_rank"] is not None and rank != record["override_rank"]:
                 self.error("dispatch", RuntimeError("active rank differs from native registered engine"))
+        record["coalesce_applied"] = applied
         if decision is not None:
             self.counters["recommendations"] += 1
         elif record["bypass"]:
@@ -536,6 +559,8 @@ class InProcessRuntime:
             prefix_sketch=record["prefix_sketch"],
             prefix_learning=record["prefix_learning"],
             inflight_coalesce=record["inflight_coalesce"],
+            coalesce_applied=applied,
+            changed_native_rank=changed,
             request_rank_restored=request.data_parallel_rank == record["explicit_rank"],
             dispatch_rank=rank,
             recommended_rank=decision.rank if decision else None,
@@ -559,8 +584,6 @@ class InProcessRuntime:
             self.inflight_coalescer.on_dispatch(
                 request.request_id, rank, record["coalesce_checkpoints"], time.monotonic()
             )
-            if record["inflight_coalesce"] and record["inflight_coalesce"].get("reason") == "eligible":
-                self.counters["inflight_coalesced"] += 1
         if self.mode == "active" and record["text_eligible"]:
             # Fallbacks use cold work when no safe decision exists; explicit text also counts.
             estimate = self.phases.reserve(
@@ -650,10 +673,9 @@ class InProcessRuntime:
                     ):
                         self.counters["dram_tier_drift"] += 1
                 elif (
-                    (self.cfg.engine_state_offload_tiers or self.cfg.engine_state_ssd)
-                    and actual_decision.tiers[rank] in (DRAM, SSD)
-                ):
-                    # Routing explicitly priced an external DRAM/SSD reload; verify against total realized reuse.
+                    self.cfg.engine_state_offload_tiers or self.cfg.engine_state_ssd
+                ) and actual_decision.tiers[rank] in (DRAM, SSD):
+                    # External claims use total coverage, with a separate local-prefix check below.
                     actual_cached = record["actual_cached_tokens"]
                 elif (
                     actual_cached is None
@@ -663,7 +685,24 @@ class InProcessRuntime:
                     and not self.cfg.engine_state_ssd
                 ):
                     actual_cached = record["actual_cached_tokens"]
-                self.policy.finish(rid, actual_decision, actual_cached)
+                local = record["actual_local_cached_tokens"]
+                total, external = record["actual_cached_tokens"], record["actual_external_cached_tokens"]
+                if (
+                    total is not None
+                    and total > record["prompt_tokens"]
+                    or local is not None
+                    and local > record["prompt_tokens"]
+                    or None not in (local, external, total)
+                    and local + external != total
+                ):
+                    # Keep the original counters in the journal for diagnosis.
+                    self.counters["inconsistent_cached_feedback"] += 1
+                    local = actual_cached = None
+                if record["coalesce_applied"]:
+                    depth = record["inflight_coalesce"]["matched_depth"]
+                    result = "unknown" if local is None else "met" if local >= depth else "shortfall"
+                    self.counters["inflight_coalesced_local_" + result] += 1
+                self.policy.finish(rid, actual_decision, actual_cached, actual_local=local)
             self.emit(
                 "finish",
                 request_id=rid,
@@ -791,6 +830,16 @@ class InProcessRuntime:
                 "mode": admission_mode(self.cfg),
                 "enabled": self.cfg.affinity_admission_enabled,
                 "max_inflight_skew": self.cfg.affinity_max_inflight_skew,
+                **(
+                    {"kv_pressure_threshold": self.cfg.affinity_kv_pressure_threshold}
+                    if self.cfg.affinity_native_pressure_guard
+                    else {}
+                ),
+                **(
+                    {"min_net_saving_ms": self.cfg.affinity_min_net_saving_ms}
+                    if self.cfg.affinity_min_net_saving_ms is not None
+                    else {}
+                ),
             },
             "metrics_upstream": self.cfg.upstream,
             "engine_progress": self.policy.engine_progress_status(),

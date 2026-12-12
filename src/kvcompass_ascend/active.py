@@ -3,9 +3,8 @@
 import math
 import time
 
-from .index import reload_cost_ms
 from .load_model import in_scope, service_ms, v2_scope_reason
-from .native_gain import cache_saving_ms, native_gain_evidence
+from .native_gain import native_gain_evidence
 
 DEFAULT_MAX_QUERY_CUTS = 512
 
@@ -75,25 +74,32 @@ def affinity_admission(policy, decision, native_view=None, prompt_tokens=None):
             return "native_pressure_unavailable", detail
         native_rank = native_view["rank"]
         ref_beta = cfg.beta_ms_per_token[native_rank]
-        candidate_saving = cache_saving_ms(cfg, decision.tiers[rank], effective[rank], ref_beta)
-        native_saving = cache_saving_ms(cfg, decision.tiers[native_rank], effective[native_rank], ref_beta)
+        candidate_saving = ref_beta * effective[rank] - decision.reload_ms(cfg, rank)
+        native_saving = ref_beta * effective[native_rank] - decision.reload_ms(cfg, native_rank)
         detail["gain_over_native_tokens"] = effective[rank] - effective[native_rank]
         detail["cache_saving_gain_over_native_ms"] = candidate_saving - native_saving
+        detail["kv_pressure_threshold"] = cfg.affinity_kv_pressure_threshold
+        if cfg.affinity_min_net_saving_ms is not None:
+            try:
+                evidence = native_gain_evidence(cfg, decision.to_dict(), native_view, prompt_tokens)
+            except (ValueError, TypeError, KeyError):
+                return "native_gain_unavailable", detail
+            detail.update(evidence)
+            if evidence["gate"]:
+                return evidence["gate"], detail
         if rank == native_rank:
             return "native_already_best", detail
         if effective[rank] <= 0 or candidate_saving <= native_saving:
             return "no_native_cache_advantage", detail
         if (
             native_view["waiting"][rank] > 0
-            and native_view["kv_usage"][rank] > 0.5
+            and native_view["kv_usage"][rank] > cfg.affinity_kv_pressure_threshold
             and native_view["scores"][rank] > native_view["scores"][native_rank]
         ):
             return "kv_pressure", detail
         return None, detail
     ref_beta = min(cfg.beta_ms_per_token)
-    savings = [
-        cache_saving_ms(cfg, tier, eff, ref_beta) for tier, eff in zip(decision.tiers, effective)
-    ]
+    savings = [ref_beta * eff - decision.reload_ms(cfg, r) for r, eff in enumerate(effective)]
     detail["cache_saving_ms"] = savings
     if effective[rank] <= 0 or savings[rank] <= min(savings):
         return "no_cache_advantage", detail
@@ -118,7 +124,7 @@ class PhaseReservations:
         cfg = self.policy.cfg
         work = cfg.beta_ms_per_token[rank] * max(0, prompt_tokens - reused)
         if decision is not None:
-            work += reload_cost_ms(cfg, decision.tiers[rank], reused)
+            work += decision.reload_ms(cfg, rank)
         prefill = work + service_ms(cfg, rank)
         # One decode occupancy unit, not max_tokens times an uncalibrated coefficient.
         decode = 0.0 if cfg.load_model == "calibrated_phase" else max(1.0, cfg.running_ms_per_request)

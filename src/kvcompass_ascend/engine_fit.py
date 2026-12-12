@@ -5,10 +5,14 @@ import math
 from collections import Counter, defaultdict
 
 from .config import strict_json
-from .engine_load import scope_reason
+from .engine_load import RELOAD_ACCOUNTING, external_reload_ms, scope_reason
 from .engine_state import contract_digest
-from .index import DRAM, SSD, reload_cost_ms
 from .journal_fit import error_summary, fit_rank
+
+
+def _validate_accounting(cfg, features):
+    if (cfg.cpu_enabled or cfg.ssd_enabled) and features.get("reload_accounting") != RELOAD_ACCOUNTING:
+        raise ValueError("cost source reload accounting differs; collect new observe epochs")
 
 
 def read_trial(entry, cfg, base):
@@ -83,14 +87,16 @@ def read_trial(entry, cfg, base):
         reload_ms = 0.0
         if cfg.cpu_enabled or cfg.ssd_enabled:
             external = finish.get("actual_external_cached_tokens")
-            if type(external) is not int or not 0 <= external <= cached:
+            local = finish.get("actual_local_cached_tokens")
+            if (
+                type(external) is not int
+                or type(local) is not int
+                or external < 0
+                or local < 0
+                or local + external != cached
+            ):
                 raise ValueError("external-tier cost source lacks real external cache feedback")
-            if external:
-                tier = DRAM if cfg.cpu_enabled and not cfg.ssd_enabled else SSD
-                if cfg.cpu_enabled and cfg.ssd_enabled:
-                    tiers = (dispatch.get("decision") or {}).get("tiers")
-                    tier = SSD if (isinstance(tiers, list) and len(tiers) > rank and tiers[rank] == SSD) else DRAM
-                reload_ms = reload_cost_ms(cfg, tier, external)
+            reload_ms = external_reload_ms(cfg, external)
         if not dispatch["monotonic_ns"] <= first["monotonic_ns"] <= finish["monotonic_ns"]:
             raise ValueError("invalid cost source clock")
         if dispatch["request_id"] in preempted:
@@ -100,6 +106,7 @@ def read_trial(entry, cfg, base):
         if dispatch.get("bypass") or not features or not features.get("available"):
             excluded["unavailable_or_bypass"] += 1
             continue
+        _validate_accounting(cfg, features)
         if any(row["unknown_inflight"] for row in features["per_rank"]):
             excluded["unknown_inflight"] += 1
             continue
@@ -142,6 +149,10 @@ def fit(train, validation, cfg, *, min_train=24, min_validation=12):
     epochs = [tuple(item["epoch"]) for item in (*train, *validation)]
     if len(set(epochs)) != len(epochs):
         raise ValueError("fit/validation epochs overlap or repeat")
+    # Also guard callers supplying pre-parsed samples directly.
+    for trial in (*train, *validation):
+        for row in trial["samples"]:
+            _validate_accounting(cfg, row["features"])
     samples = [row for trial in train for row in trial["samples"]]
     if not samples:
         raise ValueError("no usable completed-progress observations")
@@ -151,6 +162,7 @@ def fit(train, validation, cfg, *, min_train=24, min_validation=12):
     output_tokens = next(iter(output_lengths))
     model = dict(
         schema="engine-load-v1",
+        reload_accounting=RELOAD_ACCOUNTING,
         namespace=cfg.namespace,
         served_model=cfg.served_model,
         workers=cfg.workers,
@@ -197,7 +209,9 @@ def fit(train, validation, cfg, *, min_train=24, min_validation=12):
         for row in val_samples:
             if row["rank"] != rank:
                 continue
-            reason = scope_reason(candidate, row["features"], row["prompt_tokens"], row.get("output_tokens", output_tokens))
+            reason = scope_reason(
+                candidate, row["features"], row["prompt_tokens"], row.get("output_tokens", output_tokens)
+            )
             if reason:
                 excluded[reason] += 1
                 continue

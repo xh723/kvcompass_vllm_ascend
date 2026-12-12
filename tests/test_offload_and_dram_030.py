@@ -459,6 +459,7 @@ def test_engine_progress_and_load_model_work_for_both_dram_and_offload():
         num_in_flight_tokens=0,
         num_preemptions=0,
         status=NS(name="WAITING_FOR_REMOTE_KVS"),
+        prefill_stats=NS(num_local_cached_tokens=40, num_external_cached_tokens=20),
     )
     scheduler.requests = {"r-wait": waiting_req}
     scheduler.running = []
@@ -466,7 +467,8 @@ def test_engine_progress_and_load_model_work_for_both_dram_and_offload():
     assert registry.error is None
     assert registry.progress["available"] is True
     assert registry.progress["requests"][0]["waiting_remote_kv"] is True
-    assert registry.progress["requests"][0]["remote_kv_tokens"] == 60
+    assert registry.progress["requests"][0]["local_kv_tokens"] == 40
+    assert registry.progress["requests"][0]["remote_kv_tokens"] == 20
     assert registry.progress["requests"][0]["remaining_prefill_tokens"] == 40
 
     # 2. Config + build_features + RouterPolicy active engine load for standalone DRAM.
@@ -475,6 +477,7 @@ def test_engine_progress_and_load_model_work_for_both_dram_and_offload():
     dram_digest = contract_digest(dram_contract)
     dram_model = dict(
         schema="engine-load-v1",
+        reload_accounting="external-delta-v1",
         namespace="qwen3.5-9b:weights-v1:tp2:default-kv:text",
         served_model="qwen3.8",
         workers=2,
@@ -508,6 +511,10 @@ def test_engine_progress_and_load_model_work_for_both_dram_and_offload():
     )
     dram_cfg.validate()
     validate_engine_model(dram_cfg)
+    dram_cfg.hbm_load_model = {k: v for k, v in dram_model.items() if k != "reload_accounting"}
+    with pytest.raises(ValueError, match="reload accounting"):
+        validate_engine_model(dram_cfg)
+    dram_cfg.hbm_load_model = dram_model
 
     now = time.monotonic()
     snaps = [
@@ -526,6 +533,7 @@ def test_engine_progress_and_load_model_work_for_both_dram_and_offload():
                     remaining_prefill_tokens=40,
                     running=False,
                     waiting_remote_kv=True,
+                    local_kv_tokens=0,
                     remote_kv_tokens=60,
                 )
             ],
@@ -719,6 +727,7 @@ def test_engine_fit_accounts_for_dram_reload_latency_and_persists_gamma(tmp_path
                 t2 = t1 + 10_000_000
                 features = {
                     "available": True,
+                    "reload_accounting": "external-delta-v1",
                     "total_inflight": 4,
                     "per_rank": [
                         {
@@ -789,3 +798,6 @@ def test_engine_fit_accounts_for_dram_reload_latency_and_persists_gamma(tmp_path
     assert model["service_ms"] == pytest.approx([5.0, 5.0], abs=1e-2)
     assert model["prefill_scale"] == pytest.approx([0.5, 0.5], abs=1e-2)
     assert model["decode_ms_per_request"] == pytest.approx([2.0, 2.0], abs=1e-2)
+    val["samples"][0]["features"].pop("reload_accounting")
+    with pytest.raises(ValueError, match="reload accounting"):
+        fit([train], [val], cfg)

@@ -10,6 +10,7 @@ from test_engine_state import layout
 
 from kvcompass_ascend.engine_fit import fit, read_trial
 from kvcompass_ascend.engine_load import build_features, scope_reason
+from kvcompass_ascend.engine_observer import request_progress
 from kvcompass_ascend.engine_state import contract_digest, layout_contract
 from kvcompass_ascend.events import Discovery
 from kvcompass_ascend.index import ExactIndex
@@ -80,6 +81,74 @@ def test_completed_work_is_counted_once_and_prefill_becomes_decode(cfg):
     features = build_features(cfg, snapshots, entries, [0, 1])
     assert features["per_rank"][0]["prefill_work_ms"] == 0
     assert features["per_rank"][0]["decode_count"] == 0
+
+
+def waiting_request(rid="a"):
+    return NS(
+        request_id=rid,
+        num_prompt_tokens=100,
+        num_computed_tokens=60,
+        num_in_flight_tokens=0,
+        num_preemptions=0,
+        status=NS(name="WAITING_FOR_REMOTE_KVS"),
+        prefill_stats=NS(
+            num_prompt_tokens=100,
+            num_cached_tokens=60,
+            num_local_cached_tokens=40,
+            num_external_cached_tokens=20,
+        ),
+    )
+
+
+def test_load_prices_external_delta_per_transfer_until_acknowledged(cfg):
+    cfg.cpu_enabled = cfg.ssd_enabled = cfg.engine_state_offload = True
+    cfg.gamma_ms_per_token, cfg.gamma_ssd_ms_per_token, cfg.ssd_fixed_overhead_ms = 0.01, 0.1, 4
+    scheduler = NS(
+        requests={r: waiting_request(r) for r in "ab"}, running=[], finished_recving_kv_req_ids=set()
+    )
+
+    def sample():
+        requests = request_progress(scheduler, {})["requests"]
+        features = build_features(cfg, [progress(requests=requests), progress(1)], {}, [2, 0])
+        assert features["available"] and features["external_medium"] == "unknown"
+        assert features["reload_accounting"] == "external-delta-v1"
+        return features["per_rank"][0]
+
+    row = sample()
+    assert row["waiting_remote_kv_tokens"] == 40
+    assert row["waiting_reload_ms"] == 12  # 2 * (4 + 20 * 0.1), excludes both local prefixes
+    assert row["prefill_work_ms"] == 92
+    scheduler.finished_recving_kv_req_ids.add("a")
+    assert sample()["prefill_work_ms"] == 86
+    cfg.gamma_ms_per_token = 0.4  # Higher DRAM estimate wins too.
+    assert sample()["prefill_work_ms"] == 88
+    scheduler.finished_recving_kv_req_ids.add("b")
+    assert sample()["prefill_work_ms"] == 80
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda r: setattr(r, "prefill_stats", None),
+        lambda r: setattr(r, "num_preemptions", 1),
+        lambda r: setattr(r.prefill_stats, "num_local_cached_tokens", 41),
+        lambda r: setattr(r.prefill_stats, "num_external_cached_tokens", True),
+        lambda r: setattr(r.prefill_stats, "num_cached_tokens", 20),
+        lambda r: setattr(r.prefill_stats, "num_prompt_tokens", 99),
+    ],
+)
+def test_invalid_waiting_split_disables_estimate_only(cfg, change):
+    request = waiting_request()
+    change(request)
+    state = request_progress(NS(requests={"a": request}, running=[]), {})
+    assert state["available"] and state["requests"][0]["remote_kv_tokens"] is None
+    features = build_features(cfg, [progress(requests=state["requests"]), progress(1)], {}, [1, 0])
+    assert not features["available"] and features["reason"] == "engine_load_remote_split_unavailable"
+    # A legacy EngineCore that sent the whole cached prefix cannot be used either.
+    state["requests"][0].pop("local_kv_tokens")
+    state["requests"][0]["remote_kv_tokens"] = 60
+    legacy = build_features(cfg, [progress(requests=state["requests"]), progress(1)], {}, [1, 0])
+    assert not legacy["available"]
 
 
 @pytest.mark.parametrize(

@@ -11,6 +11,19 @@ from .index import DRAM, HBM, NONE, SSD, prefix_keys, reload_cost_ms
 from .load_model import decode_penalty, phase_v2_queue, service_ms
 
 
+@dataclass(frozen=True, slots=True)
+class TierQuote:
+    """Non-overlapping coverage of one legal cut. The two external counts are estimates."""
+
+    hbm: int
+    dram: int
+    ssd: int
+    expected_tokens: float
+    expected_dram: float
+    expected_ssd: float
+    reload_ms: float
+
+
 @dataclass
 class Decision:
     rank: int | None
@@ -23,6 +36,28 @@ class Decision:
     effective_belief: list[float]
     timing_us: dict | None = None
     first_token_estimates_ms: list[float] | None = None
+    tier_quotes: list[TierQuote] | None = None
+
+    def reload_ms(self, cfg, rank: int) -> float:
+        if self.tier_quotes is not None:
+            return self.tier_quotes[rank].reload_ms
+        return reload_cost_ms(cfg, self.tiers[rank], self.effective_belief[rank] * self.matches[rank])
+
+    def avoided_prefix_ms(self, cfg, rank: int, depth: int) -> float:
+        """Conservative co-location bound, never charge a local block or a partial SSD setup."""
+        match = self.matches[rank]
+        cost = cfg.beta_ms_per_token[rank] * max(0, depth - match)
+        if not self.tier_quotes:
+            return cost + reload_cost_ms(cfg, self.tiers[rank], min(depth, match))
+        quote = self.tier_quotes[rank]
+        if depth >= match:
+            return cost + quote.reload_ms
+        # The histogram does not encode external block order. Price a partial overlap
+        # at the cheaper rate first. A remaining SSD suffix can still incur its setup.
+        overlap = max(0, depth - quote.hbm)
+        prices = sorted(((cfg.gamma_ms_per_token, quote.dram), (cfg.gamma_ssd_ms_per_token, quote.ssd)))
+        (cheap, count), (expensive, _) = prices
+        return min(quote.reload_ms, cheap * min(count, overlap) + expensive * max(0, overlap - count))
 
     def to_dict(self):
         return asdict(self)
@@ -77,6 +112,7 @@ class RouterPolicy:
         self.profile_enabled = False
         self.trusted_token_ids = False
         self.lookup_timing_us = {}
+        self.lookup_quotes = None
         self.engine_progress = [None] * cfg.workers
         self.phase_entries = {}
         self.engine_feature_snapshot = None
@@ -135,6 +171,7 @@ class RouterPolicy:
 
     def lookup(self, tokens: list[int]) -> tuple[list[int], list[int]]:
         started = time.perf_counter_ns() if self.profile_enabled else 0
+        self.lookup_quotes = None
         matches, tiers = [0] * self.cfg.workers, [NONE] * self.cfg.workers
         if not self.cfg.affinity_enabled:
             return matches, tiers
@@ -142,42 +179,39 @@ class RouterPolicy:
         cuts = self.discovery.query_cuts(len(tokens))
         keys = prefix_keys(tokens, cuts, self.cfg.namespace, trusted_token_ids=self.trusted_token_ids)
         hashed = time.perf_counter_ns() if started else 0
-        net_saving_mode = self.cfg.ssd_enabled or self.cfg.cpu_scope == "shared"
-        best_saving = [0.0] * self.cfg.workers if net_saving_mode else None
-        for cut, key in keys.items():
-            packed = self.discovery.index.lookup(key)
-            shared_dram = (
-                self.cfg.cpu_enabled
-                and self.cfg.cpu_scope == "shared"
-                and self.discovery.has_shared_dram(key)
-            )
-            shared_ssd = (
-                self.cfg.ssd_enabled
-                and self.cfg.ssd_scope == "shared"
-                and self.discovery.has_shared_ssd(key)
-            )
-            for r in range(self.cfg.workers):
-                raw_tier = (packed >> (2 * r)) & 3
-                if not net_saving_mode:
+        cfg = self.cfg
+        if self.discovery.segmented:
+            # A local prefix can eliminate most of a shared read. Evaluate legal
+            # paths before reducing the result to a single compatibility tier.
+            best = [0.0] * cfg.workers
+            quotes = [TierQuote(0, 0, 0, 0.0, 0.0, 0.0, 0.0)] * cfg.workers
+            weights = [
+                tuple(self._effective_belief(r, t, cfg.policy) for t in (HBM, DRAM, SSD))
+                for r in range(cfg.workers)
+            ]
+            for cut, segments in self.discovery.tier_segments(keys).items():
+                for r, (h, d, s) in enumerate(segments):
+                    if not (h or d or s):
+                        continue
+                    bh, bd, bs = weights[r]
+                    expected = h * bh + d * bd + s * bs
+                    reload = reload_cost_ms(cfg, DRAM, d * bd) + reload_cost_ms(cfg, SSD, s * bs)
+                    saving = cfg.beta_ms_per_token[r] * expected - reload
+                    if saving > best[r]:
+                        best[r] = saving
+                        matches[r], tiers[r] = cut, SSD if s else DRAM if d else HBM
+                        quotes[r] = TierQuote(h, d, s, expected, d * bd, s * bs, reload)
+            self.lookup_quotes = quotes
+        else:
+            for cut, key in keys.items():
+                packed = self.discovery.index.lookup(key)
+                for r in range(cfg.workers):
+                    raw_tier = (packed >> (2 * r)) & 3
                     if raw_tier in (HBM, DRAM) and self.discovery.fresh(r):
                         # Each published cut already validates its complete attention chain
                         # and checkpoint endpoint. Sparse Mamba checkpoints need not exist
                         # at all shallower cuts.
                         matches[r], tiers[r] = cut, raw_tier
-                    continue
-                tier = raw_tier if (raw_tier in (HBM, DRAM, SSD) and self.discovery.fresh(r)) else NONE
-                if tier == NONE:
-                    if shared_dram:
-                        tier = DRAM
-                    elif shared_ssd:
-                        tier = SSD
-                elif tier == SSD and shared_dram:
-                    tier = DRAM
-                if tier != NONE:
-                    saving = self.cfg.beta_ms_per_token[r] * cut - reload_cost_ms(self.cfg, tier, cut)
-                    if saving > best_saving[r]:
-                        best_saving[r] = saving
-                        matches[r], tiers[r] = cut, tier
         if started:
             self.lookup_timing_us = {
                 "identity": (hashed - started) / 1000,
@@ -195,6 +229,7 @@ class RouterPolicy:
                 None, zero[:], zero[:], zero[:], zero[:], 0.0, "internal", [1.0] * self.cfg.workers
             )
         q = self.queues()
+        self.lookup_quotes = None
         matches, tiers = (
             self.lookup(tokens) if allow_affinity else ([0] * self.cfg.workers, [NONE] * self.cfg.workers)
         )
@@ -207,6 +242,9 @@ class RouterPolicy:
         if mode == "kvcompass_no_price":
             lam = 0.0
         beliefs = [self._effective_belief(r, tiers[r], mode) for r in range(self.cfg.workers)]
+        quotes = self.lookup_quotes
+        if quotes is not None:
+            beliefs = [quote.expected_tokens / m if m else 1.0 for quote, m in zip(quotes, matches)]
         if not self.metrics_fresh() and mode.startswith("kvcompass"):
             # Stale load estimates are not evidence of an idle holder.
             mode, reason = "least_load", "stale_metrics_fallback"
@@ -217,7 +255,7 @@ class RouterPolicy:
         for r in range(self.cfg.workers):
             effective = beliefs[r] * matches[r]
             residual = self.cfg.beta_ms_per_token[r] * max(0, len(tokens) - effective)
-            reload_ms = reload_cost_ms(self.cfg, tiers[r], effective)
+            reload_ms = quotes[r].reload_ms if quotes else reload_cost_ms(self.cfg, tiers[r], effective)
             forecast = self.cfg.network_ms[r] + q[r] + service_ms(self.cfg, r) + residual + reload_ms
             forecasts.append(forecast)
             score = self.cfg.network_ms[r] + q[r] + service_ms(self.cfg, r) + (1 + lam) * residual + reload_ms
@@ -257,6 +295,7 @@ class RouterPolicy:
             beliefs,
             timing,
             forecasts if self.cfg.load_model == "calibrated_phase" else None,
+            quotes,
         )
         self.engine_forecast = None
         if self.cfg.hbm_load_mode != "off":
@@ -280,7 +319,7 @@ class RouterPolicy:
                 for r in range(self.cfg.workers):
                     reused = beliefs[r] * matches[r]
                     residual = self.cfg.beta_ms_per_token[r] * (len(tokens) - reused)
-                    reload = reload_cost_ms(self.cfg, tiers[r], reused)
+                    reload = decision.reload_ms(self.cfg, r)
                     common = self.cfg.network_ms[r] + proposed_q[r] + model["service_ms"][r] + reload
                     proposed_forecast.append(common + residual)
                     proposed_scores.append(common + (1 + proposed_lam) * residual)
@@ -332,7 +371,7 @@ class RouterPolicy:
             return
         residual = max(0, prompt_len - decision.effective_belief[r] * decision.matches[r])
         cost = self.cfg.beta_ms_per_token[r] * residual + max(1, output_len) * self.cfg.running_ms_per_request
-        cost += reload_cost_ms(self.cfg, decision.tiers[r], decision.effective_belief[r] * decision.matches[r])
+        cost += decision.reload_ms(self.cfg, r)
         self.reservations[request_id] = (r, max(1.0, cost))
         self.idle_since[r] = time.monotonic()
 
@@ -349,7 +388,13 @@ class RouterPolicy:
         return self.belief[rank]
 
     def finish(
-        self, request_id: str, decision: Decision, actual_cached: int | None, failed: bool = False
+        self,
+        request_id: str,
+        decision: Decision,
+        actual_cached: int | None,
+        failed: bool = False,
+        *,
+        actual_local: int | None = None,
     ) -> None:
         self.reservations.pop(request_id, None)
         rank = decision.rank
@@ -360,6 +405,25 @@ class RouterPolicy:
             self.unhealthy_until[rank] = time.monotonic() + self.cfg.metrics_ttl_s
         claimed = decision.matches[rank]
         tier = decision.tiers[rank]
+        if decision.tier_quotes and not failed and claimed:
+            quote = decision.tier_quotes[rank]
+            external = quote.dram + quote.ssd
+            if external:
+                # Feedback reveals local vs external coverage, not DRAM vs SSD bytes.
+                # Score the external claim only beyond H. A promotion into HBM still
+                # satisfies it. Never credit a demoted local prefix as an HBM hit.
+                alpha = self.cfg.belief_alpha
+                if quote.hbm and actual_local is not None:
+                    ratio = min(1.0, max(0, actual_local) / quote.hbm)
+                    self.belief[rank] += alpha * (ratio - self.belief[rank])
+                if actual_cached is not None:
+                    ratio = min(1.0, max(0, actual_cached - quote.hbm) / external)
+                    for kind, count in ((DRAM, quote.dram), (SSD, quote.ssd)):
+                        if count and self._is_shared_tier(kind):
+                            self.shared_belief[kind] += alpha * (ratio - self.shared_belief[kind])
+                    if not quote.hbm and not self._is_shared_tier(tier):
+                        self.belief[rank] += alpha * (ratio - self.belief[rank])
+                return
         if actual_cached is not None and claimed > 0 and not failed:
             ratio = min(1.0, max(0.0, actual_cached / claimed))
             alpha = self.cfg.belief_alpha

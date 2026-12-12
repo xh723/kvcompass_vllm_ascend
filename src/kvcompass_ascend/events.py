@@ -43,6 +43,47 @@ class Node:
     ssd_chain: bool = False
 
 
+@dataclass
+class _TierPath:
+    local: int = 0
+    through: dict[int, int] = field(default_factory=dict)
+    ssd_tokens: int = 0
+    ssd_runs: list[tuple[int, int]] = field(default_factory=list)
+
+    def extend(self, cut, blocks, full, group_count):
+        """Only full groups require continuity. Sparse states apply at this cut alone."""
+        terminal_size = cut - self.local
+        ssd_start = cut
+        for group in full:
+            block = blocks.get(group)
+            if not block:
+                continue
+            tier, size = block
+            if cut - size != self.through.get(group, self.local):
+                continue
+            self.through[group] = cut
+            terminal_size = min(terminal_size, size)
+            if tier == SSD:
+                ssd_start = min(ssd_start, cut - size)
+        if ssd_start < cut:
+            # Unequal full-group block sizes may overlap. Union SSD ranges
+            # once in endpoint order, without allocating a bit per token.
+            while self.ssd_runs and self.ssd_runs[-1][1] >= ssd_start:
+                start, end = self.ssd_runs.pop()
+                self.ssd_tokens -= end - start
+                ssd_start = min(start, ssd_start)
+            self.ssd_runs.append((ssd_start, cut))
+            self.ssd_tokens += cut - ssd_start
+        if len(blocks) != group_count or any(self.through.get(g) != cut for g in full):
+            return (0, 0, 0)
+        ssd = self.ssd_tokens
+        if ssd_start == cut and group_count > len(full) and any(tier == SSD for tier, _ in blocks.values()):
+            # A sparse checkpoint descriptor can encode a whole prefix.
+            # Charge only the terminal block, and only at this endpoint.
+            ssd += terminal_size
+        return (self.local, cut - self.local - ssd, ssd)
+
+
 class RankEvidence:
     def __init__(self):
         self.nodes: dict[tuple[int, str], Node] = {}
@@ -55,6 +96,10 @@ class RankEvidence:
         self.published: dict[int, int] = {}
         self.dram_published: set[int] = set()
         self.ssd_published: set[int] = set()
+        # Direct external blocks, including suffixes with no external ancestor.
+        # Keep these with the rank so replacing a snapshot drops all old edges.
+        self.external_blocks: dict[int, dict[tuple[int, str], tuple[int, int, int]]] = {}
+        self.external_depths: Counter[int] = Counter()
         self.key_depths: dict[int, int] = {}
         self.last_sync = 0.0
         self.reset_at = time.monotonic()
@@ -85,6 +130,7 @@ class Discovery:
         self.invalidations = [Counter() for _ in range(cfg.workers)]
         self.last_invalidations = [None] * cfg.workers
         self.event_hash_observations = [defaultdict(Counter) for _ in range(cfg.workers)]
+        self.segmented = cfg.ssd_enabled or cfg.cpu_scope == "shared" or cfg.engine_state_offload
 
     def clear_rank(self, rank: int, reason: str = "clear") -> None:
         state = self.ranks[rank]
@@ -129,9 +175,121 @@ class Discovery:
         if self.depth_holders[depth] <= 0:
             del self.depth_holders[depth]
 
+    def _verifier(self):
+        contract = self.cfg.engine_contract or next(
+            (state.contract for state in self.ranks if getattr(state, "contract", None)), {}
+        )
+        geometry = contract.get("geometry", {})
+        groups = geometry.get("eagle_full_groups")
+        if not groups:
+            return ()
+        return tuple(
+            (g["group_idx"], min(geometry["hit_alignment_tokens"], g["block_size"]))
+            for g in contract["groups"]
+            if g["group_idx"] in groups
+        )
+
     def query_cuts(self, prompt_len: int) -> list[int]:
         cuts = self.cfg.cuts if self.cfg.cut_mode == "fixed" else self.depth_holders
+        if self.segmented:
+            # The intermediate boundaries are needed for continuity, even
+            # where no Mamba checkpoint or configured candidate exists.
+            limit = prompt_len
+            if self.cfg.cut_mode == "fixed":
+                last = max((c for c in self.cfg.cuts if c < prompt_len), default=0)
+                if not last:
+                    return []
+                limit = last + 1
+            depths = set(self.depth_holders)
+            for state in self.ranks:
+                depths.update(state.external_depths)
+            candidates = {c for c in depths if c < limit}
+            # The verifier needs the next full-attention hash, even when the
+            # successor itself has no matching sparse checkpoint.
+            for margin in {m for _, m in self._verifier()}:
+                candidates.update(c + margin for c in depths if c < limit and c + margin < prompt_len)
+            return sorted(candidates)
         return sorted(c for c in cuts if c < prompt_len)
+
+    def _record_external(self, state, ident, node, key, depth):
+        blocks = state.external_blocks.get(key)
+        cpu = "CPU" in node.media
+        ssd = "SSD" in node.media
+        if cpu or ssd:
+            if blocks is None:
+                blocks = state.external_blocks[key] = {}
+                state.external_depths[depth] += 1
+            shared = NONE
+            if cpu and self.cfg.cpu_scope == "shared":
+                shared = DRAM
+            elif ssd and self.cfg.ssd_scope == "shared":
+                shared = SSD
+            blocks[ident] = (len(node.tokens), DRAM if cpu else SSD, shared)
+        elif blocks is not None:
+            blocks.pop(ident, None)
+            if not blocks:
+                del state.external_blocks[key]
+                state.external_depths[depth] -= 1
+                if not state.external_depths[depth]:
+                    del state.external_depths[depth]
+
+    def tier_segments(self, keys: dict[int, int]) -> dict[int, list[tuple[int, int, int]]]:
+        """Resolve each candidate to (HBM, DRAM, SSD) token counts per rank.
+
+        AscendStore receives one complete local prefix length, then queries
+        only the store. A local-only block beyond that length cannot fill a
+        gap. Scan the ordered prefix_keys once, never walk ancestor chains.
+        """
+        if not keys or not getattr(self.index, "healthy", True):
+            return {}
+        fresh = [r for r in range(self.cfg.workers) if self.fresh(r)]
+        groups = self.cfg.group_modes
+        full = [g for g, mode in groups.items() if mode == "full"]
+        fixed = set(self.cfg.cuts) if self.cfg.cut_mode == "fixed" else None
+        paths = [_TierPath() for _ in self.ranks]
+        verifier = self._verifier()
+        result = {}
+        for cut, key in keys.items():
+            packed = self.index.lookup(key)
+            shared = {}
+            private = {}
+            for r in fresh:
+                blocks = self.ranks[r].external_blocks.get(key)
+                if blocks:
+                    for (group, _), (size, tier, common) in blocks.items():
+                        if common:
+                            shared[group] = min(shared.get(group, (SSD, size)), (common, size))
+                        if tier != common:
+                            local = private.setdefault(r, {})
+                            local[group] = min(local.get(group, (SSD, size)), (tier, size))
+            row = [(0, 0, 0)] * self.cfg.workers
+            for r in fresh:
+                # Never start a shared suffix on a native-index false hit.
+                state = self.ranks[r]
+                if (
+                    ((packed >> (2 * r)) & 3) == HBM
+                    and state.published.get(key) == HBM
+                    and (
+                        not verifier
+                        or all(
+                            HBM in state.evidence.get((g, keys.get(cut + margin)), {}).values()
+                            for g, margin in verifier
+                        )
+                    )
+                ):
+                    paths[r] = _TierPath(local=cut)
+                    row[r] = (cut, 0, 0)
+                # A rejected local hit can still have a valid independent external copy.
+                elif shared or r in private:
+                    blocks = shared
+                    if r in private:
+                        blocks = shared.copy()
+                        for g, block in private[r].items():
+                            blocks[g] = min(blocks.get(g, block), block)
+                    row[r] = paths[r].extend(cut, blocks, full, len(groups))
+            if fixed is None or cut in fixed:
+                result[cut] = row
+        return result
 
     def fresh(self, rank: int) -> bool:
         state = self.ranks[rank]
@@ -198,11 +356,7 @@ class Discovery:
         # The publisher can merge connector events into this batch. Their group metadata
         # need not follow the local HBM schema.
         medium = event.get("medium")
-        if (
-            not self._medium_enabled(medium)
-            or event.get("locality") == "REMOTE"
-            or event.get("ownership")
-        ):
+        if not self._medium_enabled(medium) or event.get("locality") == "REMOTE" or event.get("ownership"):
             self.counters["unsupported_medium"] += 1
             return
         group = event.get("group_idx")
@@ -330,6 +484,12 @@ class Discovery:
                 state.unresolved_after_compaction.discard(name)
                 content_added = True
             digest, depth = state.content[name]
+            key = None
+            if self.segmented:
+                # A GPU resident may gain/lose its external copy without
+                # changing effective_tier. Track this before the change gate.
+                key = digest_key(digest)
+                self._record_external(state, ident, node, key, depth)
             tier = (
                 HBM
                 if "GPU" in node.media
@@ -349,6 +509,13 @@ class Discovery:
                 if tier:
                     if ancestor is None or not ancestor.effective_tier:
                         tier = NONE
+                    elif self.segmented and ancestor.effective_tier != HBM and tier == HBM:
+                        if "CPU" in node.media:
+                            tier = max(DRAM, ancestor.effective_tier)
+                        elif "SSD" in node.media:
+                            tier = SSD
+                        else:
+                            tier = NONE
                     else:
                         tier = max(tier, ancestor.effective_tier)
                 if dram_chain:
@@ -356,16 +523,15 @@ class Discovery:
                 if ssd_chain:
                     ssd_chain = bool(ancestor is not None and ancestor.ssd_chain)
             changed = (
-                node.effective_tier != tier
-                or node.dram_chain != dram_chain
-                or node.ssd_chain != ssd_chain
+                node.effective_tier != tier or node.dram_chain != dram_chain or node.ssd_chain != ssd_chain
             )
             if changed:
                 node.effective_tier = tier
                 node.dram_chain = dram_chain
                 node.ssd_chain = ssd_chain
-                if self.cfg.cut_mode == "observed" or depth in self.cfg.cuts:
-                    key = digest_key(digest)
+                if self.segmented or self.cfg.cut_mode == "observed" or depth in self.cfg.cuts:
+                    if key is None:
+                        key = digest_key(digest)
                     if tier:
                         state.key_depths[key] = depth
                         state.evidence[(group, key)][name] = tier
@@ -442,6 +608,18 @@ class Discovery:
                 holders.discard(rank)
                 if not holders:
                     del self.shared_ssd_holders[key]
+        if self.segmented and tier == HBM:
+            # A tail-pool boundary may impose stricter local hit alignment
+            # than the individual group block sizes.
+            contract = getattr(state, "contract", None) or self.cfg.engine_contract or {}
+            alignment = contract.get("geometry", {}).get("hit_alignment_tokens", 1)
+            if state.key_depths[key] % alignment:
+                tier = NONE
+        if self.segmented and tier != HBM:
+            # The 2-bit slot can represent a fully local or fully external
+            # prefix. Mixed continuations need tier_segments' joint local
+            # boundary, not independent per-group maxima.
+            tier = DRAM if dram_backed else SSD if ssd_backed else NONE
         if tier:
             state.published[key] = tier
             if not previous:

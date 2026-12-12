@@ -478,6 +478,7 @@ def test_ssd_engine_load_fit_and_config_generators(tmp_path):
                     remaining_prefill_tokens=50,
                     running=False,
                     waiting_remote_kv=True,
+                    local_kv_tokens=0,
                     remote_kv_tokens=50,
                 )
             ],
@@ -519,6 +520,7 @@ def test_ssd_engine_load_fit_and_config_generators(tmp_path):
                 t2 = t1 + 10_000_000
                 features = {
                     "available": True,
+                    "reload_accounting": "external-delta-v1",
                     "total_inflight": 4,
                     "per_rank": [
                         {

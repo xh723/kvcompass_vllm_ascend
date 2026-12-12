@@ -2,12 +2,15 @@
 
 import atexit
 import logging
+import math
 import os
 import threading
-from collections import OrderedDict, defaultdict
+import time
+from collections import Counter, OrderedDict, defaultdict
 from functools import wraps
 
 from .events import hash_id
+from .offload_keys import OffloadKeys
 
 logger = logging.getLogger("vllm.kvcompass_ascend.offload_tier_observer")
 DEFAULT_MEMCACHE_SSD_MEDIA_TYPE = 2
@@ -67,8 +70,9 @@ def classify_memcache_infos(infos, *, ssd_media_type: int = DEFAULT_MEMCACHE_SSD
         gvas = tuple(gvas_attr() if callable(gvas_attr) else gvas_attr)
         has_gva = any(type(gva) is int and gva > 0 for gva in gvas)
         has_ssd = ssd_media_type in types
-        has_non_ssd_type = any(t != ssd_media_type for t in types)
-        if has_gva or has_non_ssd_type:
+        # MemcacheBackend.batch_get_key_info(for_load=True) needs a readable
+        # address. A DRAM tag alone cannot avoid SSD rewarm when all GVAs are zero.
+        if has_gva:
             continue
         if has_ssd:
             saw_ssd_only = True
@@ -90,34 +94,151 @@ class OffloadTierObserver:
         batch_size: int = 1024,
         max_tracked: int = 65536,
         max_miss_polls: int = 4,
+        ttl_s: float = 10.0,
+        max_failures: int = 3,
+        clock=time.monotonic,
         ssd_media_type: int | None = None,
     ):
         self.pool_scheduler = pool_scheduler
         self.store_scheduler = store_scheduler
         self.registry = registry
+        self.keys = OffloadKeys(pool_scheduler, registry.layout)
+        self.clock = clock
+        self.ttl_s = float(ttl_s)
+        self.max_failures = int(max_failures)
+        if not (math.isfinite(self.ttl_s) and self.ttl_s > 0 and self.max_failures > 0):
+            raise ValueError("offload tier TTL and failure threshold must be positive and finite")
+        if not math.isfinite(poll_interval_s):
+            raise ValueError("invalid offload tier poll interval")
         self.poll_interval_s = max(0.02, float(poll_interval_s))
         self.batch_size = max(1, int(batch_size))
-        self.max_tracked = max(1, int(max_tracked))
+        # Reserve room for HBM even when none of its blocks are in this tracker.
+        max_block = max(g["block_size"] for g in registry.layout["groups"])
+        reserved = (registry.layout.get("capacity") or {}).get("num_blocks") or 0
+        limit = min(registry.max_nodes, registry.max_token_ids // max_block) - reserved
+        self.max_tracked = max(1, min(int(max_tracked), limit))
         self.max_miss_polls = max(1, int(max_miss_polls))
         self.ssd_media_type = _resolve_ssd_media_type() if ssd_media_type is None else int(ssd_media_type)
-        self.lock = threading.Lock()
+        # Serialize event publication and lease changes with HBM changes. Never
+        # call the connector or evaluate key-info objects while holding this lock.
+        self.lock = registry.lock
+        self._poll_lock = threading.Lock()
         self.tracked: OrderedDict[tuple[int, str], dict] = OrderedDict()
         self.priority_queue: OrderedDict[tuple[int, str], None] = OrderedDict()
+        self._non_gpu = OrderedDict()
+        self._confirmed = OrderedDict()
+        self._group_sizes = Counter()
+        self._group_confirmed = Counter()
+        self._group_checked = Counter()
+        self._group_results = defaultdict(Counter)
+        self._recent = OrderedDict()
+        self._group_recent = Counter()
+        self._generation = 0
+        self._query_started = None
+        self._query_timed_out = False
+        self._last_success = None
         self._pools: list = []
         self._full_hashes: OrderedDict[tuple[int, str], bytes] = OrderedDict()
         self._max_full_hashes = max(4096, self.max_tracked * 2)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._watchdog: threading.Thread | None = None
         self.poll_errors = 0
+        self.empty_responses = self.timeouts = self.consecutive_failures = 0
+        self.expired = self.capacity_evictions = self.capacity_resets = 0
         self.unresolved_hash_skips = 0
         self.priority_polls = 0
         self.background_polls = 0
         self.polls_completed = 0
         self.last_error: str | None = None
+        registry.offload_tier_observer = self
+
+    def status(self):
+        with self.lock:
+            now = self.clock()
+            age = None if self._last_success is None else now - self._last_success
+            oldest = next(iter(self._confirmed.values()), None)
+            return dict(
+                healthy=age is not None
+                and age < self.ttl_s
+                and self.consecutive_failures < self.max_failures,
+                last_success_age_s=age,
+                oldest_evidence_age_s=None if oldest is None else now - oldest,
+                query_age_s=None if self._query_started is None else now - self._query_started,
+                ttl_s=self.ttl_s,
+                max_failures=self.max_failures,
+                max_tracked=self.max_tracked,
+                tracked=len(self.tracked),
+                confirmed=len(self._confirmed),
+                urgent=len(self.priority_queue),
+                expired=self.expired,
+                capacity_evictions=self.capacity_evictions,
+                capacity_resets=self.capacity_resets,
+                polls_completed=self.polls_completed,
+                priority_polls=self.priority_polls,
+                background_polls=self.background_polls,
+                unresolved_hash_skips=self.unresolved_hash_skips,
+                empty_responses=self.empty_responses,
+                poll_errors=self.poll_errors,
+                timeouts=self.timeouts,
+                consecutive_failures=self.consecutive_failures,
+                last_error=self.last_error,
+                normalized_model_name=self.keys.normalized_name,
+                per_group={
+                    str(g): dict(
+                        tracked=n,
+                        confirmed=self._group_confirmed[g],
+                        checks=self._group_checked[g],
+                        query_results=dict(self._group_results[g]),
+                        shards=self.keys.shards.get(g),
+                        coverage=self._group_recent[g] / n if n else None,
+                    )
+                    for g, n in self._group_sizes.items()
+                },
+            )
 
     def _mark_priority_locked(self, key: tuple[int, str]) -> None:
         self.priority_queue[key] = None
-        self.priority_queue.move_to_end(key)
+
+    def _removed(self, key, events):
+        entry = self.tracked[key]
+        if entry["external_medium"] is not None:
+            events.append(
+                dict(
+                    type="BlockRemoved",
+                    medium=entry["external_medium"],
+                    group_idx=key[0],
+                    block_hashes=[entry["raw_hash"]],
+                )
+            )
+            entry["external_medium"] = None
+            self._confirmed.pop(key)
+            self._group_confirmed[key[0]] -= 1
+
+    def _forget(self, key, events):
+        self._removed(key, events)
+        if self._recent.pop(key, None) is not None:
+            self._group_recent[key[0]] -= 1
+        self._group_sizes[key[0]] -= 1
+        self.tracked.pop(key)
+        self.priority_queue.pop(key, None)
+        self._non_gpu.pop(key, None)
+
+    def reset_for_capacity(self):
+        """Called under registry.lock. The registry issues the two tier clears."""
+        self._generation += 1
+        self.capacity_resets += 1
+        self._last_success = None
+        for key in self._confirmed:
+            self.tracked[key]["external_medium"] = None
+        self._confirmed.clear()
+        self._group_confirmed.clear()
+        self._recent.clear()
+        self._group_recent.clear()
+        # Avoid growing straight back to the same footprint, including ancestors.
+        self.max_tracked = max(1, min(self.max_tracked, len(self.tracked)) // 2)
+        while len(self.tracked) > self.max_tracked:
+            self._forget(next(iter(self.tracked)), [])
 
     def register_full_hash(self, group: int, full_bytes: bytes) -> None:
         """Index a full BlockHash (bytes) by both its raw bytes ID and 64-bit int event ID."""
@@ -151,13 +272,16 @@ class OffloadTierObserver:
 
     def attach_pool(self, pool) -> None:
         """Capture full 32-byte BlockHash keys from vLLM's BlockPool before int truncation."""
-        if pool is None or pool in self._pools:
+        if pool is None:
             return
-        self._pools.append(pool)
-        self._scan_pool_hashes(pool)
+        if pool not in self._pools:
+            self._pools.append(pool)
         hash_map = getattr(pool, "cached_block_hash_to_block", None)
         insert = getattr(hash_map, "insert", None)
-        if hash_map is None or not callable(insert) or getattr(hash_map, "_kvcompass_hash_hooked", False):
+        if hash_map is None or getattr(hash_map, "_kvcompass_hash_hooked", False):
+            return
+        self._scan_pool_hashes(pool)
+        if not callable(insert):
             return
 
         @wraps(insert)
@@ -180,17 +304,27 @@ class OffloadTierObserver:
         return None
 
     def observe_gpu_events(self, events) -> None:
-        """Record GPU block descriptors in O(1) memory; never performs network/store I/O."""
+        """Record bounded GPU block descriptors without network or store I/O."""
         if not events:
             return
         with self.lock:
+            removals = []
             for event in events:
                 kind = event.get("type")
                 if kind == "AllBlocksCleared":
+                    # BlockPool.reset_prefix_cache replaces the hash map but
+                    # preserves its owning pool. Capture the first new insert.
+                    for pool in self._pools:
+                        self.attach_pool(pool)
                     medium = event.get("medium")
-                    if medium in (None, "GPU"):
+                    if medium is None:
+                        self._generation += 1
+                        while self.tracked:
+                            self._forget(next(iter(self.tracked)), removals)
+                    elif medium == "GPU":
                         for key, entry in self.tracked.items():
                             entry["in_gpu"] = False
+                            self._non_gpu[key] = None
                             self._mark_priority_locked(key)
                     continue
                 if event.get("medium") not in (None, "GPU"):
@@ -204,6 +338,7 @@ class OffloadTierObserver:
                         entry = self.tracked.get(key)
                         if entry is not None:
                             entry["in_gpu"] = False
+                            self._non_gpu[key] = None
                             self._mark_priority_locked(key)
                     continue
                 if kind != "BlockStored":
@@ -232,11 +367,13 @@ class OffloadTierObserver:
                         entry["miss_polls"] = 0
                         if entry.get("store_hash") is None and store_hash is not None:
                             entry["store_hash"] = store_hash
-                        self.tracked.move_to_end(key)
+                        self._non_gpu.pop(key, None)
                         if entry.get("external_medium") is None:
                             self._mark_priority_locked(key)
                     else:
+                        self._group_sizes[group] += 1
                         self.tracked[key] = {
+                            "identity": object(),
                             "group": group,
                             "raw_hash": raw,
                             "store_hash": store_hash,
@@ -249,203 +386,246 @@ class OffloadTierObserver:
                         self._mark_priority_locked(key)
                     parent = raw
             while len(self.tracked) > self.max_tracked:
-                # Evict oldest non-external entry first; otherwise drop oldest tracked item.
-                victim = next(
-                    (k for k, v in self.tracked.items() if v["external_medium"] is None and not v["in_gpu"]),
-                    next(iter(self.tracked)),
-                )
-                self.tracked.pop(victim, None)
-                self.priority_queue.pop(victim, None)
+                self._forget(next(iter(self.tracked)), removals)
+                self.capacity_evictions += 1
+            self.registry.ingest(removals)
 
     def _next_batch(self) -> list[tuple[tuple[int, str], dict]]:
-        with self.lock:
-            if not self.tracked:
-                self.priority_queue.clear()
-                return []
-            batch: list[tuple[tuple[int, str], dict]] = []
-            selected: set[tuple[int, str]] = set()
-
-            # 1. Drain urgent queue first (newly HBM-evicted blocks & newly stored unconfirmed blocks).
-            while self.priority_queue and len(batch) < self.batch_size:
-                key, _ = self.priority_queue.popitem(last=False)
-                entry = self.tracked.get(key)
-                if entry is None:
-                    continue
-                self.tracked.move_to_end(key)
-                selected.add(key)
-                batch.append((key, dict(entry)))
+        # Reserve every fourth slot globally, even for batch_size=1. Every
+        # selection rotates the same FIFO. GPU churn cannot reset its cursor.
+        batch = []
+        selected = set()
+        for _ in range(min(self.batch_size, len(self.tracked))):
+            oldest = next(iter(self.tracked))
+            evicted = next(iter(self._non_gpu), None)
+            if (self.priority_polls + self.background_polls) % 4 == 3:
+                key = oldest
+            elif self.priority_queue:
+                key = next(iter(self.priority_queue))
+            else:
+                key = evicted if evicted is not None and evicted not in selected else oldest
+            if key in self.priority_queue:
+                del self.priority_queue[key]
                 self.priority_polls += 1
+            else:
+                self.background_polls += 1
+            if key in self._non_gpu:
+                self._non_gpu.move_to_end(key)
+            self.tracked.move_to_end(key)
+            selected.add(key)
+            batch.append((key, dict(self.tracked[key])))
+        return batch
 
-            # 2. Prioritize non-GPU (HBM-evicted) blocks for fast DRAM<->SSD/eviction reconciliation.
-            if len(batch) < self.batch_size:
-                need = self.batch_size - len(batch)
-                chosen: list[tuple[int, str]] = []
-                for key, entry in self.tracked.items():
-                    if key not in selected and not entry["in_gpu"]:
-                        chosen.append(key)
-                        if len(chosen) >= need:
-                            break
-                for key in chosen:
-                    entry = self.tracked[key]
-                    self.tracked.move_to_end(key)
-                    selected.add(key)
-                    batch.append((key, dict(entry)))
-                    self.background_polls += 1
+    def _expire_locked(self, now, *, all_external=False):
+        events = []
+        while self._recent:
+            key = next(iter(self._recent))
+            if not all_external and now - self._recent[key] < self.ttl_s:
+                break
+            del self._recent[key]
+            self._group_recent[key[0]] -= 1
+        while self._confirmed:
+            key = next(iter(self._confirmed))
+            if not all_external and now - self._confirmed[key] < self.ttl_s:
+                break
+            self._removed(key, events)
+            self.expired += 1
+        if events and not self._confirmed:
+            # A whole-pool expiry should not replay a long hash chain as
+            # thousands of separate propagation passes on the API server.
+            events = [
+                dict(type="AllBlocksCleared", medium=medium)
+                for medium in sorted({event["medium"] for event in events})
+            ]
+        self.registry.ingest(events)
+        return events
 
-            # 3. Use remaining budget for GPU-resident blocks (lowest urgency while still in local HBM).
-            if len(batch) < self.batch_size:
-                need = self.batch_size - len(batch)
-                chosen = []
-                for key, entry in self.tracked.items():
-                    if key not in selected and entry["in_gpu"]:
-                        chosen.append(key)
-                        if len(chosen) >= need:
-                            break
-                for key in chosen:
-                    entry = self.tracked[key]
-                    self.tracked.move_to_end(key)
-                    selected.add(key)
-                    batch.append((key, dict(entry)))
-                    self.background_polls += 1
+    def _failure_locked(self, reason):
+        self.last_error = reason
+        self.consecutive_failures += 1
+        return self._expire_locked(self.clock(), all_external=self.consecutive_failures >= self.max_failures)
 
-            return batch
+    def expire_due(self):
+        with self.lock:
+            now = self.clock()
+            if (
+                self._query_started is not None
+                and not self._query_timed_out
+                and now - self._query_started >= self.ttl_s
+            ):
+                self._query_timed_out = True
+                self.timeouts += 1
+                return self._failure_locked("metadata query exceeded external evidence TTL")
+            return self._expire_locked(now)
+
+    def _watch(self):
+        # One watchdog per engine, never a new thread per timeout. A stuck native
+        # query cannot renew its claims, start overlapping queries or touch HBM.
+        period = min(0.25, max(0.01, self.ttl_s / 4))
+        while not self._stop.wait(period):
+            self.expire_due()
 
     def poll_once(self) -> list[dict]:
-        """Query MemCache metadata (for_load=False, no Rewarm) for one batch and ingest deltas."""
-        if self.registry.error is not None:
-            return []
-        batch = self._next_batch()
-        if not batch:
-            return []
-        by_group: dict[int, list[tuple[tuple[int, str], dict]]] = defaultdict(list)
-        needs_rescan = any(entry.get("store_hash") is None for _, entry in batch)
-        if needs_rescan and self._pools:
+        """Query one batch without rewarming. No connector call occurs under the registry lock."""
+        if not self._poll_lock.acquire(blocking=False):
+            return self.expire_due()
+        try:
+            events = self.expire_due()
+            with self.lock:
+                if self._stop.is_set() or self.registry.error is not None or not self.tracked:
+                    return events
+                batch = self._next_batch()
+                generation = self._generation
+                self._query_started = self.clock()
+                self._query_timed_out = False
+            try:
+                result = self._query(batch)
+            except Exception as exc:
+                with self.lock:
+                    self.poll_errors += 1
+                    if not self._query_timed_out:
+                        events += self._failure_locked(type(exc).__name__ + ": " + str(exc)[:256])
+                if self.poll_errors <= 3 or self.poll_errors % 50 == 0:
+                    logger.warning(
+                        "KVCompass offload tier observer poll failed (%d): %s", self.poll_errors, exc
+                    )
+                return events
+            with self.lock:
+                events += self.expire_due()
+                if self._query_timed_out or generation != self._generation or self._stop.is_set():
+                    return events
+                if result is None:
+                    # Before lazy initialization [] means unavailable, not a miss for every key.
+                    self.empty_responses += 1
+                    return events + self._failure_locked("empty MemCache key-info response")
+                if result:
+                    events += self._publish(result, self._query_started)
+                return events
+        finally:
+            with self.lock:
+                self._query_started = None
+            self._poll_lock.release()
+
+    def _query(self, batch):
+        by_group = defaultdict(list)
+        if any(entry["store_hash"] is None for _, entry in batch):
             for pool in self._pools:
                 self._scan_pool_hashes(pool)
         with self.lock:
             for key, entry in batch:
-                store_hash = entry.get("store_hash")
-                if store_hash is None:
-                    store_hash = self._resolve_store_hash_locked(entry["group"], key[1], entry["raw_hash"])
-                    if store_hash is not None:
-                        entry["store_hash"] = store_hash
-                        live = self.tracked.get(key)
-                        if live is not None:
-                            live["store_hash"] = store_hash
-                if store_hash is None:
-                    self.unresolved_hash_skips += 1
-                    live = self.tracked.get(key)
-                    if live is not None and not live["in_gpu"] and live["external_medium"] is None:
-                        self.tracked.pop(key, None)
-                        self.priority_queue.pop(key, None)
+                live = self.tracked.get(key)
+                if live is None or live["identity"] is not entry["identity"]:
                     continue
-                by_group[entry["group"]].append((key, entry))
+                if live["store_hash"] is None:
+                    self.unresolved_hash_skips += 1
+                    if not live["in_gpu"] and live["external_medium"] is None:
+                        self._forget(key, [])
+                    continue
+                entry["store_hash"] = live["store_hash"]
+                by_group[key[0]].append((key, entry))
 
-        flat_keys: list[str] = []
-        spans: list[tuple[tuple[int, str], dict, int, int]] = []
+        flat_keys = []
+        spans = []
         for group, items in by_group.items():
-            store_hashes = [entry["store_hash"] for _, entry in items]
-            keys_by_block = self.pool_scheduler._generate_store_query_keys(
-                store_hashes, include_layers=False, kv_cache_group_id=group
-            )
-            if len(keys_by_block) != len(items):
-                raise RuntimeError("MemCache query key count mismatch")
+            keys_by_block = self.keys.for_group(group, [entry["store_hash"] for _, entry in items])
             for (key, entry), block_keys in zip(items, keys_by_block):
                 start = len(flat_keys)
                 flat_keys.extend(block_keys)
-                spans.append((key, entry, start, len(flat_keys)))
-
+                spans.append((key, entry["identity"], start, len(flat_keys)))
         if not flat_keys:
             return []
-
         infos = self.store_scheduler.batch_get_key_info(flat_keys, for_load=False)
         if not infos:
-            # Lazy store initialization may return [] before first worker init completes.
-            return []
+            return None
         if len(infos) != len(flat_keys):
             raise RuntimeError(
                 f"MemCache batch_get_key_info length mismatch: expected={len(flat_keys)}, actual={len(infos)}"
             )
+        # Validate all native response objects before publishing any part of this batch.
+        return [
+            (key, identity, classify_memcache_infos(infos[start:end], ssd_media_type=self.ssd_media_type))
+            for key, identity, start, end in spans
+        ]
 
-        events: list[dict] = []
-        with self.lock:
-            for key, snapshot_entry, start, end in spans:
-                live = self.tracked.get(key)
-                if live is None:
-                    continue
-                observed = classify_memcache_infos(infos[start:end], ssd_media_type=self.ssd_media_type)
-                previous = live["external_medium"]
-                if observed == previous:
-                    if observed is None and not live["in_gpu"]:
-                        live["miss_polls"] += 1
-                        if live["miss_polls"] >= self.max_miss_polls:
-                            self.tracked.pop(key, None)
-                            self.priority_queue.pop(key, None)
-                    else:
-                        live["miss_polls"] = 0
-                    continue
-
-                if observed is not None:
-                    events.append(
-                        {
-                            "type": "BlockStored",
-                            "medium": observed,
-                            "group_idx": snapshot_entry["group"],
-                            "block_hashes": [snapshot_entry["raw_hash"]],
-                            "parent_block_hash": snapshot_entry["parent"],
-                            "token_ids": snapshot_entry["tokens"],
-                            "block_size": len(snapshot_entry["tokens"]),
-                        }
-                    )
-                if previous is not None:
-                    events.append(
-                        {
-                            "type": "BlockRemoved",
-                            "medium": previous,
-                            "group_idx": snapshot_entry["group"],
-                            "block_hashes": [snapshot_entry["raw_hash"]],
-                        }
-                    )
-                live["external_medium"] = observed
-                live["miss_polls"] = 0
-                if observed is None and not live["in_gpu"]:
-                    self.tracked.pop(key, None)
-                    self.priority_queue.pop(key, None)
-
+    def _publish(self, result, started):
+        events = []
         self.polls_completed += 1
-        if events:
-            self.registry.ingest(events)
+        self.consecutive_failures = 0
+        self.last_error = None
+        self._last_success = started
+        for key, identity, observed in result:
+            live = self.tracked.get(key)
+            if live is None or live["identity"] is not identity:
+                continue
+            self._group_checked[key[0]] += 1
+            self._group_results[key[0]][observed or "unconfirmed"] += 1
+            if key not in self._recent:
+                self._group_recent[key[0]] += 1
+            self._recent[key] = started
+            self._recent.move_to_end(key)
+            previous = live["external_medium"]
+            if observed is None:
+                self._removed(key, events)
+                if not live["in_gpu"]:
+                    live["miss_polls"] += 1
+                    if previous is not None or live["miss_polls"] >= self.max_miss_polls:
+                        self._forget(key, events)
+                continue
+            live["miss_polls"] = 0
+            if observed != previous:
+                # Store first so propagation never loses the parent on a tier transition.
+                events.append(
+                    dict(
+                        type="BlockStored",
+                        medium=observed,
+                        group_idx=key[0],
+                        block_hashes=[live["raw_hash"]],
+                        parent_block_hash=live["parent"],
+                        token_ids=live["tokens"],
+                        block_size=len(live["tokens"]),
+                    )
+                )
+                self._removed(key, events)
+                live["external_medium"] = observed
+                self._group_confirmed[key[0]] += 1
+            self._confirmed[key] = started
+            self._confirmed.move_to_end(key)
+        self.registry.ingest(events)
         return events
 
     def _run(self) -> None:
         while not self._stop.wait(self.poll_interval_s):
-            try:
-                self.poll_once()
-            except Exception as exc:
-                self.poll_errors += 1
-                self.last_error = type(exc).__name__ + ": " + str(exc)
-                if self.poll_errors <= 3 or self.poll_errors % 50 == 0:
-                    logger.warning("KVCompass offload tier observer poll failed (%d): %s", self.poll_errors, exc)
+            self.poll_once()
 
     def start(self) -> None:
-        if self._thread is not None:
+        if self._thread is not None or self._stop.is_set():
             return
-        self._thread = threading.Thread(
-            target=self._run, name="kvcompass-offload-tiers", daemon=True
-        )
+        self._watchdog = threading.Thread(target=self._watch, name="kvcompass-offload-watch", daemon=True)
+        self._watchdog.start()
+        self._thread = threading.Thread(target=self._run, name="kvcompass-offload-tiers", daemon=True)
         self._thread.start()
         logger.info(
-            "KVCompass offload tiers: started MemCache DRAM/SSD observer (poll=%.2fs, batch=%d, ssd_media_type=%d)",
+            "KVCompass offload tiers: MemCache DRAM/SSD observer "
+            "(poll=%.2fs, batch=%d, ssd_media_type=%d, ttl=%.2fs, max_tracked=%d, shards=%s)",
             self.poll_interval_s,
             self.batch_size,
             self.ssd_media_type,
+            self.ttl_s,
+            self.max_tracked,
+            self.keys.shards,
         )
 
     def close(self) -> None:
         self._stop.set()
+        with self.lock:
+            self._last_success = None
+            self._expire_locked(self.clock(), all_external=True)
         if self._thread is not None:
             self._thread.join(timeout=1.0)
             self._thread = None
+        if self._watchdog is not None:
+            self._watchdog.join(timeout=1.0)
+            self._watchdog = None
 
 
 def install_offload_tier_observer(
@@ -460,6 +640,8 @@ def install_offload_tier_observer(
         registry,
         poll_interval_s=poll_s,
         batch_size=batch,
+        ttl_s=float(os.environ.get("KVCOMPASS_OFFLOAD_TIER_TTL_S", "10")),
+        max_failures=int(os.environ.get("KVCOMPASS_OFFLOAD_TIER_MAX_FAILURES", "3")),
     )
     for pool in pools or ():
         observer.attach_pool(pool)

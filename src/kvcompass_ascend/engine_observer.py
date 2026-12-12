@@ -84,6 +84,28 @@ def observe_offload_admission(scheduler, registry):
     manager.allocate_slots, manager.cache_blocks = allocate_slots, cache_blocks
 
 
+def _remote_split(request, prompt, computed):
+    # 0.30 writes local + external into num_computed_tokens *before* the
+    # receive completes. PrefillStats describes the first admission only.
+    stats = getattr(request, "prefill_stats", None)
+    local = getattr(stats, "num_local_cached_tokens", None)
+    external = getattr(stats, "num_external_cached_tokens", None)
+    if (
+        getattr(request, "num_preemptions", 0) != 0
+        or type(local) is not int
+        or type(external) is not int
+        or local < 0
+        or external <= 0
+        or local + external != computed
+        or computed > prompt
+        or getattr(stats, "num_prompt_tokens", prompt) != prompt
+        or getattr(stats, "num_cached_tokens", computed) != computed
+    ):
+        # The optional load estimate must fail closed, not the cache directory.
+        return None, None
+    return local, external
+
+
 def request_progress(scheduler, retired):
     now = time.monotonic()
     requests = scheduler.requests
@@ -105,8 +127,11 @@ def request_progress(scheduler, retired):
         if any(type(v) is not int or v < 0 for v in (prompt, scheduled, inflight)):
             raise ValueError("invalid native host progress")
         completed = max(0, scheduled - inflight)
-        waiting_remote_kv = getattr(getattr(request, "status", None), "name", None) == "WAITING_FOR_REMOTE_KVS"
-        remote_kv_tokens = min(prompt, completed) if waiting_remote_kv else 0
+        # update_from_output can acknowledge a transfer one sample before
+        # schedule() changes WAITING_FOR_REMOTE_KVS to WAITING.
+        waiting_remote_kv = getattr(
+            getattr(request, "status", None), "name", None
+        ) == "WAITING_FOR_REMOTE_KVS" and rid not in getattr(scheduler, "finished_recving_kv_req_ids", ())
         rows.append(
             dict(
                 request_id=rid,
@@ -117,7 +142,7 @@ def request_progress(scheduler, retired):
                 remaining_prefill_tokens=max(0, prompt - completed),
                 running=rid in running,
                 waiting_remote_kv=waiting_remote_kv,
-                remote_kv_tokens=remote_kv_tokens,
+                remote_kv_tokens=0,
                 preemptions=getattr(request, "num_preemptions", 0),
                 supported_text=not any(
                     getattr(request, name, None)
@@ -125,6 +150,9 @@ def request_progress(scheduler, retired):
                 ),
             )
         )
+        if waiting_remote_kv:
+            local, external = _remote_split(request, prompt, completed)
+            rows[-1].update(local_kv_tokens=local, remote_kv_tokens=external)
     retired["preemptions"] = {row["request_id"]: row["preemptions"] for row in rows}
     return dict(
         available=True,
@@ -133,7 +161,23 @@ def request_progress(scheduler, retired):
         retired_request_ids=list(tombstones),
         preempted_request_ids=[rid for rid, (_, count) in tombstones.items() if count]
         + [row["request_id"] for row in rows if row["preemptions"]],
-        scope="Completed host progress = scheduled minus in-flight; not measured NPU time",
+        scope="Scheduled minus in-flight includes pending external tokens while waiting for KV",
+    )
+
+
+def eagle_full_groups(coordinator, groups):
+    """Use actual Ascend hybrid spec groups, not the requested speculative method."""
+    if getattr(coordinator, "skips_eagle_block_drop", None) is not False:
+        return []
+    full = {g["group_idx"] for g in groups if g["kind"] == "full_attention"}
+    return sorted(
+        {
+            group
+            for spec in getattr(coordinator, "attention_groups", ())
+            if getattr(spec, "use_eagle", False)
+            for group in spec.group_ids
+            if group in full
+        }
     )
 
 
@@ -147,6 +191,9 @@ def install_engine_state(
     dram = layout.get("engine_state_dram", False)
     if offload:
         validate_offload_connector(scheduler, layout)
+        verifier = eagle_full_groups(scheduler.kv_cache_manager.coordinator, layout["groups"])
+        if verifier:
+            layout["cache_geometry"]["eagle_full_groups"] = verifier
     elif dram:
         from .dram_observer import describe_dram_connector, install_dram_observer
 
@@ -161,6 +208,7 @@ def install_engine_state(
         def converter(event):
             # Named fields are stable across map/array wire formats. Keep binary hashes as bytes.
             return {"type": type(event).__struct_config__.tag, **asdict(event)}
+
     registry = EngineRegistry(layout, max_nodes=max_nodes)
     pools = {scheduler.kv_cache_manager.block_pool}
     pools.update(m.block_pool for m in scheduler.kv_cache_manager.coordinator.single_type_managers)

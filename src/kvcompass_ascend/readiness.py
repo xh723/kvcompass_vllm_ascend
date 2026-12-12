@@ -10,7 +10,49 @@ from pathlib import Path
 from .config import Config, strict_json
 
 
-def assess(status, *, expected_mode="active", expected_config=None, max_age_s=3, now=None):
+def _external_evidence(status, cfg, now):
+    """A cold, idle store cannot prove the query path. Audit it separately after traffic."""
+    workers = cfg.workers if cfg else len(status.get("engine_progress") or [])
+    result = []
+    for rank, row in enumerate(status.get("engine_progress") or []):
+        observer = (row.get("registry") or {}).get("offload_tier_observer") or {}
+        age = observer.get("last_success_age_s")
+        received = row.get("received_age_s")
+        ttl = observer.get("ttl_s")
+        valid = all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in (age, received, ttl))
+        elapsed = now - status.get("updated_at", now)
+        fresh = (
+            valid
+            and observer.get("healthy") is True
+            and age + received + max(0, elapsed) < ttl
+            and (not cfg or received + max(0, elapsed) < cfg.event_ttl_s)
+        )
+        result.append(
+            dict(
+                rank=rank,
+                fresh=fresh,
+                confirmed=observer.get("confirmed"),
+                last_error=observer.get("last_error"),
+                last_success_age_s=age,
+                oldest_evidence_age_s=observer.get("oldest_evidence_age_s"),
+                per_group=observer.get("per_group"),
+            )
+        )
+    return dict(
+        ready=bool(workers and len(result) == workers and all(row["fresh"] for row in result)),
+        ranks=result,
+    )
+
+
+def assess(
+    status,
+    *,
+    expected_mode="active",
+    expected_config=None,
+    max_age_s=3,
+    now=None,
+    require_offload_tiers=False,
+):
     now = time.time() if now is None else now
     checks = dict(
         fresh=type(status.get("updated_at")) in (int, float) and 0 <= now - status["updated_at"] <= max_age_s,
@@ -22,6 +64,11 @@ def assess(status, *, expected_mode="active", expected_config=None, max_age_s=3,
     )
     if expected_mode == "active":
         checks["active_enabled"] = status.get("effective_active") is True
+    external = None
+    if status.get("engine_state_offload_tiers") is True:
+        external = _external_evidence(status, expected_config, now)
+    if require_offload_tiers:
+        checks["offload_observers_fresh"] = bool(external and external["ready"])
     if expected_config and expected_config.engine_state_enabled:
         checks["authoritative_state"] = status.get("engine_state_enabled") is True
         checks["offload_scope"] = (
@@ -58,6 +105,7 @@ def assess(status, *, expected_mode="active", expected_config=None, max_age_s=3,
         disabled_reasons=status.get("readiness", {}).get("disabled_reasons", []),
         last_error=status.get("last_error"),
         mode=status.get("mode"),
+        offload_observers=external,
     )
 
 
@@ -67,6 +115,11 @@ def main():
     parser.add_argument("--config")
     parser.add_argument("--mode", choices=("active", "shadow"), default="active")
     parser.add_argument("--timeout", type=float, default=60)
+    parser.add_argument(
+        "--require-offload-tiers",
+        action="store_true",
+        help="require a fresh MemCache metadata query on every engine after probe traffic",
+    )
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or not 0 <= args.timeout <= 600:
         parser.error("timeout must be finite and within 0..600 seconds")
@@ -75,7 +128,12 @@ def main():
     while True:
         try:
             status = strict_json(Path(args.status).read_text(encoding="utf-8"))
-            result = assess(status, expected_mode=args.mode, expected_config=cfg)
+            result = assess(
+                status,
+                expected_mode=args.mode,
+                expected_config=cfg,
+                require_offload_tiers=args.require_offload_tiers,
+            )
         except (OSError, ValueError, TypeError, KeyError) as exc:
             result = dict(passed=False, error=type(exc).__name__ + ": " + str(exc))
         if result["passed"] or time.monotonic() >= deadline:

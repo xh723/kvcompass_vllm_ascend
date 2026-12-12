@@ -1,5 +1,7 @@
 # KVCompass on vLLM Ascend（单机多实例 HBM / DRAM / SSD 三级调度）
 
+从 `a8fe620` 升级三级卸载部署时，请按[分段计价与升级验收](docs/36_tier_routing_validation.md)用新启动日志重绑布局，检查 MTP 验证组与外层观测。旧稿中的已完成测试可离线复核。
+
 面向昇腾 910B4 单机多卡（如 8 卡 DP4×TP2 / DP2×TP4）的 KVCompass 缓存感知路由与分级调度实现，当前分支 **`main-0.30.0`** 面向 **vLLM / vLLM Ascend 0.30.0+、CANN 9.2.1、torch 2.10.0+cpu、torch_npu 2.10.0.post7**。
 
 本仓库同时支持三种部署形态（均复用同一套进程内 `kvcompass_inprocess` 插件与权威 `EngineState` 目录，不修改 attention kernel、模型权重或 KV 张量布局）：
@@ -402,7 +404,8 @@ flowchart LR
 | `KVCOMPASS_ENGINE_STATE_OFFLOAD` | `0` | 模式 C 置 `1`（与 `AscendStoreConnector` 叠加时的权威本地 HBM + 延迟入池守护） |
 | `KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS` | `0` | 模式 C 置 `1` 开启 MemCache DRAM + DirStore SSD 非阻塞实时层级观测（`0` 为仅 HBM 消融） |
 | `KVCOMPASS_OFFLOAD_TIER_POLL_S` / `KVCOMPASS_OFFLOAD_TIER_BATCH` | `0.1` / `1024` | 模式 C 双队列优先级观测器轮询周期（秒）与单批上限（驱逐块优先即时对账） |
-| `KVCOMPASS_INFLIGHT_COALESCE` / `KVCOMPASS_INFLIGHT_COALESCE_MAX_SKEW` | `0`（模式 C 脚本默认 `1`） / `2` | 飞行中同前缀合流开关与相对原生 LB 最大 inflight 倾斜上限（防并发冷/SSD 重复读） |
+| `KVCOMPASS_OFFLOAD_TIER_TTL_S` / `KVCOMPASS_OFFLOAD_TIER_MAX_FAILURES` | `10` / `3` | 单块外层证据有效秒数与连续失败清理阈值，保留 HBM |
+| `KVCOMPASS_INFLIGHT_COALESCE` / `KVCOMPASS_INFLIGHT_COALESCE_MAX_SKEW` | `0`（模式 C 脚本默认 `1`） / `2` | 尝试把共享前缀发往同一副本，并限制相对原生的在途请求数差。实际读取次数由后端决定 |
 | `KVCOMPASS_ACTIVE_DISABLE_FILE` | `logs/active.disable` | 创建该文件即时热降级回退原生，删除后自动恢复 |
 
 ### 常见排障清单

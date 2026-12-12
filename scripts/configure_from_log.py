@@ -52,7 +52,10 @@ def pool_beta(cfg: Config) -> Config:
 
 def apply_admission(cfg: Config, mode: str) -> Config:
     """Configure tier-aware affinity admission guard (off / native_pressure / native_gain)."""
+    if mode != "native_pressure":
+        cfg.affinity_kv_pressure_threshold = 0.5
     if mode == "off":
+        cfg.affinity_min_net_saving_ms = None
         cfg.affinity_admission_enabled = False
         cfg.affinity_native_pressure_guard = False
         cfg.affinity_native_gain_guard = False
@@ -134,7 +137,9 @@ def generate_config(cfg, text):
         if offload_flags[0] and not state_flags[0]:
             raise ValueError("engine_state_offload requires enabled EngineState layouts")
         if offload_tiers_flags[0] and (not offload_flags[0] or dram_flags[0]):
-            raise ValueError("engine_state_offload_tiers requires engine_state_offload without standalone DRAM")
+            raise ValueError(
+                "engine_state_offload_tiers requires engine_state_offload without standalone DRAM"
+            )
         if dram_flags[0] and (not state_flags[0] or offload_flags[0]):
             raise ValueError("engine_state_dram requires EngineState layouts with offload HBM scope off")
         if ssd_flags[0] and not state_flags[0]:
@@ -175,8 +180,12 @@ if __name__ == "__main__":
     parser.add_argument("--cpu-scope", choices=("per_rank", "shared"), help="override DRAM visibility scope")
     parser.add_argument("--ssd-scope", choices=("per_rank", "shared"), help="override SSD visibility scope")
     parser.add_argument("--gamma", type=float, help="override gamma_ms_per_token (DRAM reload ms/token)")
-    parser.add_argument("--gamma-ssd", type=float, help="override gamma_ssd_ms_per_token (SSD reload ms/token)")
-    parser.add_argument("--ssd-fixed-overhead-ms", type=float, help="override fixed per-request SSD overhead ms")
+    parser.add_argument(
+        "--gamma-ssd", type=float, help="override gamma_ssd_ms_per_token (SSD reload ms/token)"
+    )
+    parser.add_argument(
+        "--ssd-fixed-overhead-ms", type=float, help="override fixed per-request SSD overhead ms"
+    )
     parser.add_argument(
         "--pool-beta",
         action="store_true",
@@ -185,8 +194,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--admission",
         choices=("off", "native_pressure", "native_gain"),
-        help="configure tier-aware affinity admission guard (falls back to native LB when no cache advantage)",
+        help="configure tier-aware admission with native fallback",
     )
+    parser.add_argument("--kv-pressure-threshold", type=float, help="native_pressure veto threshold in [0,1]")
+    parser.add_argument("--min-net-saving-ms", type=float, help="optional strict unpriced gain floor in ms")
     args = parser.parse_args()
     config = Config.load(args.config)
     overrides = (args.workers, args.served_model, args.namespace)
@@ -222,6 +233,12 @@ if __name__ == "__main__":
         config = pool_beta(config)
     if args.admission is not None:
         config = apply_admission(config, args.admission)
+    if args.kv_pressure_threshold is not None:
+        if not config.affinity_native_pressure_guard:
+            parser.error("--kv-pressure-threshold requires native_pressure")
+        config.affinity_kv_pressure_threshold = args.kv_pressure_threshold
+    if args.min_net_saving_ms is not None:
+        config.affinity_min_net_saving_ms = args.min_net_saving_ms
     config.validate()
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     with Path(args.output).open("x" if retargeting else "w", encoding="utf-8") as stream:

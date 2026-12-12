@@ -48,6 +48,17 @@ def validate_dram_scope(dram, connector):
         raise ValueError("invalid DRAM connector contract; regenerate from the current rank layouts")
 
 
+def _validate_verifier(geometry, groups):
+    verifier = geometry.get("eagle_full_groups", [])
+    full = {g["group_idx"] for g in groups if g["kind"] == "full_attention"}
+    if (
+        not isinstance(verifier, list)
+        or any(type(g) is not int or g not in full for g in verifier)
+        or verifier != sorted(set(verifier))
+    ):
+        raise ValueError("invalid EAGLE full-attention group list")
+
+
 def layout_contract(layout):
     offload = layout.get("engine_state_offload", False)
     if type(offload) is not bool:
@@ -97,6 +108,7 @@ def layout_contract(layout):
     if not groups or not layout.get("enable_prefix_caching"):
         raise ValueError("engine state requires prefix caching and known groups")
     geometry = layout["cache_geometry"]
+    _validate_verifier(geometry, groups)
     for key in ("hash_block_size", "scheduler_block_size", "hit_alignment_tokens"):
         if type(geometry.get(key)) is not int or geometry[key] <= 0:
             raise ValueError("missing actual cache geometry")
@@ -115,7 +127,9 @@ def layout_contract(layout):
         schema=LAYOUT_SCHEMA,
         groups=sorted(groups, key=lambda g: g["group_idx"]),
         geometry={
-            k: geometry[k] for k in ("hash_block_size", "scheduler_block_size", "hit_alignment_tokens")
+            k: copy.deepcopy(geometry[k])
+            for k in ("hash_block_size", "scheduler_block_size", "hit_alignment_tokens", "eagle_full_groups")
+            if k in geometry
         },
         mamba_cache_mode=layout.get("mamba_cache_mode"),
         enable_prefix_caching=True,
@@ -177,6 +191,7 @@ def validate_contract(contract, cfg):
     if not contract.get("enable_prefix_caching"):
         raise ValueError("actual engine prefix cache disabled")
     geometry = contract.get("geometry", {})
+    _validate_verifier(geometry, contract["groups"])
     if any(
         type(geometry.get(key)) is not int or geometry[key] <= 0
         for key in ("hash_block_size", "scheduler_block_size", "hit_alignment_tokens")
@@ -219,6 +234,7 @@ class EngineRegistry:
         self.token_ids, self.max_token_ids = 0, max_token_ids
         self.progress = {"available": False, "reason": "not yet sampled"}
         self.lock = threading.RLock()
+        self.offload_tier_observer = None
 
     def fail(self, exc):
         with self.lock:
@@ -322,6 +338,17 @@ class EngineRegistry:
                 ):
                     self.compact()
                     self.removals_since_compact = 0
+                if self.offload_tier_observer is not None and (
+                    len(self.nodes) > self.max_nodes or self.token_ids > self.max_token_ids
+                ):
+                    # External hints must not poison the authoritative HBM stream.
+                    # Invalidate the observer generation before logging the reset,
+                    # including any outstanding query for an older set of keys.
+                    self.offload_tier_observer.reset_for_capacity()
+                    clears = [dict(type="AllBlocksCleared", medium=m) for m in ("CPU", "SSD")]
+                    for event in clears:
+                        self._apply(event)
+                    events = [*events, *clears]
                 if len(self.nodes) > self.max_nodes:
                     raise ValueError("resident descriptor capacity exceeded")
                 if self.token_ids > self.max_token_ids:
@@ -367,6 +394,10 @@ class EngineRegistry:
 
     def request(self, body):
         with self.lock:
+            if self.offload_tier_observer is not None:
+                # Include any lease expirations in the advertised revision even
+                # if the independent watchdog hasn't reached its next tick yet.
+                self.offload_tier_observer.expire_due()
             now = time.monotonic()
             self.leases = OrderedDict((k, v) for k, v in self.leases.items() if now - v["time"] < 15)
             result = dict(
@@ -385,6 +416,8 @@ class EngineRegistry:
                     snapshot_leases=len(self.leases),
                 ),
             )
+            if self.offload_tier_observer is not None:
+                result["registry"]["offload_tier_observer"] = self.offload_tier_observer.status()
             if body.get("epoch") not in (None, self.epoch):
                 return {**result, "error": "epoch_changed"}
             kind = body.get("op")

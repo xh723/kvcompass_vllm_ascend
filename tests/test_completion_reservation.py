@@ -29,6 +29,8 @@ def test_existing_controls_keep_their_default_semantics_and_canonical_fingerprin
     original.pop("prefill_reservation_release")
     original.pop("affinity_native_pressure_guard")
     original.pop("affinity_native_gain_guard")
+    original.pop("affinity_kv_pressure_threshold")
+    original.pop("affinity_min_net_saving_ms")
     for name in (
         "engine_state_offload",
         "engine_state_host",

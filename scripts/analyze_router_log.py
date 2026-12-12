@@ -17,6 +17,7 @@ ADMISSION_REASONS = (
     "native_pressure_unavailable",
     "no_native_latency_advantage",
     "native_gain_unavailable",
+    "coalesce_already_colocated",
     "prefix_learning_no_ready_shared_peer",
     "prefix_learning_native_pressure_preferred",
     "prefix_learning_native_already_colocated",
@@ -134,6 +135,7 @@ def analyze_inprocess(rows):
         "phase_pressure": analyze_phase_trace(rows, distribution),
         "reservation_lifecycle": reservation_lifecycle(rows),
         "native_choice": native_choice_profile(dispatches),
+        "tier_routing": tier_routing_profile(rows),
         "admission_outcomes": admission_outcomes(dispatches, finished),
         "prefix_learning": {
             "evaluated": sum(r.get("prefix_learning") is not None for r in dispatches),
@@ -226,6 +228,118 @@ def native_choice_profile(dispatches):
         "scope": "Read-only preview of the audited native selector, not a second dispatch; "
         "older journals without native_lb cannot establish whether pressure was overridden.",
     }
+
+
+def tier_routing_profile(rows):
+    """Reconstruct placement for historical journals too. Reject ambiguous feedback."""
+    grouped = {}
+    for row in rows:
+        if row.get("type") in ("dispatch", "first_token", "finish"):
+            grouped.setdefault((row.get("pid"), row.get("request_id")), {}).setdefault(
+                row["type"], []
+            ).append(row)
+    placements, gates, coal, fulfillment = Counter(), Counter(), Counter(), Counter()
+    totals, samples = Counter(), {}
+    for (pid, rid), events in grouped.items():
+        if len(events.get("dispatch", [])) != 1 or not rid:
+            placements["ambiguous_or_missing_dispatch"] += 1
+            continue
+        row = events["dispatch"][0]
+        rank = row.get("dispatch_rank")
+        view = (row.get("load_snapshot") or {}).get("native_lb") or {}
+        native = view.get("rank")
+        changed = type(native) is int and native != rank
+        active = row.get("routing_mode") == "active"
+        if row.get("explicit_rank") is not None:
+            placements["explicit"] += 1
+        elif type(native) is not int:
+            placements["no_preview"] += 1
+        elif active:
+            placements["redirect" if changed else "same_rank_override"] += 1
+        else:
+            placements["preview_mismatch" if changed else "native"] += 1
+        admission = row.get("admission")
+        if admission is not None:
+            gates[admission.get("gate", "legacy_unknown") or "accepted"] += 1
+        hint = row.get("inflight_coalesce") or {}
+        eligible = hint.get("reason") == "eligible"
+        applied = (
+            eligible and active and changed and rank == row.get("override_rank") == hint.get("candidate_rank")
+        )
+        if hint:
+            coal[hint["reason"]] += 1
+        if eligible:
+            coal["applied" if applied else "not_applied"] += 1
+        if applied:
+            source = grouped.get((pid, hint.get("source_request_id")), {})
+            firsts = source.get("first_token", [])
+            if len(source.get("dispatch", [])) == len(firsts) == 1 and firsts[0].get("engine_index") == rank:
+                a, b = firsts[0].get("monotonic_ns"), row.get("monotonic_ns")
+                if type(a) is int and type(b) is int:
+                    coal["leader_first_token_before_dispatch" if a <= b else "leader_first_token_later"] += 1
+        quotes = (row.get("decision") or {}).get("tier_quotes")
+        quote = quotes[rank] if quotes and type(rank) is int and 0 <= rank < len(quotes) else None
+        if quote:
+            totals["quoted_requests"] += 1
+            for name in ("hbm", "dram", "ssd"):
+                totals["predicted_" + name + "_tokens"] += quote[name]
+            totals["mixed_predictions"] += bool(quote["hbm"] and (quote["dram"] or quote["ssd"]))
+        finals = events.get("finish", [])
+        finish = finals[0] if len(finals) == 1 else {}
+        local, external, total = (
+            finish.get(k)
+            for k in ("actual_local_cached_tokens", "actual_external_cached_tokens", "actual_cached_tokens")
+        )
+        if (
+            finish.get("engine_index") != rank
+            or finish.get("engine_error")
+            or finish.get("abort_requested")
+            or not all(type(v) is int and v >= 0 for v in (local, external, total))
+            or local + external != total
+            or total > row.get("prompt_tokens", 0)
+        ):
+            totals["unusable_feedback"] += 1
+            if applied:
+                coal["unknown_feedback"] += 1
+            continue
+        totals["paired"] += 1
+        totals["actual_local_tokens"] += local
+        totals["actual_external_tokens"] += external
+        totals["mixed_actual"] += bool(local and external)
+        if applied:
+            coal["local_met" if local >= hint["matched_depth"] else "local_shortfall"] += 1
+            coal["external_positive"] += external > 0
+        if quote:
+            h, d, s = quote["hbm"], quote["dram"], quote["ssd"]
+            if h:
+                fulfillment["local_met" if local >= h else "local_shortfall"] += 1
+            if d or s:
+                fulfillment["joint_met" if total >= h + d + s else "joint_shortfall"] += 1
+            if external and not (d or s):
+                fulfillment["unpredicted_external"] += 1
+            if s:
+                fulfillment["ssd_predicted"] += 1
+                fulfillment["ssd_predicted_external_positive"] += external > 0
+        label = "coalesced" if applied else "redirect" if active and changed else row.get("fallback_reason")
+        if not label:
+            label = "active_other" if active else "native_other"
+        item = samples.setdefault(label, dict(local=[], external=[], dispatch_to_first_ms=[]))
+        item["local"].append(local)
+        item["external"].append(external)
+        firsts = events.get("first_token", [])
+        if len(firsts) == 1 and firsts[0].get("engine_index") == rank:
+            start, end = row.get("monotonic_ns"), firsts[0].get("monotonic_ns")
+            if type(start) is int and type(end) is int and end >= start:
+                item["dispatch_to_first_ms"].append((end - start) / 1e6)
+    return dict(
+        placement=dict(placements),
+        original_admission=dict(gates),
+        coalescing=dict(coal),
+        cache=dict(totals),
+        fulfillment=dict(fulfillment),
+        by_outcome={k: {name: distribution(v) for name, v in item.items()} for k, item in samples.items()},
+        scope="Local and external feedback are aggregate coverage. Physical SSD reads require store traces.",
+    )
 
 
 def claim_fulfillment(rows):
