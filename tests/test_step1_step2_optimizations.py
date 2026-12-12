@@ -163,12 +163,12 @@ def test_offload_tier_observer_priority_queue_preempts_gpu_resident_blocks():
         ]
     )
 
-    def batch_get(keys, for_load=False):
-        assert for_load is False
+    def batch_get(keys, flag=1):
+        assert flag == 0
         queried_batches.append(list(keys))
         return [store_state.get(k) for k in keys]
 
-    store_scheduler = NS(batch_get_key_info=batch_get)
+    store_scheduler = NS(store=NS(batch_get_key_info=batch_get))
     registry = EngineRegistry(_layout(0))
     observer = OffloadTierObserver(
         pool_scheduler, store_scheduler, registry, poll_interval_s=0.1, batch_size=2

@@ -4,7 +4,7 @@
 
 ## 1. 可验证的行为
 
-* Observer 使用 worker 的模型短名与组分片集合。模型目录末尾的斜线不改变键，Mamba align 查询完整 TP，其他组遵循 put_step。缺分片时不声明该块。Metadata 只读查询使用 `for_load=False`。未启用主动 SSD 回温。
+* Observer 使用 worker 的模型短名与组分片集合。模型目录末尾的斜线不改变键，Mamba align 查询完整 TP，其他组遵循 put_step。缺分片时不声明该块。观测器直接对已有的调度端 SDK 客户端调用 `store.batch_get_key_info(keys, flag=0)`，只读查询全部介质。vllm-ascend 0.30.0 包装层的 `for_load=False` 仅控制回温，现场 MemCache 1.3 的默认 `flag=1` 会隐藏 SSD 副本。SDK 不支持显式参数时记录查询失败，不重试默认值。不替换连接器方法，不改变原生读写、预取或回温。
 * 单批默认 1024，轮询间隔 0.1 秒。驱逐块优先，每四个查询位置保留一个给全体轮转。默认每块外层证据 10 秒到期，连续 3 次空响应、异常或畸形批响应撤销全部外层声明。单个分片明确缺失立即撤销对应块。可用 `KVCOMPASS_OFFLOAD_TIER_TTL_S`、`KVCOMPASS_OFFLOAD_TIER_MAX_FAILURES` 配置。独立看门狗处理挂起查询，丢弃迟到结果。底层阻塞期间不会并发发起替代查询。
 * 失效或预算紧张先撤销外层，保持可验证的本地 HBM。单独 HBM 已超过目录硬限制时仍触发恢复或原生回退。外层状态是按块采样，存在采样、引擎同步和排队延迟。多个 rank 观察同一共享键时，最后一个有效来源消失后才停止声明。
 * 混合前缀的起点 H 需要本地各组在同一边界命中。若 Ascend hybrid coordinator 实际启用 EAGLE 验证窗口，在 `cache_geometry.eagle_full_groups` 中记录需要额外后继证据的 full 组。只有后继内容也匹配且位于 prompt 的可查范围内，才认可 H。稀疏 Mamba 只需对应终点。外层独立检查全注意力后缀连续性和联合终点，不用中间的孤立 HBM 块填补缺口。该检查不会改变后端实际 MTP 查找或加载行为。
@@ -64,6 +64,20 @@ python scripts/audit_execution_path.py --config "$CFG" --journal "$RUN/kvcompass
 ```
 
 查看 `tier_routing`。按原生预览区分实际改派、同 rank 覆盖和缺预览。原始准入决定保存在 `admission.gate`，最终回退原因单独统计。旧日志缺失的信息标为未知。合流单独报告 eligible、applied、local_met、external_positive。合流仅影响放置，不能保证 I/O 去重。dispatch 到首 token 的时长不包含客户端全部开销。缓存实际值要求同进程、唯一请求配对、引擎一致并且 local + external = total。对原始数据保留 PID、输入和配置指纹。
+
+### 3.1 SSD 专项复验
+
+1. 在独立的三级调度进程中复用原配置和标定值。先用相同前缀确认正常的 HBM、DRAM 复用和确定性输出。向各 rank 写入不同的长前缀，用小 DRAM 池制造替换。确保目标已写入 DirStore。重放目标前，在填充过程中用 `flag=0` 只读抽样，寻找有 SSD 标签、大小大于零且没有正 GVA 的分片。避免提前 Get 将目标回温。
+2. 观察时运行下列检查。它要求所有 rank 的全介质查询新鲜，本轮至少一个 rank 见过一个分片完整且需要 SSD 的块。计数覆盖观测器启动以来的采样，不能证明某个键此刻仍在 SSD。大池或空池未制造 SSD-only 条件时使用普通检查。
+
+```bash
+python -m kvcompass_ascend.readiness --mode active --config "$CFG" \
+  --status "$RUN/kvcompass.status.json" --require-ssd-evidence --timeout 60
+```
+
+3. 检查各 rank 的 `key_info_flag=0`。按组查看 `ssd_with_gva_shards`（SSD 标签且有可读内存地址）、`ssd_only_shards`（SSD 标签且没有可读内存地址）和 `query_results.SSD`（需要 SSD 的完整块）。前两者按分片、后者按块累计，重复轮询会重复计数。双驻留且各分片均有正 GVA 时按 CPU 计费。只有部分分片存在时记为 unconfirmed。
+4. 在目标仍为 SSD-only 时，不指定 rank 重放相同前缀。执行上方 `analyze_router_log.py`，查看 `tier_routing.candidate_quotes`。要求 `ssd_quotes`、`priced_ssd_quotes` 和 `requests_with_ssd` 均大于零。前两项按候选 rank、后一项按请求统计。若查到了 SSD 块却没有报价，核对完整 attention 链、Mamba 联合端点、切点选择与派发时序。
+5. 用 `tier_routing.cache.predicted_ssd_tokens` 查看实际派发 rank 的报价。若 HBM 或 DRAM 胜出，候选有 SSD 报价而派发 rank 的 SSD 预测为零是允许的。另用隔离请求、前后 MetaService SSD 计数差、finish 的本地和外层 token 以及冷算输出核验回载。后端外层 token 合计不能独立证明读取介质。
 
 ## 4. 最小业务复测顺序
 

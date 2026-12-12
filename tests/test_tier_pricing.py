@@ -262,6 +262,50 @@ def test_offload_readiness_is_separate_from_local_bootstrap():
     assert "offload_observers_fresh" not in assess(status, now=10)["checks"]
 
 
+def test_external_quotes_do_not_require_selection_or_imply_a_physical_read():
+    local = dict(hbm=12, dram=0, ssd=0)
+    mixed = dict(hbm=0, dram=4, ssd=8, expected_ssd=8, reload_ms=7)
+    row = dict(
+        type="dispatch",
+        request_id="hot",
+        dispatch_rank=0,
+        decision=dict(tier_quotes=[local, mixed, mixed]),
+    )
+    report = script("analyze_router_log").tier_routing_profile([row])
+    assert report["candidate_quotes"] == dict(
+        dram_quotes=2, ssd_quotes=2, priced_ssd_quotes=2, requests_with_ssd=1
+    )
+    assert report["cache"]["predicted_ssd_tokens"] == 0
+    assert report["fulfillment"] == {}
+
+
+def test_optional_ssd_proof_requires_all_media_mode_and_a_complete_block_in_shared_pool():
+    group = dict(ssd_with_gva_shards=8, ssd_only_shards=1, query_results={"CPU": 4, "unconfirmed": 1})
+    obs = dict(healthy=True, ttl_s=10, last_success_age_s=1, key_info_flag=0, per_group={"0": group})
+    peer = dict(obs, per_group={})
+    status = dict(
+        updated_at=10,
+        engine_state_offload_tiers=True,
+        engine_state_ssd=True,
+        engine_progress=[
+            dict(received_age_s=0.2, registry={"offload_tier_observer": o}) for o in (obs, peer)
+        ],
+    )
+
+    def checks():
+        return assess(status, now=10, require_ssd_evidence=True)["checks"]
+
+    assert checks()["offload_observers_fresh"] and not checks()["ssd_block_observed"]
+    assert "ssd_block_observed" not in assess(status, now=10, require_offload_tiers=True)["checks"]
+    group["query_results"]["SSD"] = 1
+    assert checks()["all_media_queries"] and checks()["ssd_block_observed"]
+    for bad in (1, False, None):
+        peer["key_info_flag"] = bad
+        assert not checks()["all_media_queries"]
+    peer.update(key_info_flag=0, healthy=False)
+    assert not checks()["offload_observers_fresh"]
+
+
 async def test_no_admission_keeps_colocated_peer_and_records_real_redirects(cfg, tmp_path):
     client, state = active(
         cfg, tmp_path, inflight_coalesce=True, inflight_coalesce_block=2, inflight_coalesce_min_blocks=2

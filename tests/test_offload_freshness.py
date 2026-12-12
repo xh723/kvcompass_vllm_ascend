@@ -28,7 +28,7 @@ def test_reset_reinstalls_full_hash_capture_on_replacement_map():
     pool.cached_block_hash_to_block = NS(insert=lambda key, block: None)
     install_engine_state(scheduler, _layout(), start_server=False, converter=dict)
     obs = scheduler._kvcompass_offload_tier_observer
-    obs.store_scheduler.batch_get_key_info = lambda keys, for_load: [DRAM] * len(keys)
+    obs.store_scheduler.store.batch_get_key_info = lambda keys, flag: [DRAM] * len(keys)
     assert pool.reset_prefix_cache()
     assert len(obs._pools) == 1
     block_hash = bytes(range(32))
@@ -41,7 +41,7 @@ def test_reset_reinstalls_full_hash_capture_on_replacement_map():
 def observer(**kwargs):
     scheduler, _ = _make_offload_scheduler({})
     pool = scheduler.connector.connector_scheduler
-    pool.store_scheduler.batch_get_key_info = lambda keys, for_load: [DRAM] * len(keys)
+    pool.store_scheduler.store.batch_get_key_info = lambda keys, flag: [DRAM] * len(keys)
     return OffloadTierObserver(pool, pool.store_scheduler, EngineRegistry(_layout()), **kwargs)
 
 
@@ -69,13 +69,13 @@ def test_failure_threshold_revokes_only_external_then_recovers(response):
     obs.poll_once()
     assert media(obs) == ["CPU", "GPU"]
 
-    def broken(keys, for_load):
-        assert not for_load
+    def broken(keys, flag):
+        assert flag == 0
         if response == "exception":
             raise TimeoutError("metadata unavailable")
         return [] if response == "empty" else [DRAM]
 
-    obs.store_scheduler.batch_get_key_info = broken
+    obs.store_scheduler.store.batch_get_key_info = broken
     for _ in range(2):
         assert not obs.poll_once()
         assert media(obs) == ["CPU", "GPU"]
@@ -86,10 +86,50 @@ def test_failure_threshold_revokes_only_external_then_recovers(response):
     assert not status["healthy"] and status["consecutive_failures"] == 3
     assert status["empty_responses" if response == "empty" else "poll_errors"] == 3
     assert status["per_group"]["0"]["coverage"] == 0
-    obs.store_scheduler.batch_get_key_info = lambda keys, for_load: [SSD] * len(keys)
+    obs.store_scheduler.store.batch_get_key_info = lambda keys, flag: [SSD] * len(keys)
     obs.poll_once()
     assert media(obs) == ["GPU", "SSD"] and obs.status()["healthy"]
     assert obs.status()["per_group"]["0"]["coverage"] == 1
+
+
+def test_metadata_query_never_falls_back_to_layerwise_sdk_default():
+    obs = observer(max_failures=1)
+    gpu(obs, b"a")
+    obs.poll_once()
+    assert media(obs) == ["CPU", "GPU"]
+    backend = obs.store_scheduler
+    backend.batch_get_key_info = lambda *a, **kw: pytest.fail("backend hides SSD-only keys")
+    backend.store = NS(batch_get_key_info=lambda keys: pytest.fail("never use the SDK default"))
+    obs.poll_once()
+    status = obs.status()
+    assert status["poll_errors"] == 1 and "flag=0" in status["last_error"]
+    assert not status["healthy"] and media(obs) == ["GPU"]
+
+
+def test_lazy_store_and_replacement_are_read_only_and_do_not_reuse_old_client():
+    obs = observer()
+    gpu(obs, b"a")
+    backend = obs.store_scheduler
+    backend._lazy_init = True
+    backend._store_initialized = False
+    assert not obs.poll_once()
+    backend._store_initialized = True
+    backend.store = None
+    assert not obs.poll_once() and obs.status()["empty_responses"] == 2
+    assert not obs.status()["healthy"]
+    backend.store = NS(batch_get_key_info=lambda keys, flag: [SSD, DRAM])
+    assert obs.poll_once()[0]["medium"] == "SSD"
+    assert obs.status()["healthy"]
+
+
+def test_ssd_shard_observation_alone_does_not_confirm_a_block():
+    obs = observer()
+    gpu(obs, b"a")
+    obs.store_scheduler.store.batch_get_key_info = lambda keys, flag: [None, SSD]
+    assert not obs.poll_once() and media(obs) == ["GPU"]
+    group = obs.status()["per_group"]["0"]
+    assert group["ssd_only_shards"] == 1 and group["ssd_with_gva_shards"] == 0
+    assert group["query_results"] == {"unconfirmed": 1}
 
 
 def test_ttl_per_block_despite_other_successful_queries():
@@ -111,9 +151,9 @@ def test_unreadable_dram_address_never_overrides_ssd_rewarm():
     obs = observer()
     gpu(obs, b"a")
     unreadable = FakeKeyInfo(1024, (1, 2), (0, 0))
-    obs.store_scheduler.batch_get_key_info = lambda keys, for_load: [unreadable, DRAM]
+    obs.store_scheduler.store.batch_get_key_info = lambda keys, flag: [unreadable, DRAM]
     assert obs.poll_once()[0]["medium"] == "SSD"
-    obs.store_scheduler.batch_get_key_info = lambda keys, for_load: [FakeKeyInfo(1024, (1,), (0,)), DRAM]
+    obs.store_scheduler.store.batch_get_key_info = lambda keys, flag: [FakeKeyInfo(1024, (1,), (0,)), DRAM]
     obs.poll_once()
     assert media(obs) == ["GPU"]
 
@@ -125,12 +165,12 @@ def test_watchdog_expires_a_stuck_query_and_ignores_late_reply():
     gpu(obs, b"a")
     obs.poll_once()
 
-    def stalled(keys, for_load):
+    def stalled(keys, flag):
         entered.set()
         assert release.wait(5)
         return [SSD] * len(keys)
 
-    obs.store_scheduler.batch_get_key_info = stalled
+    obs.store_scheduler.store.batch_get_key_info = stalled
     obs.start()
     try:
         assert entered.wait(2)
@@ -141,7 +181,7 @@ def test_watchdog_expires_a_stuck_query_and_ignores_late_reply():
         assert obs.status()["timeouts"] == 1 and media(obs) == ["GPU"]
         assert obs.registry.request({"op": "hello"})["coverage"] == "complete"
         assert not obs.poll_once()  # No concurrent query, no new timeout.
-        obs.store_scheduler.batch_get_key_info = lambda keys, for_load: []
+        obs.store_scheduler.store.batch_get_key_info = lambda keys, flag: []
         release.set()
         deadline = time.monotonic() + 2
         while obs.status()["empty_responses"] == 0 and time.monotonic() < deadline:
@@ -158,12 +198,12 @@ def test_capacity_eviction_invalidates_inflight_reply_even_for_reinserted_key():
     gpu(obs, b"a")
     obs.poll_once()
 
-    def replace(keys, for_load):
+    def replace(keys, flag):
         gpu(obs, b"b")
         gpu(obs, b"a")
         return [SSD] * len(keys)
 
-    obs.store_scheduler.batch_get_key_info = replace
+    obs.store_scheduler.store.batch_get_key_info = replace
     assert not obs.poll_once()
     assert media(obs) == ["GPU"] and media(obs, b"b") == ["GPU"]
     assert obs.status()["capacity_evictions"] == 2
@@ -177,11 +217,11 @@ def test_registry_pressure_clears_only_external_hints_and_rejects_cross_reset_re
     gpu(obs, b"a", remove=True)
     obs.registry.max_token_ids = 7
 
-    def overflow(keys, for_load):
+    def overflow(keys, flag):
         gpu(obs, b"b")
         return [SSD] * len(keys)
 
-    obs.store_scheduler.batch_get_key_info = overflow
+    obs.store_scheduler.store.batch_get_key_info = overflow
     assert not obs.poll_once()
     assert obs.registry.error is None and obs.registry.token_ids == 4
     assert list(obs.registry.nodes) == [(0, "b:62")] and media(obs, b"b") == ["GPU"]
@@ -203,10 +243,10 @@ def test_resident_blocks_get_rechecked_amid_sustained_eviction_pressure(batch):
         gpu(obs, block)
         gpu(obs, block, remove=True)
 
-    def no_longer_stored(keys, for_load):
+    def no_longer_stored(keys, flag):
         return [None if "@61@" in k else DRAM for k in keys]
 
-    obs.store_scheduler.batch_get_key_info = no_longer_stored
+    obs.store_scheduler.store.batch_get_key_info = no_longer_stored
     for _ in range(12):
         for i in range(batch):
             gpu(obs, bytes([i]), remove=True)
@@ -246,7 +286,7 @@ def test_worker_key_geometry_normalizes_path_and_requires_every_mamba_tp_shard()
     assert keys.for_group(0, [b"a"]) == [["Qwen@0@0@61", "Qwen@0@1@61"]]
     assert keys.for_group(1, [b"a"]) == [[f"Qwen@1@{i}@61" for i in range(4)]]
     assert pool.put_step == 2 and pool.model_name == ""
-    client = NS(batch_get_key_info=lambda keys, for_load: [DRAM, DRAM, DRAM, None])
+    client = NS(store=NS(batch_get_key_info=lambda keys, flag: [DRAM, DRAM, DRAM, None]))
     obs = OffloadTierObserver(pool, client, EngineRegistry(layout))
     obs.observe_gpu_events(
         [
@@ -262,7 +302,7 @@ def test_worker_key_geometry_normalizes_path_and_requires_every_mamba_tp_shard()
     )
     assert not obs.poll_once() and obs.status()["polls_completed"] == 1
     assert obs.status()["per_group"]["1"]["shards"] == 4
-    client.batch_get_key_info = lambda keys, for_load: [DRAM, DRAM, DRAM, SSD]
+    client.store.batch_get_key_info = lambda keys, flag: [DRAM, DRAM, DRAM, SSD]
     assert obs.poll_once()[0]["medium"] == "SSD"
     pool.tp_mismatch = True
     with pytest.raises(ValueError, match="unsupported AscendStore"):

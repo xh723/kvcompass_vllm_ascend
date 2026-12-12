@@ -239,6 +239,7 @@ def tier_routing_profile(rows):
                 row["type"], []
             ).append(row)
     placements, gates, coal, fulfillment = Counter(), Counter(), Counter(), Counter()
+    candidates = Counter(dram_quotes=0, ssd_quotes=0, priced_ssd_quotes=0, requests_with_ssd=0)
     totals, samples = Counter(), {}
     for (pid, rid), events in grouped.items():
         if len(events.get("dispatch", [])) != 1 or not rid:
@@ -278,6 +279,15 @@ def tier_routing_profile(rows):
                 if type(a) is int and type(b) is int:
                     coal["leader_first_token_before_dispatch" if a <= b else "leader_first_token_later"] += 1
         quotes = (row.get("decision") or {}).get("tier_quotes")
+        if quotes:
+            # A cheaper HBM choice may win even though another rank priced an SSD suffix.
+            ssd_quotes = [q for q in quotes if q and q.get("ssd", 0) > 0]
+            candidates["dram_quotes"] += sum(1 for q in quotes if q and q.get("dram", 0) > 0)
+            candidates["ssd_quotes"] += len(ssd_quotes)
+            candidates["requests_with_ssd"] += bool(ssd_quotes)
+            candidates["priced_ssd_quotes"] += sum(
+                1 for q in ssd_quotes if q.get("expected_ssd", 0) > 0 and q.get("reload_ms", 0) > 0
+            )
         quote = quotes[rank] if quotes and type(rank) is int and 0 <= rank < len(quotes) else None
         if quote:
             totals["quoted_requests"] += 1
@@ -334,6 +344,7 @@ def tier_routing_profile(rows):
     return dict(
         placement=dict(placements),
         original_admission=dict(gates),
+        candidate_quotes=dict(candidates),
         coalescing=dict(coal),
         cache=dict(totals),
         fulfillment=dict(fulfillment),

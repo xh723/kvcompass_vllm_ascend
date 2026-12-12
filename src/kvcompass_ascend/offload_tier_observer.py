@@ -14,6 +14,8 @@ from .offload_keys import OffloadKeys
 
 logger = logging.getLogger("vllm.kvcompass_ascend.offload_tier_observer")
 DEFAULT_MEMCACHE_SSD_MEDIA_TYPE = 2
+# MemCache 1.3 defaults to GET_KEY_INFO_FOR_LAYER_WISE (1), which hides SSD blobs.
+MEMCACHE_ALL_MEDIA_FLAG = 0
 _INT_HASH_MASK = (1 << 64) - 1
 
 
@@ -47,38 +49,64 @@ def validate_offload_tier_backend(scheduler):
         raise ValueError("offload tier observation requires AscendStoreConnector scheduler client")
     if not callable(getattr(pool_scheduler, "_generate_store_query_keys", None)):
         raise ValueError("AscendStoreConnector scheduler lacks _generate_store_query_keys")
-    if not callable(getattr(store_scheduler, "batch_get_key_info", None)):
-        raise ValueError("MemCache scheduler client lacks batch_get_key_info")
+    if not hasattr(store_scheduler, "store"):
+        raise ValueError("MemCache scheduler client lacks the raw metadata store")
     return pool_scheduler, store_scheduler
+
+
+def _query_all_media(backend, keys):
+    """Read metadata on AscendStore's existing scheduler client, without a Get or rewarm."""
+    # Mirror MemcacheBackend's lazy-init guard. Do not create a second SDK client
+    # or retain one across backend close/reinitialization.
+    if getattr(backend, "_lazy_init", False) and not backend._store_initialized:
+        return []
+    store = backend.store
+    if store is None:
+        return []
+    # for_load=False only suppresses rewarm. The 0.30 wrapper does not forward
+    # the SDK flag. Falling back to its default would silently lose SSD-only keys.
+    try:
+        return store.batch_get_key_info(keys, flag=MEMCACHE_ALL_MEDIA_FLAG)
+    except TypeError as exc:
+        # A pybind signature error can contain the entire key batch.
+        raise RuntimeError("MemCache batch_get_key_info(keys, flag=0) failed or is unsupported") from exc
 
 
 def classify_memcache_infos(infos, *, ssd_media_type: int = DEFAULT_MEMCACHE_SSD_MEDIA_TYPE) -> str | None:
     """Classify one block's per-shard MemCache key infos into 'CPU' (DRAM), 'SSD', or None."""
-    if not infos:
-        return None
-    saw_ssd_only = False
-    for info in infos:
+    return _inspect_memcache_infos(infos, ssd_media_type)[0]
+
+
+def _inspect_memcache_infos(infos, ssd_media_type):
+    """Return block residency plus per-shard SSD sightings, including incomplete blocks."""
+    complete = bool(infos)
+    ssd_only = ssd_with_gva = 0
+    for info in infos or ():
         if info is None:
-            return None
+            complete = False
+            continue
         size_attr = getattr(info, "size", 0)
         size = size_attr() if callable(size_attr) else size_attr
         if type(size) is not int or size <= 0:
-            return None
+            complete = False
+            continue
         types_attr = getattr(info, "type_list", ())
         types = tuple(types_attr() if callable(types_attr) else types_attr)
         gvas_attr = getattr(info, "gva_list", ())
         gvas = tuple(gvas_attr() if callable(gvas_attr) else gvas_attr)
         has_gva = any(type(gva) is int and gva > 0 for gva in gvas)
         has_ssd = ssd_media_type in types
-        # MemcacheBackend.batch_get_key_info(for_load=True) needs a readable
-        # address. A DRAM tag alone cannot avoid SSD rewarm when all GVAs are zero.
+        # (SSD, DRAM) can yield (0, positive). Charge SSD only if at least
+        # one required shard cannot be read from a resident memory copy.
         if has_gva:
-            continue
-        if has_ssd:
-            saw_ssd_only = True
-            continue
-        return None
-    return "SSD" if saw_ssd_only else "CPU"
+            if has_ssd:
+                ssd_with_gva += 1
+        elif has_ssd:
+            ssd_only += 1
+        else:
+            complete = False
+    medium = ("SSD" if ssd_only else "CPU") if complete else None
+    return medium, ssd_only, ssd_with_gva
 
 
 class OffloadTierObserver:
@@ -131,6 +159,8 @@ class OffloadTierObserver:
         self._group_confirmed = Counter()
         self._group_checked = Counter()
         self._group_results = defaultdict(Counter)
+        self._ssd_only_shards = Counter()
+        self._ssd_with_gva_shards = Counter()
         self._recent = OrderedDict()
         self._group_recent = Counter()
         self._generation = 0
@@ -184,12 +214,15 @@ class OffloadTierObserver:
                 consecutive_failures=self.consecutive_failures,
                 last_error=self.last_error,
                 normalized_model_name=self.keys.normalized_name,
+                key_info_flag=MEMCACHE_ALL_MEDIA_FLAG,
                 per_group={
                     str(g): dict(
                         tracked=n,
                         confirmed=self._group_confirmed[g],
                         checks=self._group_checked[g],
                         query_results=dict(self._group_results[g]),
+                        ssd_only_shards=self._ssd_only_shards[g],
+                        ssd_with_gva_shards=self._ssd_with_gva_shards[g],
                         shards=self.keys.shards.get(g),
                         coverage=self._group_recent[g] / n if n else None,
                     )
@@ -534,7 +567,7 @@ class OffloadTierObserver:
                 spans.append((key, entry["identity"], start, len(flat_keys)))
         if not flat_keys:
             return []
-        infos = self.store_scheduler.batch_get_key_info(flat_keys, for_load=False)
+        infos = _query_all_media(self.store_scheduler, flat_keys)
         if not infos:
             return None
         if len(infos) != len(flat_keys):
@@ -543,7 +576,7 @@ class OffloadTierObserver:
             )
         # Validate all native response objects before publishing any part of this batch.
         return [
-            (key, identity, classify_memcache_infos(infos[start:end], ssd_media_type=self.ssd_media_type))
+            (key, identity, *_inspect_memcache_infos(infos[start:end], self.ssd_media_type))
             for key, identity, start, end in spans
         ]
 
@@ -553,12 +586,16 @@ class OffloadTierObserver:
         self.consecutive_failures = 0
         self.last_error = None
         self._last_success = started
-        for key, identity, observed in result:
+        for key, identity, observed, ssd_only, ssd_with_gva in result:
             live = self.tracked.get(key)
             if live is None or live["identity"] is not identity:
                 continue
             self._group_checked[key[0]] += 1
             self._group_results[key[0]][observed or "unconfirmed"] += 1
+            if ssd_only:
+                self._ssd_only_shards[key[0]] += ssd_only
+            if ssd_with_gva:
+                self._ssd_with_gva_shards[key[0]] += ssd_with_gva
             if key not in self._recent:
                 self._group_recent[key[0]] += 1
             self._recent[key] = started
@@ -606,13 +643,15 @@ class OffloadTierObserver:
         self._thread.start()
         logger.info(
             "KVCompass offload tiers: MemCache DRAM/SSD observer "
-            "(poll=%.2fs, batch=%d, ssd_media_type=%d, ttl=%.2fs, max_tracked=%d, shards=%s)",
+            "(poll=%.2fs, batch=%d, ssd_media_type=%d, ttl=%.2fs, max_tracked=%d, "
+            "shards=%s, key_info_flag=%d)",
             self.poll_interval_s,
             self.batch_size,
             self.ssd_media_type,
             self.ttl_s,
             self.max_tracked,
             self.keys.shards,
+            MEMCACHE_ALL_MEDIA_FLAG,
         )
 
     def close(self) -> None:

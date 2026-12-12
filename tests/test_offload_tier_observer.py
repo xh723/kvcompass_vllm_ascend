@@ -45,6 +45,35 @@ class FakeKeyInfo:
         return self._gvas
 
 
+class FakeMemcacheStore:
+    """Mirror the 1.3 SDK default that hides SSD blobs from layerwise queries."""
+
+    def __init__(self, state):
+        self.state = state
+        self.flags = []
+
+    def batch_get_key_info(self, keys, flag=1):
+        self.flags.append(flag)
+        result = []
+        for key in keys:
+            info = self.state.get(key)
+            if flag == 1 and info is not None:
+                blobs = [(t, g) for t, g in zip(info.type_list(), info.gva_list()) if t != 2]
+                info = FakeKeyInfo(info.size() if blobs else 0, [t for t, _ in blobs], [g for _, g in blobs])
+            result.append(info)
+        return result
+
+
+class FakeMemcacheBackend:
+    def __init__(self, state):
+        self.store = FakeMemcacheStore(state)
+
+    def batch_get_key_info(self, keys, *, for_load=False):
+        if for_load:
+            pytest.fail("observer must not trigger a rewarm")
+        return self.store.batch_get_key_info(keys)
+
+
 def _layout(rank=0, *, offload=True, offload_tiers=True, dram=False, ssd=True, vllm_version="0.31.2+ascend"):
     layout = {
         "vllm_version": vllm_version,
@@ -115,13 +144,7 @@ def _make_offload_scheduler(store_state):
                     ]
                     for h in hashes
                 ],
-                store_scheduler=NS(
-                    batch_get_key_info=lambda keys, for_load=False: (
-                        pytest.fail("observer must never trigger SSD rewarm (for_load=True)")
-                        if for_load
-                        else [store_state.get(k) for k in keys]
-                    )
-                ),
+                store_scheduler=FakeMemcacheBackend(store_state),
             )
 
     class FakePool:
@@ -238,12 +261,21 @@ def test_offload_tier_observer_end_to_end_hbm_dram_ssd_rewarm_and_shared_routing
         }
     )
     scheduler.schedule()
-    dram_info = FakeKeyInfo(1024, (1,), (0x1000,))
+    dram_info = FakeKeyInfo(1024, (2, 1), (0, 0x1000))
     ssd_info = FakeKeyInfo(1024, (DEFAULT_MEMCACHE_SSD_MEDIA_TYPE,), (0,))
     for tp in ("tp0", "tp1"):
         store_state[f"m@g0@{b'b1'.hex()}@{tp}"] = dram_info
         store_state[f"m@g0@{b'b2'.hex()}@{tp}"] = ssd_info
+    backend = observer.store_scheduler
+    legacy = backend.batch_get_key_info(list(store_state), for_load=False)
+    assert legacy[0].type_list() == (1,) and legacy[1].size() == 0
     observer.poll_once()
+    assert backend.store.flags == [1, 0]
+    status = observer.status()
+    assert status["key_info_flag"] == 0
+    group = status["per_group"]["0"]
+    assert group["ssd_with_gva_shards"] == group["ssd_only_shards"] == 2
+    assert group["query_results"] == {"CPU": 1, "SSD": 1}
     asyncio.run(sub.poll())
 
     tokens_4 = [1, 2, 3, 4, 99]
@@ -257,6 +289,8 @@ def test_offload_tier_observer_end_to_end_hbm_dram_ssd_rewarm_and_shared_routing
     policy.reservations["hot-q"] = (0, 0.5)
     d = policy.decide(tokens_8)
     assert d.rank == 1 and d.tiers == [HBM, SSD]
+    assert d.tier_quotes[1].ssd == 4 and d.tier_quotes[1].expected_ssd > 0
+    assert d.tier_quotes[1].reload_ms == pytest.approx(4 * 0.002 + 4 * 0.02)
     policy.reservations.clear()
 
     # 2. HBM evicts b2 on Rank 0; MemCache Rewarm promotes b2 from DirStore SSD -> MemCache DRAM!
@@ -531,9 +565,7 @@ def test_offload_tier_observer_resolves_64bit_int_event_hashes_to_full_32byte_me
                     ]
                     for h in hashes
                 ],
-                store_scheduler=NS(
-                    batch_get_key_info=lambda keys, for_load=False: [store_state.get(k) for k in keys]
-                ),
+                store_scheduler=FakeMemcacheBackend(store_state),
             )
 
     class FakePool:

@@ -57,7 +57,7 @@ export KVCOMPASS_DRAM_LAZY_OFFLOAD=0   # 默认 0 (eager)；可设为 1 对照 l
    - 独立 DRAM 使用 `cpu_scope="per_rank"`。共享 MemCache 和 DirStore 使用 `cpu_scope="shared"` 与 `ssd_scope="shared"`，按本地联合切点之后的外层增量计费，详见[升级验收](36_tier_routing_validation.md)。
 2. **非阻塞 MemCache 实时层级观测器**：[offload_tier_observer.py](../src/kvcompass_ascend/offload_tier_observer.py)
    - 设置 `KVCOMPASS_ENGINE_STATE_ENABLED=1`、`KVCOMPASS_ENGINE_STATE_OFFLOAD=1`、`KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS=1`、`KVCOMPASS_ENGINE_STATE_DRAM=0` 后自动启用。
-   - 按 worker 的分片几何复用 AscendStore 键格式，以 `batch_get_key_info(keys, for_load=False)` 后台只读对账。轮询间隔默认 0.1 秒，单批上限默认 1024。连续查询失败或证据过期时撤销对应外层声明。
+   - 按 worker 的分片几何复用 AscendStore 键格式。后台复用调度端的 MemCache 客户端，以 `store.batch_get_key_info(keys, flag=0)` 只读查询所有介质，不触发回温。轮询间隔默认 0.1 秒，单批上限默认 1024。连续查询失败或证据过期时撤销对应外层声明。SSD 专项复验见[三级调度验收](36_tier_routing_validation.md#31-ssd-专项复验)。
 3. **按段估算**。选路、准入和预留共用 [policy.py](../src/kvcompass_ascend/policy.py) 的分段报价。引擎实际回载量只有外层合计，实时负载模型和离线拟合在介质未知时使用已配置的较大估值。
 4. **一键部署脚本、仓库内闭环标定与契约绑定**：
    - 使用 [calibrate_prefill.py](../scripts/calibrate_prefill.py)（支持 `--pool-beta` 同构均值池化）标定 `beta_ms_per_token`。
