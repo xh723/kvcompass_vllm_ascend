@@ -5,7 +5,9 @@ import json
 import math
 from collections import Counter
 from pathlib import Path
+from typing import NamedTuple
 
+from kvcompass_ascend.index import HBM
 from kvcompass_ascend.phase_trace import analyze_phase_trace
 
 ADMISSION_REASONS = (
@@ -13,6 +15,7 @@ ADMISSION_REASONS = (
     "inflight_skew",
     "native_already_best",
     "no_native_cache_advantage",
+    "no_queue_advantage",
     "kv_pressure",
     "native_pressure_unavailable",
     "no_native_latency_advantage",
@@ -234,6 +237,87 @@ def native_choice_profile(dispatches):
     }
 
 
+class Redirect(NamedTuple):
+    relation: str
+    all_cold: bool
+    all_equal: bool
+    local: int | None
+    external: int | None
+    queue_saving_ms: float | None
+    delay_ms: float | None
+
+
+def _cache_relation(decision, rank, native):
+    """Compare actual destination and preview, independent of the original recommendation."""
+    matches = decision.get("matches") or []
+    if not (0 <= rank < len(matches) and 0 <= native < len(matches)) or any(
+        type(m) is not int or m < 0 for m in matches
+    ):
+        return "unknown", False, False
+    if not any(matches):
+        return "both_cold", True, True
+    if matches[rank] != matches[native]:
+        return ("longer_match" if matches[rank] > matches[native] else "shorter_match"), False, False
+    if not matches[rank]:
+        return "both_cold", False, False
+    quotes = decision.get("tier_quotes")
+    tiers, beliefs = decision.get("tiers") or [], decision.get("effective_belief") or []
+
+    def signature(i):
+        if quotes is None:
+            # HBM-only journals omit the per-medium vectors.
+            if (
+                i < min(len(tiers), len(beliefs))
+                and tiers[i] == HBM
+                and type(beliefs[i]) in (float, int)
+                and 0 <= beliefs[i] <= 1
+            ):
+                return (matches[i], 0, 0, matches[i] * beliefs[i], 0, 0, 0, 0)
+            return None
+        if i >= len(quotes) or not isinstance(quotes[i], dict):
+            return None
+        fields = ("hbm", "dram", "ssd", "expected_tokens", "expected_dram", "expected_ssd", "reload_ms")
+        values = tuple(quotes[i].get(k) for k in fields)
+        if not all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in values):
+            return None
+        floor_hbm = quotes[i].get("shared_floor_hbm", 0)
+        if type(floor_hbm) is not int or not 0 <= floor_hbm <= matches[i]:
+            return None
+        return (*values, floor_hbm) if sum(values[:3]) == matches[i] else None
+
+    a, b = signature(rank), signature(native)
+    if a is None or b is None:
+        return "unknown", False, False
+    if a[:3] != b[:3]:
+        return "same_depth_different_media", False, False
+    if a[3:6] != b[3:6]:
+        return "same_depth_different_confidence", False, False
+    if a[6] != b[6]:
+        return "same_depth_different_reload", False, False
+    if a[-1] != b[-1]:
+        return "same_price_different_local_evidence", False, False
+    return "same_quote", False, all(signature(i) == a for i in range(len(matches)))
+
+
+def _redirect_summary(items):
+    delays = [x.delay_ms for x in items if x.delay_ms is not None]
+    return {
+        "requests": len(items),
+        "all_ranks_cold": sum(x.all_cold for x in items),
+        "all_ranks_same_quote": sum(x.all_equal for x in items),
+        "local_feedback": sum(x.local is not None for x in items),
+        "external_feedback": sum(x.external is not None for x in items),
+        "local_positive": sum(bool(x.local) for x in items),
+        "external_positive": sum(bool(x.external) for x in items),
+        "queue_saving_positive": sum(x.queue_saving_ms is not None and x.queue_saving_ms > 0 for x in items),
+        "queue_saving_ms": distribution([x.queue_saving_ms for x in items]),
+        "dispatch_to_first_ms": {
+            **distribution(delays),
+            "avg": sum(delays) / len(delays) if delays else None,
+        },
+    }
+
+
 def tier_routing_profile(rows):
     """Reconstruct placement for historical journals too. Reject ambiguous feedback."""
     grouped = {}
@@ -248,6 +332,7 @@ def tier_routing_profile(rows):
     peer_delays = {"local_zero": [], "local_partial": [], "local_met": []}
     candidates = Counter(dram_quotes=0, ssd_quotes=0, priced_ssd_quotes=0, requests_with_ssd=0)
     totals, samples = Counter(), {}
+    redirects = {"ordinary": [], "coalesced": []}
     for (pid, rid), events in grouped.items():
         if len(events.get("dispatch", [])) != 1 or not rid:
             placements["ambiguous_or_missing_dispatch"] += 1
@@ -256,11 +341,11 @@ def tier_routing_profile(rows):
         rank = row.get("dispatch_rank")
         view = (row.get("load_snapshot") or {}).get("native_lb") or {}
         native = view.get("rank")
-        changed = type(native) is int and native != rank
+        changed = type(native) is int and native >= 0 and native != rank
         active = row.get("routing_mode") == "active"
         if row.get("explicit_rank") is not None:
             placements["explicit"] += 1
-        elif type(native) is not int:
+        elif type(native) is not int or native < 0:
             placements["no_preview"] += 1
             no_preview[row.get("fallback_reason") or row.get("bypass") or "unknown"] += 1
         elif active:
@@ -301,6 +386,8 @@ def tier_routing_profile(rows):
         quote = quotes[rank] if quotes and type(rank) is int and 0 <= rank < len(quotes) else None
         if quote:
             totals["quoted_requests"] += 1
+            totals["shared_floor_selected"] += bool(quote.get("shared_floor_hbm"))
+            totals["shared_floor_candidates"] += sum(bool(q.get("shared_floor_hbm")) for q in quotes if q)
             for name in ("hbm", "dram", "ssd"):
                 totals["predicted_" + name + "_tokens"] += quote[name]
             totals["mixed_predictions"] += bool(quote["hbm"] and (quote["dram"] or quote["ssd"]))
@@ -310,14 +397,40 @@ def tier_routing_profile(rows):
             finish.get(k)
             for k in ("actual_local_cached_tokens", "actual_external_cached_tokens", "actual_cached_tokens")
         )
-        if (
-            finish.get("engine_index") != rank
-            or finish.get("engine_error")
-            or finish.get("abort_requested")
-            or not all(type(v) is int and v >= 0 for v in (local, external, total))
-            or local + external != total
-            or total > row.get("prompt_tokens", 0)
-        ):
+        complete = (
+            finish.get("engine_index") == rank
+            and not finish.get("engine_error")
+            and not finish.get("abort_requested")
+        )
+        firsts = events.get("first_token", [])
+        delay = None
+        if complete and len(firsts) == 1 and firsts[0].get("engine_index") == rank:
+            start, end = row.get("monotonic_ns"), firsts[0].get("monotonic_ns")
+            if type(start) is int and type(end) is int and end >= start:
+                delay = (end - start) / 1e6
+        # Count partial feedback only when each reported field agrees with the total.
+        valid = (
+            complete
+            and type(total) is int
+            and 0 <= total <= row.get("prompt_tokens", 0)
+            and all(v is None or type(v) is int and 0 <= v <= total for v in (local, external))
+            and (local is None or external is None or local + external == total)
+        )
+        if active and changed and row.get("explicit_rank") is None and type(rank) is int:
+            if not applied and (admission or {}).get("candidate_basis") == "queue_only":
+                totals["queue_only_redirects"] += 1
+            decision = row.get("decision") or {}
+            relation = _cache_relation(decision, rank, native)
+            queues = decision.get("queue_ms") or []
+            saving = None
+            if 0 <= rank and max(rank, native) < len(queues):
+                a, b = queues[native], queues[rank]
+                if all(type(v) in (float, int) and math.isfinite(v) and v >= 0 for v in (a, b)):
+                    saving = a - b
+            redirects["coalesced" if applied else "ordinary"].append(
+                Redirect(*relation, local if valid else None, external if valid else None, saving, delay)
+            )
+        if not valid or local is None or external is None:
             totals["unusable_feedback"] += 1
             if applied:
                 coal["unknown_feedback"] += 1
@@ -328,6 +441,14 @@ def tier_routing_profile(rows):
         totals["mixed_actual"] += bool(local and external)
         if applied:
             depth = hint["matched_depth"]
+            target = hint.get("local_target_depth")
+            if type(target) is int and 0 < target <= depth:
+                coal["local_target_met" if local >= target else "local_target_shortfall"] += 1
+                coal["local_target_tokens"] += target
+                coal["target_covered_tokens"] += min(local, target)
+                coal["text_short_but_target_met"] += target <= local < depth
+            else:
+                coal["local_target_unavailable"] += 1
             coal["local_met" if local >= depth else "local_shortfall"] += 1
             coal["matched_tokens"] += depth
             coal["covered_tokens"] += min(local, depth)
@@ -363,15 +484,22 @@ def tier_routing_profile(rows):
         item = samples.setdefault(label, dict(local=[], external=[], dispatch_to_first_ms=[]))
         item["local"].append(local)
         item["external"].append(external)
-        firsts = events.get("first_token", [])
-        if len(firsts) == 1 and firsts[0].get("engine_index") == rank:
-            start, end = row.get("monotonic_ns"), firsts[0].get("monotonic_ns")
-            if type(start) is int and type(end) is int and end >= start:
-                item["dispatch_to_first_ms"].append((end - start) / 1e6)
-                if applied:
-                    peer_delays[peer_outcome].append((end - start) / 1e6)
+        if delay is not None:
+            item["dispatch_to_first_ms"].append(delay)
+            if applied:
+                peer_delays[peer_outcome].append(delay)
     return dict(
         placement=dict(placements),
+        redirect_attribution={
+            kind: {
+                **_redirect_summary(items),
+                "by_relation": {
+                    label: _redirect_summary([item for item in items if item.relation == label])
+                    for label in sorted({item.relation for item in items})
+                },
+            }
+            for kind, items in redirects.items()
+        },
         no_preview_reasons=dict(no_preview),
         original_admission=dict(gates),
         candidate_quotes=dict(candidates),
@@ -383,7 +511,10 @@ def tier_routing_profile(rows):
         cache=dict(totals),
         fulfillment=dict(fulfillment),
         by_outcome={k: {name: distribution(v) for name, v in item.items()} for k, item in samples.items()},
-        scope="Local and external feedback are aggregate coverage. Physical SSD reads require store traces.",
+        scope="Compare dispatch destination with the native preview. same_quote excludes both_cold. "
+        "all_ranks_same_quote includes all_ranks_cold. Queue saving is native minus destination estimate. "
+        "Feedback and first-token times are observed only for the actual destination. "
+        "Physical SSD reads require store traces.",
     )
 
 

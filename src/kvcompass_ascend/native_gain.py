@@ -6,6 +6,11 @@ from .index import DRAM, SSD, reload_cost_ms
 from .load_model import service_ms
 
 
+def _lower_cost(a, b):
+    # Summing the same reservations in a different order is not queue relief.
+    return a < b and not math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-6)
+
+
 def _quoted_reload(cfg, decision, rank, reused):
     quotes = decision.get("tier_quotes")
     if quotes is None:  # Historical journal or single-tier policy.
@@ -53,12 +58,23 @@ def check_coalesced_rank(cfg, native_view, rank, estimates):
     saving = estimates[native_view["rank"]] - estimates[rank]
     if not math.isfinite(saving):
         return "coalesce_missing_estimate", None
-    if saving <= (cfg.affinity_min_net_saving_ms or 0):
+    floor = cfg.affinity_min_net_saving_ms or 0
+    if saving <= floor or (cfg.affinity_balance_equal_cache and not _lower_cost(floor, saving)):
         return "coalesce_no_latency_advantage", saving
     return None, saving
 
 
-def native_gain_evidence(cfg, decision, native_view, prompt_tokens, *, unavailable=()):
+def _equal_cache(decision):
+    """All ranks must agree on raw and expected coverage, not just prefix length."""
+    if len(set(decision["matches"])) != 1 or len(set(decision["tiers"])) != 1:
+        return False
+    if decision["matches"][0] and len(set(decision["effective_belief"])) != 1:
+        return False
+    quotes = decision.get("tier_quotes")
+    return quotes is None or all(q == quotes[0] for q in quotes)
+
+
+def native_gain_evidence(cfg, decision, native_view, prompt_tokens, *, unavailable=(), prefill_work_ms=None):
     if native_view is None or type(prompt_tokens) is not int or prompt_tokens <= 0:
         raise ValueError("native gain needs a native preview and actual prompt length")
     candidate, native = decision["rank"], native_view["rank"]
@@ -90,14 +106,31 @@ def native_gain_evidence(cfg, decision, native_view, prompt_tokens, *, unavailab
     if any(not math.isfinite(value) for value in (*estimates, *cache_savings)):
         raise ValueError("unpriced latency estimate is not finite")
 
+    balance = (
+        cfg.affinity_balance_equal_cache
+        and _equal_cache(decision)
+        and isinstance(prefill_work_ms, (list, tuple))
+        and len(prefill_work_ms) == cfg.workers
+        and all(type(t) in (int, float) and math.isfinite(t) and t >= 0 for t in prefill_work_ms)
+    )
+
     def gate_for(rank):
         if rank == native:
             return "native_already_best"
         if rank in unavailable:
             return "rank_unavailable"
-        if effective[rank] <= 0 or cache_savings[rank] <= cache_savings[native]:
+        if balance:
+            # An inflight-count difference, rotation or stale metrics alone
+            # must not cause an override. Require lower outstanding work too.
+            if not _lower_cost(prefill_work_ms[rank], prefill_work_ms[native]) or not _lower_cost(
+                decision["queue_ms"][rank], decision["queue_ms"][native]
+            ):
+                return "no_queue_advantage"
+        elif effective[rank] <= 0 or cache_savings[rank] <= cache_savings[native]:
             return "no_native_cache_advantage"
-        if estimates[native] - estimates[rank] <= (cfg.affinity_min_net_saving_ms or 0):
+        gain = estimates[native] - estimates[rank]
+        floor = cfg.affinity_min_net_saving_ms or 0
+        if gain <= floor or (balance and not _lower_cost(floor, gain)):
             return "no_native_latency_advantage"
         if cfg.affinity_native_pressure_guard and pressure_veto(cfg, native_view, rank):
             return "kv_pressure"
@@ -115,6 +148,10 @@ def native_gain_evidence(cfg, decision, native_view, prompt_tokens, *, unavailab
                 eligible, key=lambda r: (estimates[r], decision["scores_ms"][r], r != candidate, r)
             )
         gate = gates[candidate]
+        if cfg.affinity_balance_equal_cache:
+            selection["candidate_basis"] = "queue_only" if balance else "cache"
+            if balance:
+                selection["prefill_work_advantage_ms"] = prefill_work_ms[native] - prefill_work_ms[candidate]
     else:
         gate = gate_for(candidate)
     return dict(

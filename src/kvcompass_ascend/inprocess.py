@@ -22,7 +22,7 @@ from .active import (
     native_lb_view,
     validate_options,
 )
-from .events import Discovery, EventSubscriber
+from .events import Discovery, EventSubscriber, coalesce_local_target
 from .index import DRAM, HBM, NONE, SSD, make_index
 from .inflight_coalesce import (
     DEFAULT_COMPLETED_GRACE_S,
@@ -212,6 +212,7 @@ class InProcessRuntime:
             prefix_learning_mode=prefix_learning_mode,
             prefix_learning_alignment=prefix_learning_alignment,
             coalesce_guard_revision=1,
+            coalesce_target_revision=1,
         )
 
     def emit(self, kind, **fields):
@@ -410,6 +411,7 @@ class InProcessRuntime:
                             in (
                                 None,
                                 "no_native_cache_advantage",
+                                "no_queue_advantage",
                                 "no_cache_advantage",
                                 "native_already_best",
                             )
@@ -431,6 +433,9 @@ class InProcessRuntime:
                                 unhealthy_ranks=unhealthy,
                                 prefill_work_ms=self.policy.phase_load.get("prefill_work_ms"),
                                 avoided_cost_fn=avoided_cost_fn,
+                                local_target_fn=lambda depth: coalesce_local_target(
+                                    depth, self.discovery.layout_contract()
+                                ),
                                 final_check=lambda rank: check_coalesced_rank(
                                     self.cfg,
                                     native_view,
@@ -440,12 +445,30 @@ class InProcessRuntime:
                                 now=now,
                             )
                             if coalesce["reason"] == "eligible":
-                                gate = coalesce["final_gate"]
-                                if gate is None:
-                                    coalesce_override = coalesce["candidate_rank"]
+                                # Queue-only admission can already have found a
+                                # faster safe destination. A peer must beat or
+                                # tie it without speculative credit for text.
+                                peer_gate = coalesce["final_gate"]
+                                if (
+                                    gate is None
+                                    and (admission or {}).get("candidate_basis") == "queue_only"
+                                    and (
+                                        peer_gate
+                                        or coalesce["unpriced_net_saving_ms"]
+                                        < admission["estimated_net_saving_ms"]
+                                    )
+                                ):
+                                    coalesce.update(peer_reason="eligible", reason="queue_preferred")
+                                else:
+                                    gate = peer_gate
+                                    if gate is None:
+                                        coalesce_override = coalesce["candidate_rank"]
                             elif coalesce["reason"] == "already_colocated" and gate is None:
-                                # With admission off, a score tie could otherwise split this family.
-                                gate = "coalesce_already_colocated"
+                                if (admission or {}).get("candidate_basis") == "queue_only":
+                                    coalesce.update(peer_reason="already_colocated", reason="queue_preferred")
+                                else:
+                                    # With admission off, a score tie could otherwise split this family.
+                                    gate = "coalesce_already_colocated"
         elapsed = measured_us(start)
         override = None
         if self.mode == "active" and gate is None:
@@ -542,8 +565,14 @@ class InProcessRuntime:
                 self.counters["active_without_native_preview"] += 1
             if record["admission"] is not None:
                 self.counters["admission_" + (record["admission"]["gate"] or "accepted")] += 1
-                if self.cfg.affinity_ttft_priority and routing_mode == "active" and not coalesce:
+                if (
+                    self.cfg.affinity_ttft_priority
+                    and routing_mode == "active"
+                    and (not coalesce or coalesce["reason"] != "eligible")
+                ):
                     self.counters["ttft_reranked" if rank != decision.rank else "ttft_kept_price_rank"] += 1
+                    if record["admission"].get("candidate_basis") == "queue_only":
+                        self.counters["ttft_queue_only_redirects"] += 1
             if coalesce and coalesce["reason"] == "eligible":
                 self.counters["inflight_coalesce_eligible"] += 1
                 applied = changed is True and record["override_rank"] == rank == coalesce["candidate_rank"]
@@ -722,6 +751,9 @@ class InProcessRuntime:
                     local = actual_cached = None
                 if record["coalesce_applied"]:
                     depth = record["inflight_coalesce"]["matched_depth"]
+                    target = record["inflight_coalesce"]["local_target_depth"]
+                    outcome = "unknown" if local is None else "met" if local >= target else "shortfall"
+                    self.counters["inflight_coalesced_local_target_" + outcome] += 1
                     result = "unknown" if local is None else "met" if local >= depth else "shortfall"
                     self.counters["inflight_coalesced_local_" + result] += 1
                     if result == "shortfall":
@@ -852,6 +884,11 @@ class InProcessRuntime:
             "prefill_reservation_release": self.cfg.prefill_reservation_release,
             "affinity_admission": {
                 "mode": admission_mode(self.cfg),
+                **(
+                    {"balance_equal_cache": self.cfg.affinity_balance_equal_cache}
+                    if self.cfg.affinity_ttft_priority
+                    else {}
+                ),
                 "enabled": self.cfg.affinity_admission_enabled,
                 "max_inflight_skew": self.cfg.affinity_max_inflight_skew,
                 **(

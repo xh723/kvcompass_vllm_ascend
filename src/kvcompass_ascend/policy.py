@@ -22,6 +22,9 @@ class TierQuote:
     expected_dram: float
     expected_ssd: float
     reload_ms: float
+    # Local evidence eclipsed by a better independent all-shared quote at
+    # this cut. Keep it for feedback, never add it to the priced token count.
+    shared_floor_hbm: int = 0
 
 
 @dataclass
@@ -189,7 +192,18 @@ class RouterPolicy:
                 tuple(self._effective_belief(r, t, cfg.policy) for t in (HBM, DRAM, SSD))
                 for r in range(cfg.workers)
             ]
-            for cut, segments in self.discovery.tier_segments(keys).items():
+            # A failed local prediction need not imply cold prefill. At the same
+            # cut a complete shared chain is also available on a dual holder.
+            # At full HBM confidence a second chain cannot improve a local hit.
+            use_floor = (
+                cfg.engine_state_offload_tiers
+                and (cfg.cpu_scope == "shared" or (cfg.ssd_enabled and cfg.ssd_scope == "shared"))
+                and any(bh < 1.0 for bh, _, _ in weights)
+            )
+            shared_cuts = {} if use_floor else None
+            paths = self.discovery.tier_segments(keys, shared_cuts=shared_cuts)
+            for cut, segments in paths.items():
+                whole = shared_cuts.get(cut) if shared_cuts else None
                 for r, (h, d, s) in enumerate(segments):
                     if not (h or d or s):
                         continue
@@ -197,10 +211,20 @@ class RouterPolicy:
                     expected = h * bh + d * bd + s * bs
                     reload = reload_cost_ms(cfg, DRAM, d * bd) + reload_cost_ms(cfg, SSD, s * bs)
                     saving = cfg.beta_ms_per_token[r] * expected - reload
+                    floor_hbm = 0
+                    if h and bh < 1.0 and whole:
+                        _, fd, fs = whole
+                        fallback_expected = fd * bd + fs * bs
+                        fallback_cost = reload_cost_ms(cfg, DRAM, fd * bd) + reload_cost_ms(cfg, SSD, fs * bs)
+                        fallback_saving = cfg.beta_ms_per_token[r] * fallback_expected - fallback_cost
+                        if fallback_saving > saving:
+                            floor_hbm = h
+                            h, d, s = whole
+                            expected, reload, saving = fallback_expected, fallback_cost, fallback_saving
                     if saving > best[r]:
                         best[r] = saving
                         matches[r], tiers[r] = cut, SSD if s else DRAM if d else HBM
-                        quotes[r] = TierQuote(h, d, s, expected, d * bd, s * bs, reload)
+                        quotes[r] = TierQuote(h, d, s, expected, d * bd, s * bs, reload, floor_hbm)
             self.lookup_quotes = quotes
         else:
             for cut, key in keys.items():
@@ -413,15 +437,27 @@ class RouterPolicy:
                 # Score the external claim only beyond H. A promotion into HBM still
                 # satisfies it. Never credit a demoted local prefix as an HBM hit.
                 alpha = self.cfg.belief_alpha
-                if quote.hbm and actual_local is not None:
-                    ratio = min(1.0, max(0, actual_local) / quote.hbm)
+                local_evidence = quote.hbm or quote.shared_floor_hbm
+                if local_evidence and actual_local is not None:
+                    ratio = min(1.0, max(0, actual_local) / local_evidence)
                     self.belief[rank] += alpha * (ratio - self.belief[rank])
+                if quote.shared_floor_hbm:
+                    # A local hit can restore HBM confidence, but does not
+                    # confirm the independent shared copy hidden underneath.
+                    if actual_local is None or actual_local >= claimed:
+                        return
+                    # Counts do not identify which tier owns a remaining
+                    # suffix after a partial local recovery of a mixed path.
+                    if actual_local > 0 and quote.dram and quote.ssd:
+                        return
+                    external = claimed - actual_local
                 if actual_cached is not None:
-                    ratio = min(1.0, max(0, actual_cached - quote.hbm) / external)
+                    start = actual_local if quote.shared_floor_hbm else quote.hbm
+                    ratio = min(1.0, max(0, actual_cached - start) / external)
                     for kind, count in ((DRAM, quote.dram), (SSD, quote.ssd)):
                         if count and self._is_shared_tier(kind):
                             self.shared_belief[kind] += alpha * (ratio - self.shared_belief[kind])
-                    if not quote.hbm and not self._is_shared_tier(tier):
+                    if not local_evidence and not self._is_shared_tier(tier):
                         self.belief[rank] += alpha * (ratio - self.belief[rank])
                 return
         if actual_cached is not None and claimed > 0 and not failed:

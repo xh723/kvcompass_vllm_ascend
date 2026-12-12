@@ -93,6 +93,8 @@ class Config:
     affinity_min_net_saving_ms: float | None = None
     # Rerank feasible native-relative overrides by the single request's TTFT.
     affinity_ttft_priority: bool = False
+    # Optional queue-only redirects restricted to identical cache opportunities.
+    affinity_balance_equal_cache: bool = False
     lambda_max: float = 8.0
     tau_ms: float = 100.0
     belief_alpha: float = 0.2
@@ -212,6 +214,10 @@ class Config:
             self.affinity_ttft_priority and not self.affinity_native_pressure_guard
         ):
             raise ValueError("affinity_ttft_priority must be boolean and requires native_pressure")
+        if type(self.affinity_balance_equal_cache) is not bool or (
+            self.affinity_balance_equal_cache and not self.affinity_ttft_priority
+        ):
+            raise ValueError("affinity_balance_equal_cache must be boolean and requires native_ttft")
         finite_number(self.affinity_kv_pressure_threshold, "affinity_kv_pressure_threshold")
         if self.affinity_kv_pressure_threshold > 1 or (
             self.affinity_kv_pressure_threshold != 0.5 and not self.affinity_native_pressure_guard
@@ -340,6 +346,7 @@ class Config:
             result.pop("affinity_native_gain_guard")
         defaults = dict(
             affinity_ttft_priority=False,
+            affinity_balance_equal_cache=False,
             affinity_kv_pressure_threshold=0.5,
             affinity_min_net_saving_ms=None,
             engine_state_enabled=True,

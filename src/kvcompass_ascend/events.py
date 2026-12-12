@@ -23,6 +23,26 @@ LOG = logging.getLogger(__name__)
 END_SEQ = b"\xff" * 8
 
 
+def verifier_groups(contract):
+    geometry = contract.get("geometry", {})
+    groups = geometry.get("eagle_full_groups")
+    if not groups:
+        return ()
+    return tuple(
+        (g["group_idx"], min(geometry["hit_alignment_tokens"], g["block_size"]))
+        for g in contract["groups"]
+        if g["group_idx"] in groups
+    )
+
+
+def coalesce_local_target(depth, contract):
+    """Largest aligned local target supported by this digest, before residency checks."""
+    contract = contract or {}
+    alignment = contract.get("geometry", {}).get("hit_alignment_tokens", 1)
+    margin = max((m for _, m in verifier_groups(contract)), default=0)
+    return max(0, depth - margin) // alignment * alignment
+
+
 def hash_id(value) -> str | None:
     if value is None:
         return None
@@ -175,19 +195,13 @@ class Discovery:
         if self.depth_holders[depth] <= 0:
             del self.depth_holders[depth]
 
-    def _verifier(self):
-        contract = self.cfg.engine_contract or next(
+    def layout_contract(self):
+        return self.cfg.engine_contract or next(
             (state.contract for state in self.ranks if getattr(state, "contract", None)), {}
         )
-        geometry = contract.get("geometry", {})
-        groups = geometry.get("eagle_full_groups")
-        if not groups:
-            return ()
-        return tuple(
-            (g["group_idx"], min(geometry["hit_alignment_tokens"], g["block_size"]))
-            for g in contract["groups"]
-            if g["group_idx"] in groups
-        )
+
+    def _verifier(self):
+        return verifier_groups(self.layout_contract())
 
     def query_cuts(self, prompt_len: int) -> list[int]:
         cuts = self.cfg.cuts if self.cfg.cut_mode == "fixed" else self.depth_holders
@@ -233,7 +247,9 @@ class Discovery:
                 if not state.external_depths[depth]:
                     del state.external_depths[depth]
 
-    def tier_segments(self, keys: dict[int, int]) -> dict[int, list[tuple[int, int, int]]]:
+    def tier_segments(
+        self, keys: dict[int, int], *, shared_cuts=None
+    ) -> dict[int, list[tuple[int, int, int]]]:
         """Resolve each candidate to (HBM, DRAM, SSD) token counts per rank.
 
         AscendStore receives one complete local prefix length, then queries
@@ -247,6 +263,7 @@ class Discovery:
         full = [g for g, mode in groups.items() if mode == "full"]
         fixed = set(self.cfg.cuts) if self.cfg.cut_mode == "fixed" else None
         paths = [_TierPath() for _ in self.ranks]
+        external = _TierPath() if shared_cuts is not None else None
         verifier = self._verifier()
         result = {}
         for cut, key in keys.items():
@@ -262,6 +279,13 @@ class Discovery:
                         if tier != common:
                             local = private.setdefault(r, {})
                             local[group] = min(local.get(group, (SSD, size)), (tier, size))
+            # Never infer a shared fallback from another rank's quote. That
+            # quote may itself rely on HBM or a rank-private external block.
+            # Keep a separate chain rooted at zero across all intermediate cuts.
+            if external is not None and shared:
+                whole = external.extend(cut, shared, full, len(groups))
+                if (whole[1] or whole[2]) and (fixed is None or cut in fixed):
+                    shared_cuts[cut] = whole
             row = [(0, 0, 0)] * self.cfg.workers
             for r in fresh:
                 # Never start a shared suffix on a native-index false hit.

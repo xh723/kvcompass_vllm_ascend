@@ -60,6 +60,10 @@ def test_complete_paired_matrix_is_order_independent():
         assert diffs["A3_vs_A1"]["output_tok_s"] == pytest.approx(5)
         assert diffs["B2_vs_B1"]["output_tok_s"] == pytest.approx(20)
         assert diffs["A3_vs_A1"]["ttft_avg_ms"] == pytest.approx((0 - 50 - 200 / 3) / 3)
+        trends = result["paired_spread"]["A3_vs_A1"]
+        assert trends["ttft_avg_ms"]["improved"] == 2 and trends["ttft_avg_ms"]["tied"] == 1
+        assert trends["ttft_avg_ms"]["min_pct"] == pytest.approx(-200 / 3)
+        assert trends["output_tok_s"]["improved"] == trends["duration_s"]["improved"] == 3
     with pytest.raises(ValueError, match="missing"):
         matrix.audit(csv_text(rows[:-1]))
     for row in rows:

@@ -11,12 +11,12 @@ from test_tier_pricing import arm
 audit = script("audit_tier_pricing")
 
 
-def sample(network=0.08):
+def sample(network=0.08, *, media=("CPU", "SSD")):
     d = directory()
     d.cfg.ssd_fixed_overhead_ms = 0.05
     d.cfg.network_ms[1] = network
-    put(d, 0, "CPU", 0, 4)
-    put(d, 0, "SSD", 4, 8)
+    put(d, 0, media[0], 0, 4)
+    put(d, 0, media[1], 4, 8)
     put(d, 1, "GPU", 0, 8)
     decision = arm(d).decide(list(range(9))).to_dict()
     selected = decision["rank"]
@@ -48,6 +48,9 @@ def test_remove_only_ssd_slope_not_setup_or_dram(tmp_path, monkeypatch):
     audit.main()
     report = json.loads(output.read_text(encoding="utf-8"))
     assert report["passed"] and report["strict_best_rank_flips"] == 1
+    assert report["require_media"] == "ssd" and report["ssd_slope_testable"]
+    assert report["quotes"]["external_linear_positive"] == 1
+    assert report["quotes"]["dram_linear_positive"] == report["quotes"]["ssd_fixed_positive"] == 1
     assert report["redirect"]["strict_flips_vs_native"] == 1
     assert report["quotes"]["ssd_linear_positive"] == 1
     assert report["quotes"]["selected_with_ssd_linear"] == 0
@@ -60,6 +63,42 @@ def test_remove_only_ssd_slope_not_setup_or_dram(tmp_path, monkeypatch):
     assert report["redirect"]["gain_sign_flips"] == 1
     with pytest.raises(FileExistsError):
         audit.main()
+
+
+def test_dram_only_requires_explicit_external_scope(tmp_path, monkeypatch):
+    cfg, rows = sample(media=("CPU", "CPU"))
+    strict = audit.assess(cfg, rows)
+    assert not strict["passed"] and not strict["errors"] and not strict["ssd_slope_testable"]
+    config, journal, output = (tmp_path / name for name in ("cfg.json", "j.jsonl", "audit.json"))
+    config.write_text(json.dumps(cfg.to_dict()), encoding="utf-8")
+    journal.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    argv = ["audit", "--config", str(config), "--journal", str(journal), "--output", str(output)]
+    monkeypatch.setattr(sys, "argv", [*argv, "--require-media", "external"])
+    audit.main()
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["passed"] and report["require_media"] == "external" and not report["ssd_slope_testable"]
+    q = report["quotes"]
+    assert q["dram_linear_positive"] == q["external_linear_positive"] == q["requests_with_dram_linear"] == 1
+    assert q["selected_with_dram_linear"] == 1
+    assert q["ssd_linear_positive"] == q["selected_with_ssd_linear"] == q["ssd_fixed_positive"] == 0
+    rows[1]["decision"]["tier_quotes"][0]["reload_ms"] += 1
+    assert not audit.assess(cfg, rows, require_media="external")["passed"]
+
+
+def test_external_mode_does_not_accept_hbm_alone_or_hide_missing_ssd():
+    cfg, rows = sample(media=("GPU", "GPU"))
+    report = audit.assess(cfg, rows, require_media="external")
+    assert not report["passed"] and not report["errors"] and not any(report["quotes"].values())
+    with pytest.raises(ValueError, match="require_media"):
+        audit.assess(cfg, rows, require_media="unknown")
+    cfg, rows = sample(media=("SSD", "SSD"))
+    report = audit.assess(cfg, rows, require_media="external")
+    assert report["passed"] and report["ssd_slope_testable"] and not report["quotes"]["dram_linear_positive"]
+    cfg.ssd_enabled, cfg.ssd_scope = False, "per_rank"
+    rows[0]["config_sha256"] = cfg.fingerprint()
+    assert not audit.assess(cfg, rows, require_media="external")["passed"]
+    with pytest.raises(ValueError, match="requested external tiers"):
+        audit.assess(cfg, rows)
 
 
 def test_ties_and_coalescing_are_not_ordinary_redirects():
@@ -103,13 +142,16 @@ def test_ttft_uses_actual_destination_and_ignores_capacity_multiplier_in_gain():
 
 
 @pytest.mark.parametrize(
-    "field", ["reload_ms", "expected_ssd", "ssd", "queue_ms", "scores_ms", "capacity_price"]
+    "field",
+    ["reload_ms", "expected_ssd", "ssd", "queue_ms", "scores_ms", "capacity_price", "shared_floor_hbm"],
 )
 def test_inconsistent_decision_excluded_before_aggregation(field):
     cfg, rows = sample()
     dec = rows[1]["decision"]
     if field == "capacity_price":
         dec[field] += 1
+    elif field == "shared_floor_hbm":
+        dec["tier_quotes"][1][field] = 8
     elif field in dec:
         dec[field][0] += 1
     else:

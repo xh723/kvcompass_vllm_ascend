@@ -9,6 +9,8 @@ from pathlib import Path
 from kvcompass_ascend.config import Config, finite_number, strict_json
 from kvcompass_ascend.index import DRAM, HBM, NONE, SSD
 
+MEDIA_REQUIREMENTS = ("ssd", "external")
+
 
 def _close(a, b):
     return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-6)
@@ -33,11 +35,16 @@ def _prices(cfg, row):
     prices = []
     for r, quote in enumerate(dec["tier_quotes"]):
         h, d, s = (quote[k] for k in ("hbm", "dram", "ssd"))
+        floor_hbm = quote.get("shared_floor_hbm", 0)
         match, tier = dec["matches"][r], dec["tiers"][r]
         if (
             any(type(x) is not int or x < 0 for x in (h, d, s, match, tier))
             or h + d + s != match
+            or type(floor_hbm) is not int
+            or not 0 <= floor_hbm <= match
+            or (floor_hbm and (h or (d and cfg.cpu_scope != "shared") or (s and cfg.ssd_scope != "shared")))
             or match >= length
+            or (s > 0 and not cfg.ssd_enabled)
             or tier != (SSD if s else DRAM if d else HBM if h else NONE)
         ):
             raise ValueError("inconsistent tier coverage")
@@ -115,17 +122,19 @@ def _placement(cfg, row):
     return ("coalesced" if applied else "redirect"), native
 
 
-def assess(cfg, rows):
+def assess(cfg, rows, *, require_media="ssd"):
     cfg.validate()
+    if require_media not in MEDIA_REQUIREMENTS:
+        raise ValueError("require_media must be ssd or external")
     if (
         cfg.workers < 2
         or cfg.policy != "kvcompass"
         or cfg.load_model != "legacy"
         or cfg.hbm_load_mode == "active"
         or not cfg.engine_state_offload_tiers
-        or not cfg.ssd_enabled
+        or (require_media == "ssd" and not cfg.ssd_enabled)
     ):
-        raise ValueError("requires legacy three-tier KVCompass")
+        raise ValueError("requires legacy KVCompass with the requested external tiers")
     if not rows or any(not isinstance(r, dict) for r in rows):
         raise ValueError("missing or malformed journal")
     start = rows[0]
@@ -139,7 +148,17 @@ def assess(cfg, rows):
         raise ValueError("select one active API epoch with matching config fingerprint")
     dispatches = [row for row in rows if row.get("type") == "dispatch"]
     counts = Counter(row["request_id"] for row in dispatches if isinstance(row.get("request_id"), str))
-    errors, excluded, quotes = Counter(), Counter(), Counter(ssd_linear_positive=0)
+    errors, excluded = Counter(), Counter()
+    quotes = Counter(
+        dram_linear_positive=0,
+        ssd_linear_positive=0,
+        external_linear_positive=0,
+        ssd_fixed_positive=0,
+        requests_with_dram_linear=0,
+        requests_with_ssd_linear=0,
+        selected_with_dram_linear=0,
+        selected_with_ssd_linear=0,
+    )
     groups = {
         name: Counter(count=0, nonpositive_unpriced_gain=0, strict_flips_vs_native=0, gain_sign_flips=0)
         for name in ("redirect", "coalesced")
@@ -173,9 +192,14 @@ def assess(cfg, rows):
             continue
         verified += 1
         missing_preview += native is None
-        quotes["ssd_linear_positive"] += sum(p["ssd_linear_ms"] > 0 for p in prices)
-        quotes["requests_with_ssd_linear"] += any(p["ssd_linear_ms"] > 0 for p in prices)
-        quotes["selected_with_ssd_linear"] += prices[row["dispatch_rank"]]["ssd_linear_ms"] > 0
+        for tier, field in (("dram", "dram_ms"), ("ssd", "ssd_linear_ms")):
+            positive = [p[field] > 0 for p in prices]
+            quotes[f"{tier}_linear_positive"] += sum(positive)
+            quotes[f"requests_with_{tier}_linear"] += any(positive)
+            quotes[f"selected_with_{tier}_linear"] += positive[row["dispatch_rank"]]
+        # Count each rank once, including mixed suffixes. A fixed fee alone is insufficient.
+        quotes["external_linear_positive"] += sum(p["dram_ms"] > 0 or p["ssd_linear_ms"] > 0 for p in prices)
+        quotes["ssd_fixed_positive"] += sum(p["ssd_fixed_ms"] > 0 for p in prices)
         with_cost = [p["score_ms"] for p in prices]
         without = [p["without_slope_ms"] for p in prices]
         a, b = _winner(with_cost), _winner(without)
@@ -212,7 +236,9 @@ def assess(cfg, rows):
                 )
             )
     return dict(
-        passed=not errors and quotes["ssd_linear_positive"] > 0,
+        passed=not errors and quotes[f"{require_media}_linear_positive"] > 0,
+        require_media=require_media,
+        ssd_slope_testable=quotes["ssd_linear_positive"] > 0,
         pid=start["pid"],
         config_sha256=start["config_sha256"],
         dispatches=len(dispatches),
@@ -225,7 +251,8 @@ def assess(cfg, rows):
         tied_best_rank_comparisons=ties,
         **groups,
         redirects=redirects,
-        scope="Dispatch-only sensitivity across all recorded ranks. Remove only gamma_ssd * expected_ssd. "
+        scope="Dispatch-only sensitivity across all recorded ranks. With no SSD slope evidence, "
+        "flip counts cannot establish SSD sensitivity. Remove only gamma_ssd * expected_ssd. "
         "Cuts, beliefs, queue, lambda and SSD setup cost stay fixed. Health masks are unknown. "
         "No reselection of cuts, admission or workload replay. Gains are estimates without lambda, "
         "not observed latency savings or physical SSD reads.",
@@ -236,10 +263,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("config", "journal", "output"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument(
+        "--require-media",
+        choices=MEDIA_REQUIREMENTS,
+        default="ssd",
+        help="require positive SSD slope pricing (default) or any positive DRAM/SSD slope (external)",
+    )
     args = parser.parse_args()
     with Path(args.journal).open(encoding="utf-8") as stream:
         rows = [strict_json(line) for line in stream if line.strip()]
-    report = assess(Config.load(args.config), rows)
+    report = assess(Config.load(args.config), rows, require_media=args.require_media)
     path = Path(args.output)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as stream:

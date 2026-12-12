@@ -7,6 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from kvcompass_ascend.config import Config
+from kvcompass_ascend.events import coalesce_local_target
 from kvcompass_ascend.native_gain import check_coalesced_rank, native_gain_evidence
 
 
@@ -16,6 +17,9 @@ def assess(cfg, rows, status, require_passthrough=False):
         raise ValueError("select exactly one API epoch")
     start = starts[0]
     guard_revision = start.get("coalesce_guard_revision", 0)
+    target_revision = start.get("coalesce_target_revision", 0)
+    if type(target_revision) is not int or target_revision not in (0, 1):
+        raise ValueError("unknown coalescing target revision")
     if type(guard_revision) is not int or guard_revision not in (0, 1):
         raise ValueError("unknown coalescing guard revision")
     if cfg.affinity_ttft_priority and guard_revision != 1:
@@ -32,6 +36,7 @@ def assess(cfg, rows, status, require_passthrough=False):
             finishes[row["request_id"]].append(row)
     overrides, mismatches, gains, missing_preview = [], [], [], 0
     coalesced = []
+    local_targets = defaultdict(int)
     for events in dispatches.values():
         row = events[0]
         if row.get("override_rank") is not None:
@@ -49,14 +54,40 @@ def assess(cfg, rows, status, require_passthrough=False):
             or (cfg.affinity_min_net_saving_ms is not None)
         )
         unavailable = (row.get("admission") or {}).get("unavailable_ranks", ())
+        work = row.get("load_snapshot", {}).get("prefill_work_ms")
         if row.get("override_rank") is not None and hint.get("reason") == "eligible":
             try:
                 valid = row["dispatch_rank"] not in unavailable
+                if cfg.engine_contract is not None:
+                    depth = hint["matched_depth"]
+                    target = coalesce_local_target(depth, cfg.engine_contract)
+                    if target_revision:
+                        valid &= target > 0 and hint["local_target_depth"] == target
+                    fs = finishes.get(row["request_id"], [])
+                    if len(fs) == 1:
+                        finish = fs[0]
+                        local = finish.get("actual_local_cached_tokens")
+                        if (
+                            type(local) is int
+                            and 0 <= local <= row["prompt_tokens"]
+                            and finish.get("engine_index") == row["dispatch_rank"]
+                            and not finish.get("abort_requested")
+                            and not finish.get("engine_error")
+                        ):
+                            local_targets["paired"] += 1
+                            local_targets["text_shortfall"] += local < depth
+                            local_targets["local_target_shortfall"] += local < target
+                            local_targets["text_short_but_target_met"] += target <= local < depth
                 if guard_revision:
                     estimates = None
                     if strict:
                         estimates = native_gain_evidence(
-                            cfg, row["decision"], native, row["prompt_tokens"], unavailable=unavailable
+                            cfg,
+                            row["decision"],
+                            native,
+                            row["prompt_tokens"],
+                            unavailable=unavailable,
+                            prefill_work_ms=work,
                         )["unpriced_estimates_ms"]
                     gate, saving = check_coalesced_rank(cfg, native, row["dispatch_rank"], estimates)
                     valid &= gate is None and hint["final_gate"] is None
@@ -81,13 +112,20 @@ def assess(cfg, rows, status, require_passthrough=False):
             evidence = None
             try:
                 evidence = native_gain_evidence(
-                    cfg, row["decision"], native, row["prompt_tokens"], unavailable=unavailable
+                    cfg,
+                    row["decision"],
+                    native,
+                    row["prompt_tokens"],
+                    unavailable=unavailable,
+                    prefill_work_ms=work,
                 )
                 reported = row["admission"]["estimated_net_saving_ms"]
                 valid = evidence["gate"] is None and math.isclose(
                     reported, evidence["estimated_net_saving_ms"], rel_tol=1e-9, abs_tol=1e-6
                 )
                 valid &= row["dispatch_rank"] == row["override_rank"] == evidence["candidate_rank"]
+                if cfg.affinity_balance_equal_cache:
+                    valid &= row["admission"]["candidate_basis"] == evidence["candidate_basis"]
             except (ValueError, TypeError, KeyError, IndexError):
                 valid = False
             fs = finishes.get(row["request_id"], [])
@@ -168,6 +206,8 @@ def assess(cfg, rows, status, require_passthrough=False):
         fallback_preview_mismatches=mismatches,
         gain_contract=gains,
         coalesce_guard_revision=guard_revision,
+        coalesce_target_revision=target_revision,
+        coalesced_local_targets=dict(local_targets),
         coalescing=coalesced,
         observer_timings=status.get("observer_timings", {"available": False}),
         preemption_timeline_available=previous is not None,

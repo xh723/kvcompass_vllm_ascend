@@ -55,7 +55,13 @@ def policy_applied(row):
         and row.get("dispatch_rank") == preview.get("rank")
         and row.get("fallback_reason") == admission.get("gate")
         and admission.get("gate")
-        in ("native_already_best", "no_native_cache_advantage", "no_native_latency_advantage", "kv_pressure")
+        in (
+            "native_already_best",
+            "no_native_cache_advantage",
+            "no_native_latency_advantage",
+            "no_queue_advantage",
+            "kv_pressure",
+        )
     )
 
 

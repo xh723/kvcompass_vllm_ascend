@@ -202,6 +202,7 @@ class InFlightPrefixCoalescer:
         unhealthy_ranks: set[int] | tuple[int, ...] = (),
         prefill_work_ms: list[float] | None = None,
         avoided_cost_fn=None,
+        local_target_fn=None,
         final_check=None,
         now: float,
     ) -> dict:
@@ -256,6 +257,13 @@ class InFlightPrefixCoalescer:
             self.counters["no_inflight_peer"] += 1
             return result
 
+        # A shared text digest is not a local KV claim. Some hybrid
+        # coordinators additionally require a matching successor block.
+        target = local_target_fn(best_depth) if local_target_fn is not None else best_depth
+        if target <= 0:
+            self.counters["no_local_target"] += 1
+            return dict(result, reason="no_local_target", matched_depth=best_depth, local_target_depth=0)
+
         # If native_rank itself already holds a peer at best_depth, keep native (zero override needed).
         for depth, rank, rid, is_inflight in matched_peers:
             if rank == native_rank:
@@ -265,6 +273,7 @@ class InFlightPrefixCoalescer:
                     "candidate_rank": rank,
                     "source_request_id": rid,
                     "matched_depth": depth,
+                    "local_target_depth": target,
                     "inflight_peer": is_inflight,
                 }
 
@@ -289,7 +298,7 @@ class InFlightPrefixCoalescer:
             avoided_cost: float | None = None
             if use_prefill_guard:
                 extra_prefill = max(0.0, float(prefill_work_ms[rank]) - native_prefill)
-                avoided_cost = float(avoided_cost_fn(depth))
+                avoided_cost = float(avoided_cost_fn(target))
                 if extra_prefill > 0.0 and extra_prefill > avoided_cost * self.prefill_tolerance:
                     prefill_rejected = True
                     continue
@@ -307,6 +316,7 @@ class InFlightPrefixCoalescer:
                 **result,
                 "reason": reason,
                 "matched_depth": best_depth,
+                "local_target_depth": target,
             }
 
         # Compare each distinct peer before choosing. A veto on one holder
@@ -332,6 +342,7 @@ class InFlightPrefixCoalescer:
             "candidate_rank": rank,
             "source_request_id": rid,
             "matched_depth": depth,
+            "local_target_depth": target,
             "inflight_peer": is_inflight,
         }
         if use_prefill_guard:

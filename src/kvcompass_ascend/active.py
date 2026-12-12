@@ -81,7 +81,12 @@ def affinity_admission(policy, decision, native_view=None, prompt_tokens=None):
             unavailable = [r for r, until in enumerate(policy.unhealthy_until) if now < until]
             try:
                 evidence = native_gain_evidence(
-                    cfg, decision.to_dict(), native_view, prompt_tokens, unavailable=unavailable
+                    cfg,
+                    decision.to_dict(),
+                    native_view,
+                    prompt_tokens,
+                    unavailable=unavailable,
+                    prefill_work_ms=policy.phase_load.get("prefill_work_ms"),
                 )
             except (ValueError, TypeError, KeyError):
                 return "native_gain_unavailable", detail

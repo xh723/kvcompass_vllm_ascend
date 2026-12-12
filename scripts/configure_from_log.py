@@ -50,9 +50,10 @@ def pool_beta(cfg: Config) -> Config:
     return cfg
 
 
-def apply_admission(cfg: Config, mode: str) -> Config:
+def apply_admission(cfg: Config, mode: str, *, balance_equal_cache=False) -> Config:
     """Configure tier-aware affinity admission and optional TTFT reranking."""
     cfg.affinity_ttft_priority = mode == "native_ttft"
+    cfg.affinity_balance_equal_cache = balance_equal_cache
     if mode not in ("native_pressure", "native_ttft"):
         cfg.affinity_kv_pressure_threshold = 0.5
     if mode == "off":
@@ -201,7 +202,14 @@ if __name__ == "__main__":
         "--kv-pressure-threshold", type=float, help="native_pressure/native_ttft veto in [0,1]"
     )
     parser.add_argument("--min-net-saving-ms", type=float, help="optional strict unpriced gain floor in ms")
+    parser.add_argument(
+        "--balance-equal-cache",
+        action="store_true",
+        help="allow native_ttft to balance confirmed prefill work on equal quotes, including all cold",
+    )
     args = parser.parse_args()
+    if args.balance_equal_cache and args.admission != "native_ttft":
+        parser.error("--balance-equal-cache requires --admission native_ttft")
     config = Config.load(args.config)
     overrides = (args.workers, args.served_model, args.namespace)
     retargeting = any(value is not None for value in overrides)
@@ -235,7 +243,7 @@ if __name__ == "__main__":
     if args.pool_beta:
         config = pool_beta(config)
     if args.admission is not None:
-        config = apply_admission(config, args.admission)
+        config = apply_admission(config, args.admission, balance_equal_cache=args.balance_equal_cache)
     if args.kv_pressure_threshold is not None:
         if not config.affinity_native_pressure_guard:
             parser.error("--kv-pressure-threshold requires native_pressure or native_ttft")

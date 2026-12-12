@@ -84,6 +84,22 @@ def means(rows):
     return {m: fmean(row[m] for row in rows) for m in METRICS}
 
 
+def paired_spread(rows):
+    """Expose sign reversals and ranges without making a significance claim."""
+    result = {}
+    for metric in METRICS:
+        changes = [r[metric] for r in rows]
+        direction = -1 if metric.endswith("_ms") or metric == "duration_s" else 1
+        result[metric] = dict(
+            min_pct=min(changes),
+            max_pct=max(changes),
+            improved=sum(change * direction > 0 for change in changes),
+            worsened=sum(change * direction < 0 for change in changes),
+            tied=changes.count(0),
+        )
+    return result
+
+
 def audit(stream, datasets=tuple(REQUESTS), reps=3):
     reader = csv.DictReader(stream, strict=True)
     header = reader.fieldnames or []
@@ -133,6 +149,9 @@ def audit(stream, datasets=tuple(REQUESTS), reps=3):
             arm_means={a: means([run[a] for run in runs]) for a in ARMS},
             paired_mean_change_pct={
                 k: means([p["change_pct"][k] for p in pairs]) for k in pairs[0]["change_pct"]
+            },
+            paired_spread={
+                k: paired_spread([p["change_pct"][k] for p in pairs]) for k in pairs[0]["change_pct"]
             },
             mean_interaction=means([p["interaction"] for p in pairs]),
             per_rep={i: p for i, p in enumerate(pairs, 1)},

@@ -1,5 +1,7 @@
 # 0.30 首 token 调度与四臂性能验证
 
+本轮先读第 4 节，按实际驻留证据选择报价审核模式。第 1 节的默认命令用于要求出现 SSD 报价的场景。
+
 适用于单机 vLLM / vllm-ascend 0.30、legacy 评分、可选 AscendStoreConnector + MemCache + DirStore。沿用服务器的 AISBench 和有序数据。现有测试轮次继续用原提交，避免在正在使用的 editable 安装目录切分支或重装。新一轮另开独立环境，或等当前轮次结束再升级。探针和性能测试分别启动。
 
 ## 1. 只读复核已有 A3 日志
@@ -92,3 +94,46 @@ python scripts/audit_four_arm_matrix.py --input results/matrix.csv --output resu
 `engine_epoch` 填本轮唯一标识，多 rank 可用 `|` 拼接。`dataset_sha256` 对有序输入求哈希。`deployment_sha256` 对预先冻结的公共实验计划文件求哈希，含两套标定、四臂差异和冷启动步骤，排除时间、输出目录和当次臂名。各轮另留实际启动清单备核。输入和输出 token 用该次实测总量，时长为秒，延迟为毫秒。工具验证所填摘要的一致性，无法独立证明服务重启或回答准确性。
 
 报告列出各臂均值、各轮配对变化、配对百分比均值及交互项 `(A3−A1)−(B2−B1)`。吞吐正值、延迟负值代表改善。分位数跨轮取均值，不能当作合池分位数。判断叠加价值先看 A3 相对 A1 与 B2，再看相对 B1 的整栈结果。保留三轮的离散度和既定 SLO goodput，不能用单轮改派计数推算可节省的秒数。
+
+## 4. 同价请求、合流和双驻留复核
+
+### 4.1 先复用旧日志
+
+用原绑定配置、含 start 的完整 journal 和同一 API epoch 结清的 status 运行第 3 节的两条审核命令。适用于 `83f71c2` 与之后的 active 轮次。使用新目录保存报告。不要在旧 epoch 上追加流量。
+
+* `tier_routing.redirect_attribution` 按普通改派和合流拆分。看 `ordinary`、`coalesced` 中的 `all_ranks_cold`、`all_ranks_same_quote`（包括全冷）、`queue_saving_positive` 和 `by_relation`。只有派发目标和原生预览不同才计改派。等深可能存在介质、置信度和费用差异。四个报价不全相同也不代表实际目标优于原生。无预览、同选、显式 rank 单独核对。
+* `native_choice.active_overrode_higher_kv_pressure` 表示改派目标有等待、其引擎 KV 占用高于 0.5 且原生负载评分更差。该统计固定使用 0.5，不读取 MemCache DRAM 用量。结合 `fallback_kv_pressure` 查看真正的压力否决。原生同选不计为损失的改派机会。
+* `execution.json` 的 `coalesced_local_targets` 使用原绑定的 `engine_contract.geometry` 复算合流目标。无绑定时不猜测。原始 `matched_depth` 及 `local_shortfall` 口径保持不变。若实际启用了 `eagle_full_groups`，保留各组所需最大后继验证窗口，再按命中对齐粒度向下取整。新 journal 记录 `local_target_depth`。比较 `text_shortfall`、`local_target_shortfall`、`text_short_but_target_met`。该目标只表示已匹配文本允许估计的深度，不能保证 checkpoint 已发布。
+* A3 按第 1 节审核报价。SSD 专项保留默认严格门。业务仅涉及共享 DRAM 时用以下命令。至少要有一个可复算的正外层线性项。若 `ssd_slope_testable=false`，本次无法评估 SSD 斜率。A2/B2 没有外层报价，不执行此项。
+
+```bash
+python scripts/audit_tier_pricing.py --config "$CFG" --require-media external \
+  --journal "$RUN/kvcompass.journal.jsonl" --output "$RUN/external-pricing.json"
+```
+
+### 4.2 本版行为与同版本筛查
+
+有本地 HBM 证据时，只有从零连续、同一切点且所有组完整的共享链才可作为回载备选。局部私有块、单个 checkpoint 和过期观测都不满足要求。若受本地置信度折算影响，独立共享路径净价值更高，则只用它报价。原 HBM 深度另记 `shared_floor_hbm` 用于更新本地置信度，不叠加 token。查看 `tier_routing.cache.shared_floor_candidates` 和 `shared_floor_selected`。这两个值可能为零，不能用历史未记录的备选路径推断实际节省。
+
+新实验只在 `native_ttft` 上显式追加 `--balance-equal-cache`。所有 rank 的缓存机会必须一致，包括全部为冷的情况。只有候选在途 prefill 工作量和预计队列时间都更低、预计首 token 净节省严格过门，且健康和压力检查通过，才允许按负载改派。计数微差不触发改派。合流候选不能覆盖更快且已经准入的负载候选。留意 `admission.candidate_basis=queue_only`、`inflight_coalesce.reason=queue_preferred` 和 `status.counters.ttft_queue_only_redirects`。未追加开关时保持严格缓存优势准入。
+
+下面分别以对应路径的原标定文件和完整布局日志作为 `BASE` 和 `LAYOUT_LOG`，`OUT` 使用分开的新目录。确认 `hbm_load_mode=off`、`prefill_reservation_release=first_token`。P 使用原始 P 配置作为输入，确保未继承可选的 `affinity_min_net_saving_ms`。四种配置均使用相同的模型、拓扑和对应路径的标定。
+
+```bash
+mkdir -p "$OUT"
+build_arm() {
+  name="$1"
+  shift
+  python scripts/configure_from_log.py --config "$BASE" --log "$LAYOUT_LOG" \
+    --cut-mode observed --output "$OUT/$name.local.json" "$@"
+}
+build_arm P --admission native_pressure --kv-pressure-threshold 0.5
+build_arm O --admission off
+build_arm T --admission native_ttft --min-net-saving-ms 0 --kv-pressure-threshold 0.5
+build_arm Q --admission native_ttft --min-net-saving-ms 0 --kv-pressure-threshold 0.5 --balance-equal-cache
+```
+
+1. 完成功能 epoch 后独立启动每次筛查。先在 hit50/40 GB 固定合流开启，对照 P、O、T、Q。T→Q 只改变同价负载分流，比较 TTFT 均值与 P50、P95、P99、E2E 尾部及吞吐。P/O 保留为同版参照。若 Q 没有实际触发，不能将波动归给该开关。
+2. 在 hit50/4 GB 和 hit80/4 GB 比较 T/Q，记录实际 HBM 命中、外层回载、SSD 计数、rewarm bytes、按 rank 等待与 KV 峰值。hit30/40 GB 检查低复用退化。没有 SSD-only 状态时不强行制造额外业务流量。各组分开报告。
+3. 旧 P3 未完成时，用新提交在纯 HBM hit80 上补 B1 原生、B2 的 O 关合流、O 开合流、P 开合流与拟选配置。仅用同一 HBM 配置派生，无需引入 MemCache。筛查完成后预先锁定 B2/A3 的共同策略和合流设置，再执行第 3 节正式四臂。若分别选择各自最优策略，注明这是部署组合比较，不能独立归因于单一开关。
+4. 每个池大小独立生成 CSV 和报告，单模型拓扑每池 36 次，完整 4 GB 与 40 GB 两套共 72 次。使用 AISBench 原始精度。看 `paired_spread` 的最小与最大变化及改善、持平、变差轮数。三轮方向仍反复的指标按不确定报告，不把单轮最优当成稳定收益。
