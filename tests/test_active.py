@@ -259,10 +259,15 @@ async def test_unsuccessful_requests_do_not_poison_cache_belief(cfg, tmp_path, f
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("completion", [False, True])
+@pytest.mark.parametrize("completion,ttft", [(False, False), (True, False), (False, True)])
 async def test_server_r3_assessment_requires_real_lifecycle_and_rejects_broken_evidence(
-    cfg, tmp_path, monkeypatch, completion
+    cfg, tmp_path, monkeypatch, completion, ttft
 ):
+    if ttft:
+        from kvcompass_ascend.config import with_native_pressure_guard
+
+        cfg = with_native_pressure_guard(cfg)
+        cfg.affinity_ttft_priority = True
     if completion:
         from kvcompass_ascend.config import with_completion_reservation
 
@@ -312,6 +317,12 @@ async def test_server_r3_assessment_requires_real_lifecycle_and_rejects_broken_e
     rows, status = list(state.rows), state.snapshot()
     result = smoke.assess(rows, status, cases, args, state.started_at, True)
     assert result["passed"], result["checks"]
+    if ttft:
+        approved = next(r for r in rows if r.get("routing_mode") == "active")
+        assert smoke.expected_rank(dict(approved, recommended_rank=9)) == approved["dispatch_rank"]
+        assert not smoke.policy_applied(
+            dict(result["busy_probe_dispatch"][0], routing_mode="native", fallback_reason="stale_events")
+        )
     if completion:
         assert not smoke.assess(
             rows, {**status, "prefill_reservation_release": "first_token"}, cases, args, 0, True

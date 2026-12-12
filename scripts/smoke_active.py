@@ -32,6 +32,33 @@ def correlated(rows, case, kind="dispatch"):
     ]
 
 
+def expected_rank(row):
+    hint = row.get("inflight_coalesce") or {}
+    if row.get("coalesce_applied"):
+        return hint.get("candidate_rank") if hint.get("final_gate") is None else None
+    admission = row.get("admission") or {}
+    if admission.get("mode") == "native_ttft":
+        return admission.get("candidate_rank") if admission.get("gate") is None else None
+    return row.get("recommended_rank")
+
+
+def policy_applied(row):
+    if row.get("routing_mode") == "active":
+        return True
+    # A native-relative policy can make a valid placement without an override.
+    admission = row.get("admission") or {}
+    preview = (row.get("load_snapshot") or {}).get("native_lb") or {}
+    return (
+        admission.get("mode") == "native_ttft"
+        and row.get("routing_mode") == "native"
+        and row.get("override_rank") is None
+        and row.get("dispatch_rank") == preview.get("rank")
+        and row.get("fallback_reason") == admission.get("gate")
+        and admission.get("gate")
+        in ("native_already_best", "no_native_cache_advantage", "no_native_latency_advantage", "kv_pressure")
+    )
+
+
 def assess(rows, status, cases, args, since, busy_observed):
     dispatches = [r for r in rows if r["type"] == "dispatch"]
     finished = [r for r in rows if r["type"] == "finish"]
@@ -64,16 +91,16 @@ def assess(rows, status, cases, args, since, busy_observed):
         "unique_dispatches": len({r["request_id"] for r in dispatches}) == len(dispatches),
         "actual_engines_match_dispatch": bool(finished)
         and all(r["engine_index"] == r["dispatch_rank"] for r in finished),
-        "active_overrides_match": bool(idle)
+        "active_overrides_match": any(r.get("routing_mode") == "active" for r in dispatches)
         and all(
-            r["dispatch_rank"] == r["override_rank"] == r["recommended_rank"]
+            r["dispatch_rank"] == r["override_rank"] == expected_rank(r)
             for r in dispatches
             if r.get("routing_mode") == "active"
         ),
         "request_ranks_restored": bool(dispatches)
         and all(r.get("request_rank_restored") for r in dispatches),
         "idle_uses_real_warm_holder": len(idle) == 1
-        and idle[0].get("routing_mode") == "active"
+        and policy_applied(idle[0])
         and idle[0]["dispatch_rank"] == args.warm_rank
         and idle[0]["decision"]["matches"][args.warm_rank] >= args.minimum_hit,
         "engine_cached_feedback": len(cached) == 1
@@ -84,7 +111,7 @@ def assess(rows, status, cases, args, since, busy_observed):
         and case_map["idle"].get("text") == case_map["warm"].get("text"),
         "busy_holder_yields_with_cache_evidence": busy_observed
         and len(busy) == 1
-        and busy[0].get("routing_mode") == "active"
+        and policy_applied(busy[0])
         and busy[0]["dispatch_rank"] != args.warm_rank
         and busy[0]["decision"]["matches"][args.warm_rank] >= args.minimum_hit,
         "prefill_transitions_retain_work" if completion else "prefill_transitions_release_work": bool(phases)
@@ -116,7 +143,7 @@ def assess(rows, status, cases, args, since, busy_observed):
         and disabled[0].get("override_rank") is None
         and disabled[0].get("fallback_reason") == "manual_disable",
         "manual_reenable_uses_active": len(resumed) == 1
-        and resumed[0].get("routing_mode") == "active"
+        and policy_applied(resumed[0])
         and status.get("active_disabled_by_file") is False,
         "tracking_and_reservations_drained": status.get("pending_tracking") == 0
         and status.get("reservation_count") == 0

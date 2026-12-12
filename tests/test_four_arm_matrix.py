@@ -1,0 +1,138 @@
+"""Validate the paired AISBench matrix without launching any backend."""
+
+import csv
+import io
+import json
+import sys
+
+import pytest
+from test_completion_reservation import script
+
+matrix = script("audit_four_arm_matrix")
+
+
+def fixtures(datasets=("hit80",), reps=1):
+    rows = []
+    for ds, rep, arm in matrix.schedule(datasets, reps):
+        n = matrix.REQUESTS[ds]
+        rate = {"B1": 500, "A1": 1000, "B2": 600, "A3": 1050}[arm]
+        row = dict.fromkeys(matrix.MEASURED, 100)
+        row.update(
+            dataset=ds,
+            rep=rep,
+            arm=arm,
+            commit="83f71c2",
+            engine_epoch=f"{ds}-{arm}-{rep}-0|{ds}-{arm}-{rep}-1",
+            deployment_sha256="a" * 64,
+            dataset_sha256=ds[-2] * 64,
+            cc=64,
+            requests=n,
+            succeeded=n,
+            failed=0,
+            prompt_tokens=n * 40960,
+            output_tokens=n * 512,
+            output_tok_s=rate,
+            duration_s=round(n * 512 / rate, 1),
+            ttft_avg_ms=rep * 100 if arm == "A1" else 100,
+        )
+        rows.append(row)
+    return rows
+
+
+def csv_text(rows):
+    stream = io.StringIO()
+    writer = csv.DictWriter(stream, fieldnames=matrix.COLUMNS)
+    writer.writeheader()
+    writer.writerows(rows)
+    stream.seek(0)
+    return stream
+
+
+def test_complete_paired_matrix_is_order_independent():
+    rows = fixtures(matrix.REQUESTS, reps=3)
+    report = matrix.audit(csv_text(reversed(rows)))
+    assert report["passed"] and not report["screen_only"] and report["trials"] == 36
+    assert {r["arm"] for r in rows[::12]} == {"B1", "A1", "B2"}
+    for result in report["datasets"].values():
+        assert result["mean_interaction"]["output_tok_s"] == -50
+        assert result["arm_means"]["A3"]["output_tok_s"] == 1050
+        diffs = result["paired_mean_change_pct"]
+        assert diffs["A3_vs_A1"]["output_tok_s"] == pytest.approx(5)
+        assert diffs["B2_vs_B1"]["output_tok_s"] == pytest.approx(20)
+        assert diffs["A3_vs_A1"]["ttft_avg_ms"] == pytest.approx((0 - 50 - 200 / 3) / 3)
+    with pytest.raises(ValueError, match="missing"):
+        matrix.audit(csv_text(rows[:-1]))
+    for row in rows:
+        row["dataset_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="share dataset_sha256"):
+        matrix.audit(csv_text(rows))
+
+
+@pytest.mark.parametrize(
+    "field,bad",
+    [
+        ("requests", 229),
+        ("succeeded", 227),
+        ("failed", 1),
+        ("prompt_tokens", 0),
+        ("prompt_tokens", 228 * 40960 + 1),
+        ("output_tokens", 228 * 511),
+        ("output_tok_s", "inf"),
+        ("commit", "e2a1c86"),
+        ("cc", 32),
+        ("deployment_sha256", "b" * 64),
+        ("dataset_sha256", "b" * 64),
+        ("ttft_p50_ms", 200),
+        ("e2el_avg_ms", "nan"),
+        ("engine_epoch", "new|hit80-B1-1-0"),
+        ("arm", "B1"),
+    ],
+)
+def test_invalid_matrix_is_not_summarized(field, bad):
+    rows = fixtures()
+    rows[1][field] = bad
+    with pytest.raises(ValueError, match="line 3"):
+        matrix.audit(csv_text(rows), ["hit80"], reps=1)
+
+
+def test_historical_rate_mismatch_and_rounded_rate():
+    rows = fixtures()
+    rows[1].update(duration_s=126, output_tok_s=897.9)
+    with pytest.raises(ValueError, match="inconsistent"):
+        matrix.audit(csv_text(rows), ["hit80"], reps=1)
+    rows[1].update(output_tokens=113152)
+    with pytest.raises(ValueError, match=r"agrees with actual output_tokens=113152.*228.*512 = 116736"):
+        matrix.audit(csv_text(rows), ["hit80"], reps=1)
+    rows[1].update(duration_s=113.4, output_tok_s=1029.1, output_tokens=116736)
+    assert matrix.audit(csv_text(rows), ["hit80"], reps=1)["screen_only"]
+
+
+def test_measured_input_and_output_counts_drive_derived_throughputs():
+    rows = fixtures()
+    for row in rows:
+        row["prompt_tokens"] = 9_316_977
+    result = matrix.audit(csv_text(rows), ["hit80"], reps=1)["datasets"]["hit80"]
+    assert result["prompt_tokens_per_trial"] == 9_316_977
+    assert result["output_tokens_per_trial"] == 116_736
+    a3 = result["arm_means"]["A3"]
+    assert a3["input_tok_s"] == pytest.approx(9_316_977 / a3["duration_s"])
+    assert a3["total_tok_s"] == pytest.approx((9_316_977 + 116_736) / a3["duration_s"])
+    assert a3["requests_per_s"] == pytest.approx(228 / a3["duration_s"])
+    ratio = result["arm_means"]["A1"]["duration_s"] / a3["duration_s"]
+    for name in ("input_tok_s", "total_tok_s", "requests_per_s"):
+        assert result["paired_mean_change_pct"]["A3_vs_A1"][name] == pytest.approx(100 * (ratio - 1))
+        assert name in result["mean_interaction"]
+
+
+def test_cli_template_and_screen(tmp_path, monkeypatch):
+    path, target = tmp_path / "trials.csv", tmp_path / "report.json"
+    args = ["audit_four_arm_matrix.py", "--datasets", "hit80", "--reps", "1"]
+    monkeypatch.setattr(sys, "argv", [*args, "--template", str(path)])
+    matrix.main()
+    rows = list(csv.DictReader(path.read_text(encoding="utf-8").splitlines()))
+    assert {row["arm"] for row in rows} == set(matrix.ARMS) and len(rows) == 4
+    assert all(not row["commit"] for row in rows)
+    path.write_text(csv_text(fixtures()).getvalue(), encoding="utf-8-sig")
+    monkeypatch.setattr(sys, "argv", [*args, "--input", str(path), "--output", str(target)])
+    matrix.main()
+    assert json.loads(target.read_text(encoding="utf-8"))["screen_only"]

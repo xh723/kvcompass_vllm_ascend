@@ -7,7 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from kvcompass_ascend.config import Config
-from kvcompass_ascend.native_gain import native_gain_evidence
+from kvcompass_ascend.native_gain import check_coalesced_rank, native_gain_evidence
 
 
 def assess(cfg, rows, status, require_passthrough=False):
@@ -15,6 +15,11 @@ def assess(cfg, rows, status, require_passthrough=False):
     if len(starts) != 1 or len({r.get("pid") for r in rows}) != 1:
         raise ValueError("select exactly one API epoch")
     start = starts[0]
+    guard_revision = start.get("coalesce_guard_revision", 0)
+    if type(guard_revision) is not int or guard_revision not in (0, 1):
+        raise ValueError("unknown coalescing guard revision")
+    if cfg.affinity_ttft_priority and guard_revision != 1:
+        raise ValueError("native_ttft requires a final coalescing guard")
     if start.get("pid") != status.get("pid") or any(
         r.get("config_sha256") != cfg.fingerprint() for r in (start, status)
     ):
@@ -38,12 +43,33 @@ def assess(cfg, rows, status, require_passthrough=False):
             elif native["rank"] != row["dispatch_rank"]:
                 mismatches.append(row["request_id"])
         hint = row.get("inflight_coalesce") or {}
+        strict = (
+            cfg.affinity_ttft_priority
+            or cfg.affinity_native_gain_guard
+            or (cfg.affinity_min_net_saving_ms is not None)
+        )
+        unavailable = (row.get("admission") or {}).get("unavailable_ranks", ())
         if row.get("override_rank") is not None and hint.get("reason") == "eligible":
+            try:
+                valid = row["dispatch_rank"] not in unavailable
+                if guard_revision:
+                    estimates = None
+                    if strict:
+                        estimates = native_gain_evidence(
+                            cfg, row["decision"], native, row["prompt_tokens"], unavailable=unavailable
+                        )["unpriced_estimates_ms"]
+                    gate, saving = check_coalesced_rank(cfg, native, row["dispatch_rank"], estimates)
+                    valid &= gate is None and hint["final_gate"] is None
+                    if strict:
+                        valid &= math.isclose(hint["unpriced_net_saving_ms"], saving, abs_tol=1e-6)
+            except (ValueError, TypeError, KeyError, IndexError):
+                valid = False
             coalesced.append(
                 dict(
                     request_id=row["request_id"],
                     valid=bool(
-                        native
+                        valid
+                        and native
                         and row.get("routing_mode") == "active"
                         and row["dispatch_rank"] == row["override_rank"] == hint.get("candidate_rank")
                         and row["dispatch_rank"] != native["rank"]
@@ -51,18 +77,18 @@ def assess(cfg, rows, status, require_passthrough=False):
                     ),
                 )
             )
-        elif row.get("override_rank") is not None and (
-            cfg.affinity_native_gain_guard or cfg.affinity_min_net_saving_ms is not None
-        ):
+        elif row.get("override_rank") is not None and strict:
             evidence = None
             try:
-                evidence = native_gain_evidence(cfg, row["decision"], native, row["prompt_tokens"])
+                evidence = native_gain_evidence(
+                    cfg, row["decision"], native, row["prompt_tokens"], unavailable=unavailable
+                )
                 reported = row["admission"]["estimated_net_saving_ms"]
                 valid = evidence["gate"] is None and math.isclose(
                     reported, evidence["estimated_net_saving_ms"], rel_tol=1e-9, abs_tol=1e-6
                 )
                 valid &= row["dispatch_rank"] == row["override_rank"] == evidence["candidate_rank"]
-            except (ValueError, TypeError, KeyError):
+            except (ValueError, TypeError, KeyError, IndexError):
                 valid = False
             fs = finishes.get(row["request_id"], [])
             actual = None
@@ -141,6 +167,7 @@ def assess(cfg, rows, status, require_passthrough=False):
         fallback_preview_missing=missing_preview,
         fallback_preview_mismatches=mismatches,
         gain_contract=gains,
+        coalesce_guard_revision=guard_revision,
         coalescing=coalesced,
         observer_timings=status.get("observer_timings", {"available": False}),
         preemption_timeline_available=previous is not None,

@@ -30,7 +30,35 @@ def _quoted_reload(cfg, decision, rank, reused):
     return cost
 
 
-def native_gain_evidence(cfg, decision, native_view, prompt_tokens):
+def pressure_veto(cfg, native_view, rank):
+    return (
+        native_view["waiting"][rank] > 0
+        and native_view["kv_usage"][rank] > cfg.affinity_kv_pressure_threshold
+        and native_view["scores"][rank] > native_view["scores"][native_view["rank"]]
+    )
+
+
+def check_coalesced_rank(cfg, native_view, rank, estimates):
+    """Recheck the final rank. A matching request digest proves no future local hit."""
+    if cfg.affinity_native_pressure_guard and pressure_veto(cfg, native_view, rank):
+        return "coalesce_kv_pressure", None
+    if not (
+        cfg.affinity_ttft_priority
+        or cfg.affinity_native_gain_guard
+        or cfg.affinity_min_net_saving_ms is not None
+    ):
+        return None, None
+    if estimates is None or len(estimates) != cfg.workers:
+        return "coalesce_missing_estimate", None
+    saving = estimates[native_view["rank"]] - estimates[rank]
+    if not math.isfinite(saving):
+        return "coalesce_missing_estimate", None
+    if saving <= (cfg.affinity_min_net_saving_ms or 0):
+        return "coalesce_no_latency_advantage", saving
+    return None, saving
+
+
+def native_gain_evidence(cfg, decision, native_view, prompt_tokens, *, unavailable=()):
     if native_view is None or type(prompt_tokens) is not int or prompt_tokens <= 0:
         raise ValueError("native gain needs a native preview and actual prompt length")
     candidate, native = decision["rank"], native_view["rank"]
@@ -61,27 +89,45 @@ def native_gain_evidence(cfg, decision, native_view, prompt_tokens):
         cache_savings.append(ref_beta * reused - reload_ms)
     if any(not math.isfinite(value) for value in (*estimates, *cache_savings)):
         raise ValueError("unpriced latency estimate is not finite")
-    gain_tokens = effective[candidate] - effective[native]
-    cache_saving_gain_ms = cache_savings[candidate] - cache_savings[native]
-    net_ms = estimates[native] - estimates[candidate]
-    if candidate == native:
-        gate = "native_already_best"
-    elif effective[candidate] <= 0 or cache_saving_gain_ms <= 0:
-        gate = "no_native_cache_advantage"
-    elif net_ms <= (cfg.affinity_min_net_saving_ms or 0):
-        gate = "no_native_latency_advantage"
+
+    def gate_for(rank):
+        if rank == native:
+            return "native_already_best"
+        if rank in unavailable:
+            return "rank_unavailable"
+        if effective[rank] <= 0 or cache_savings[rank] <= cache_savings[native]:
+            return "no_native_cache_advantage"
+        if estimates[native] - estimates[rank] <= (cfg.affinity_min_net_saving_ms or 0):
+            return "no_native_latency_advantage"
+        if cfg.affinity_native_pressure_guard and pressure_veto(cfg, native_view, rank):
+            return "kv_pressure"
+        return None
+
+    selection = {}
+    if cfg.affinity_ttft_priority:
+        # Keep the original capacity-priced recommendation intact for attribution.
+        # A vetoed winner need not discard a cheaper, safe second holder.
+        gates = [gate_for(r) for r in range(cfg.workers)]
+        selection = dict(price_rank=candidate, rank_gates=gates, unavailable_ranks=list(unavailable))
+        eligible = [r for r, gate in enumerate(gates) if gate is None]
+        if eligible:
+            candidate = min(
+                eligible, key=lambda r: (estimates[r], decision["scores_ms"][r], r != candidate, r)
+            )
+        gate = gates[candidate]
     else:
-        gate = None
+        gate = gate_for(candidate)
     return dict(
         gate=gate,
         candidate_rank=candidate,
         native_rank=native,
-        effective_gain_over_native_tokens=gain_tokens,
-        estimated_cache_saving_gain_ms=cache_saving_gain_ms,
+        effective_gain_over_native_tokens=effective[candidate] - effective[native],
+        estimated_cache_saving_gain_ms=cache_savings[candidate] - cache_savings[native],
         estimated_prefill_saving_ms=residual[native] - residual[candidate],
         estimated_extra_queue_ms=decision["queue_ms"][candidate] - decision["queue_ms"][native],
-        estimated_net_saving_ms=net_ms,
+        estimated_net_saving_ms=estimates[native] - estimates[candidate],
         min_net_saving_ms=cfg.affinity_min_net_saving_ms or 0.0,
         unpriced_estimates_ms=estimates,
         capacity_price_used_for_admission=False,
+        **selection,
     )

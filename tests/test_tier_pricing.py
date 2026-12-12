@@ -31,7 +31,8 @@ def arm(d):
 
 
 @pytest.mark.parametrize("belief", [1.0, 0.8])
-def test_observed_r1_mixed_prefix_prefers_two_blocks_to_full_dram_reload(tmp_path, belief):
+@pytest.mark.parametrize("ttft", [False, True])
+def test_observed_r1_mixed_prefix_prefers_two_blocks_to_full_dram_reload(tmp_path, belief, ttft):
     block, beta, gamma = 384, 0.09711711135838888, 0.00167901
     cfg = Config(
         workers=2,
@@ -43,6 +44,7 @@ def test_observed_r1_mixed_prefix_prefers_two_blocks_to_full_dram_reload(tmp_pat
         network_ms=[0.0] * 2,
         affinity_admission_enabled=True,
         affinity_native_pressure_guard=True,
+        affinity_ttft_priority=ttft,
         affinity_max_inflight_skew=None,
         engine_state_offload=True,
         cpu_enabled=True,
@@ -345,6 +347,8 @@ async def test_audit_distinguishes_coalescing_from_native_gain(cfg, tmp_path):
     client, state = active(
         cfg, tmp_path, inflight_coalesce=True, inflight_coalesce_block=2, inflight_coalesce_min_blocks=2
     )
+    # The peer has less estimated work despite more requests. A digest alone gets no TTFT credit.
+    state.policy.queues = lambda: [0.0, 10.0]
     for rid in ("one", "two"):
         client.get_core_engine_for_request(request(rid, prompt_token_ids=list(range(100, 113))))
     for rid in ("one", "two"):
@@ -353,5 +357,18 @@ async def test_audit_distinguishes_coalescing_from_native_gain(cfg, tmp_path):
     report = audit(cfg, list(state.rows), state.snapshot())
     assert report["passed"] and report["coalescing"] == [{"request_id": "two", "valid": True}]
     assert not report["gain_contract"]
+    hint = dispatch_rows(state)[1]["inflight_coalesce"]
+    assert hint["unpriced_net_saving_ms"] == 10
+    hint["unpriced_net_saving_ms"] = 5
+    assert not audit(cfg, list(state.rows), state.snapshot())["passed"]
+    hint["unpriced_net_saving_ms"] = 10
+    old = list(state.rows)
+    old[0] = dict(old[0])
+    old[0].pop("coalesce_guard_revision")
+    hint.pop("unpriced_net_saving_ms")
+    hint.pop("final_gate")
+    assert audit(cfg, old, state.snapshot())["passed"]
+    assert not audit(cfg, list(state.rows), state.snapshot())["passed"]
+    hint.update(final_gate=None, unpriced_net_saving_ms=10)
     dispatch_rows(state)[1]["coalesce_applied"] = False
     assert not audit(cfg, list(state.rows), state.snapshot())["passed"]

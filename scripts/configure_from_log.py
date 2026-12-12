@@ -51,15 +51,16 @@ def pool_beta(cfg: Config) -> Config:
 
 
 def apply_admission(cfg: Config, mode: str) -> Config:
-    """Configure tier-aware affinity admission guard (off / native_pressure / native_gain)."""
-    if mode != "native_pressure":
+    """Configure tier-aware affinity admission and optional TTFT reranking."""
+    cfg.affinity_ttft_priority = mode == "native_ttft"
+    if mode not in ("native_pressure", "native_ttft"):
         cfg.affinity_kv_pressure_threshold = 0.5
     if mode == "off":
         cfg.affinity_min_net_saving_ms = None
         cfg.affinity_admission_enabled = False
         cfg.affinity_native_pressure_guard = False
         cfg.affinity_native_gain_guard = False
-    elif mode == "native_pressure":
+    elif mode in ("native_pressure", "native_ttft"):
         cfg.affinity_admission_enabled = True
         cfg.affinity_max_inflight_skew = None
         cfg.affinity_native_pressure_guard = True
@@ -193,10 +194,12 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--admission",
-        choices=("off", "native_pressure", "native_gain"),
+        choices=("off", "native_pressure", "native_gain", "native_ttft"),
         help="configure tier-aware admission with native fallback",
     )
-    parser.add_argument("--kv-pressure-threshold", type=float, help="native_pressure veto threshold in [0,1]")
+    parser.add_argument(
+        "--kv-pressure-threshold", type=float, help="native_pressure/native_ttft veto in [0,1]"
+    )
     parser.add_argument("--min-net-saving-ms", type=float, help="optional strict unpriced gain floor in ms")
     args = parser.parse_args()
     config = Config.load(args.config)
@@ -235,7 +238,7 @@ if __name__ == "__main__":
         config = apply_admission(config, args.admission)
     if args.kv_pressure_threshold is not None:
         if not config.affinity_native_pressure_guard:
-            parser.error("--kv-pressure-threshold requires native_pressure")
+            parser.error("--kv-pressure-threshold requires native_pressure or native_ttft")
         config.affinity_kv_pressure_threshold = args.kv_pressure_threshold
     if args.min_net_saving_ms is not None:
         config.affinity_min_net_saving_ms = args.min_net_saving_ms

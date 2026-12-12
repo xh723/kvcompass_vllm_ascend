@@ -17,6 +17,10 @@ ADMISSION_REASONS = (
     "native_pressure_unavailable",
     "no_native_latency_advantage",
     "native_gain_unavailable",
+    "rank_unavailable",
+    "coalesce_kv_pressure",
+    "coalesce_no_latency_advantage",
+    "coalesce_missing_estimate",
     "coalesce_already_colocated",
     "prefix_learning_no_ready_shared_peer",
     "prefix_learning_native_pressure_preferred",
@@ -239,6 +243,9 @@ def tier_routing_profile(rows):
                 row["type"], []
             ).append(row)
     placements, gates, coal, fulfillment = Counter(), Counter(), Counter(), Counter()
+    no_preview, mixed = Counter(), Counter(tp=0, fp=0, fn=0, tn=0)
+    local_gaps, total_gaps = [], []
+    peer_delays = {"local_zero": [], "local_partial": [], "local_met": []}
     candidates = Counter(dram_quotes=0, ssd_quotes=0, priced_ssd_quotes=0, requests_with_ssd=0)
     totals, samples = Counter(), {}
     for (pid, rid), events in grouped.items():
@@ -255,6 +262,7 @@ def tier_routing_profile(rows):
             placements["explicit"] += 1
         elif type(native) is not int:
             placements["no_preview"] += 1
+            no_preview[row.get("fallback_reason") or row.get("bypass") or "unknown"] += 1
         elif active:
             placements["redirect" if changed else "same_rank_override"] += 1
         else:
@@ -269,6 +277,8 @@ def tier_routing_profile(rows):
         )
         if hint:
             coal[hint["reason"]] += 1
+            if hint.get("final_gate"):
+                coal[hint["final_gate"]] += 1
         if eligible:
             coal["applied" if applied else "not_applied"] += 1
         if applied:
@@ -317,10 +327,27 @@ def tier_routing_profile(rows):
         totals["actual_external_tokens"] += external
         totals["mixed_actual"] += bool(local and external)
         if applied:
-            coal["local_met" if local >= hint["matched_depth"] else "local_shortfall"] += 1
+            depth = hint["matched_depth"]
+            coal["local_met" if local >= depth else "local_shortfall"] += 1
+            coal["matched_tokens"] += depth
+            coal["covered_tokens"] += min(local, depth)
+            coal["total_covered_tokens"] += min(total, depth)
+            peer_outcome = "local_met"
+            if local < depth:
+                peer_outcome = "local_partial" if local else "local_zero"
+                coal[peer_outcome] += 1
+                local_gaps.append(depth - local)
+            if total < depth:
+                coal["total_shortfall"] += 1
+                total_gaps.append(depth - total)
             coal["external_positive"] += external > 0
         if quote:
             h, d, s = quote["hbm"], quote["dram"], quote["ssd"]
+            predicted_mix, actual_mix = bool(h and (d or s)), bool(local and external)
+            if predicted_mix:
+                mixed["tp" if actual_mix else "fp"] += 1
+            else:
+                mixed["fn" if actual_mix else "tn"] += 1
             if h:
                 fulfillment["local_met" if local >= h else "local_shortfall"] += 1
             if d or s:
@@ -341,11 +368,18 @@ def tier_routing_profile(rows):
             start, end = row.get("monotonic_ns"), firsts[0].get("monotonic_ns")
             if type(start) is int and type(end) is int and end >= start:
                 item["dispatch_to_first_ms"].append((end - start) / 1e6)
+                if applied:
+                    peer_delays[peer_outcome].append((end - start) / 1e6)
     return dict(
         placement=dict(placements),
+        no_preview_reasons=dict(no_preview),
         original_admission=dict(gates),
         candidate_quotes=dict(candidates),
         coalescing=dict(coal),
+        coalescing_local_shortfall_tokens=distribution(local_gaps),
+        coalescing_total_shortfall_tokens=distribution(total_gaps),
+        coalescing_dispatch_to_first_ms={k: distribution(v) for k, v in peer_delays.items()},
+        paired_mixed_confusion=dict(mixed),
         cache=dict(totals),
         fulfillment=dict(fulfillment),
         by_outcome={k: {name: distribution(v) for name, v in item.items()} for k, item in samples.items()},
@@ -425,7 +459,8 @@ def admission_outcomes(dispatches, finished):
         decision = row.get("decision")
         if decision:
             matches = decision.get("matches", [])
-            candidate, chosen = decision.get("rank"), row.get("dispatch_rank")
+            candidate = (row.get("admission") or {}).get("candidate_rank", decision.get("rank"))
+            chosen = row.get("dispatch_rank")
             if (
                 type(candidate) is int
                 and type(chosen) is int

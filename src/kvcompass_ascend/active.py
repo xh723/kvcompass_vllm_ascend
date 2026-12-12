@@ -4,7 +4,7 @@ import math
 import time
 
 from .load_model import in_scope, service_ms, v2_scope_reason
-from .native_gain import native_gain_evidence
+from .native_gain import native_gain_evidence, pressure_veto
 
 DEFAULT_MAX_QUERY_CUTS = 512
 
@@ -12,6 +12,8 @@ DEFAULT_MAX_QUERY_CUTS = 512
 def admission_mode(cfg):
     if not cfg.affinity_admission_enabled:
         return "off"
+    if cfg.affinity_ttft_priority:
+        return "native_ttft"
     if cfg.affinity_native_gain_guard:
         return "native_gain"
     if cfg.affinity_native_pressure_guard:
@@ -73,29 +75,32 @@ def affinity_admission(policy, decision, native_view=None, prompt_tokens=None):
         if native_view is None:
             return "native_pressure_unavailable", detail
         native_rank = native_view["rank"]
+        detail["kv_pressure_threshold"] = cfg.affinity_kv_pressure_threshold
+        if cfg.affinity_ttft_priority or cfg.affinity_min_net_saving_ms is not None:
+            now = time.monotonic()
+            unavailable = [r for r, until in enumerate(policy.unhealthy_until) if now < until]
+            try:
+                evidence = native_gain_evidence(
+                    cfg, decision.to_dict(), native_view, prompt_tokens, unavailable=unavailable
+                )
+            except (ValueError, TypeError, KeyError):
+                return "native_gain_unavailable", detail
+            detail.update(evidence)
+            rank = evidence["candidate_rank"]
+            detail["candidate_inflight_skew"] = counts[rank] - min(counts)
+            detail["gain_over_native_tokens"] = evidence["effective_gain_over_native_tokens"]
+            detail["cache_saving_gain_over_native_ms"] = evidence["estimated_cache_saving_gain_ms"]
+            return evidence["gate"], detail
         ref_beta = cfg.beta_ms_per_token[native_rank]
         candidate_saving = ref_beta * effective[rank] - decision.reload_ms(cfg, rank)
         native_saving = ref_beta * effective[native_rank] - decision.reload_ms(cfg, native_rank)
         detail["gain_over_native_tokens"] = effective[rank] - effective[native_rank]
         detail["cache_saving_gain_over_native_ms"] = candidate_saving - native_saving
-        detail["kv_pressure_threshold"] = cfg.affinity_kv_pressure_threshold
-        if cfg.affinity_min_net_saving_ms is not None:
-            try:
-                evidence = native_gain_evidence(cfg, decision.to_dict(), native_view, prompt_tokens)
-            except (ValueError, TypeError, KeyError):
-                return "native_gain_unavailable", detail
-            detail.update(evidence)
-            if evidence["gate"]:
-                return evidence["gate"], detail
         if rank == native_rank:
             return "native_already_best", detail
         if effective[rank] <= 0 or candidate_saving <= native_saving:
             return "no_native_cache_advantage", detail
-        if (
-            native_view["waiting"][rank] > 0
-            and native_view["kv_usage"][rank] > cfg.affinity_kv_pressure_threshold
-            and native_view["scores"][rank] > native_view["scores"][native_rank]
-        ):
+        if pressure_veto(cfg, native_view, rank):
             return "kv_pressure", detail
         return None, detail
     ref_beta = min(cfg.beta_ms_per_token)

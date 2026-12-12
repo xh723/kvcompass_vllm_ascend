@@ -202,6 +202,7 @@ class InFlightPrefixCoalescer:
         unhealthy_ranks: set[int] | tuple[int, ...] = (),
         prefill_work_ms: list[float] | None = None,
         avoided_cost_fn=None,
+        final_check=None,
         now: float,
     ) -> dict:
         self.expire(now)
@@ -308,10 +309,16 @@ class InFlightPrefixCoalescer:
                 "matched_depth": best_depth,
             }
 
-        # Prefer lowest extra prefill queue, then lowest inflight count, then lowest native score.
+        # Compare each distinct peer before choosing. A veto on one holder
+        # need not discard a second holder at the same prefix depth.
+        checks = {
+            r: final_check(r) if final_check is not None else (None, None) for r in {p[1] for p in safe}
+        }
         depth, rank, rid, is_inflight, extra_prefill, avoided_cost = min(
             safe,
             key=lambda p: (
+                checks[p[1]][0] is not None,
+                -(checks[p[1]][1] or 0.0),
                 p[4] if p[4] is not None else 0.0,
                 native_view["inflight"][p[1]],
                 native_view["scores"][p[1]],
@@ -330,6 +337,8 @@ class InFlightPrefixCoalescer:
         if use_prefill_guard:
             out["extra_prefill_ms"] = extra_prefill
             out["estimated_avoided_cost_ms"] = avoided_cost
+        if final_check is not None:
+            out["final_gate"], out["unpriced_net_saving_ms"] = checks[rank]
         return out
 
     def snapshot(self) -> dict:

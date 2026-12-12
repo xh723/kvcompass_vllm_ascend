@@ -35,6 +35,7 @@ from .inflight_coalesce import (
     resolve_coalesce_block_size,
 )
 from .native_build import save_progress
+from .native_gain import check_coalesced_rank
 from .policy import RouterPolicy
 from .prefix_learning import PrefixLearning
 from .prefix_opportunity import sketch
@@ -210,6 +211,7 @@ class InProcessRuntime:
             prefix_audit_alignment=prefix_audit_alignment,
             prefix_learning_mode=prefix_learning_mode,
             prefix_learning_alignment=prefix_learning_alignment,
+            coalesce_guard_revision=1,
         )
 
     def emit(self, kind, **fields):
@@ -429,10 +431,18 @@ class InProcessRuntime:
                                 unhealthy_ranks=unhealthy,
                                 prefill_work_ms=self.policy.phase_load.get("prefill_work_ms"),
                                 avoided_cost_fn=avoided_cost_fn,
+                                final_check=lambda rank: check_coalesced_rank(
+                                    self.cfg,
+                                    native_view,
+                                    rank,
+                                    (admission or {}).get("unpriced_estimates_ms"),
+                                ),
                                 now=now,
                             )
                             if coalesce["reason"] == "eligible":
-                                coalesce_override, gate = coalesce["candidate_rank"], None
+                                gate = coalesce["final_gate"]
+                                if gate is None:
+                                    coalesce_override = coalesce["candidate_rank"]
                             elif coalesce["reason"] == "already_colocated" and gate is None:
                                 # With admission off, a score tie could otherwise split this family.
                                 gate = "coalesce_already_colocated"
@@ -446,6 +456,8 @@ class InProcessRuntime:
                     override = learning_override
                 elif coalesce_override is not None:
                     override = coalesce_override
+                elif self.cfg.affinity_ttft_priority:
+                    override = admission["candidate_rank"]
                 else:
                     override = decision.rank
         candidate_override = override
@@ -530,6 +542,8 @@ class InProcessRuntime:
                 self.counters["active_without_native_preview"] += 1
             if record["admission"] is not None:
                 self.counters["admission_" + (record["admission"]["gate"] or "accepted")] += 1
+                if self.cfg.affinity_ttft_priority and routing_mode == "active" and not coalesce:
+                    self.counters["ttft_reranked" if rank != decision.rank else "ttft_kept_price_rank"] += 1
             if coalesce and coalesce["reason"] == "eligible":
                 self.counters["inflight_coalesce_eligible"] += 1
                 applied = changed is True and record["override_rank"] == rank == coalesce["candidate_rank"]
@@ -658,6 +672,14 @@ class InProcessRuntime:
                 decision is not None
                 and rank == record["dispatch_rank"]
                 and not record["abort_requested"]
+                and record["engine_error"]
+            ):
+                # Only the engine that actually failed should enter the existing cooldown.
+                self.policy.finish(rid, replace(decision, rank=rank), None, failed=True)
+            if (
+                decision is not None
+                and rank == record["dispatch_rank"]
+                and not record["abort_requested"]
                 and not record["engine_error"]
             ):
                 actual_decision = replace(decision, rank=record["dispatch_rank"])
@@ -702,6 +724,8 @@ class InProcessRuntime:
                     depth = record["inflight_coalesce"]["matched_depth"]
                     result = "unknown" if local is None else "met" if local >= depth else "shortfall"
                     self.counters["inflight_coalesced_local_" + result] += 1
+                    if result == "shortfall":
+                        self.counters["inflight_coalesced_local_" + ("partial" if local else "zero")] += 1
                 self.policy.finish(rid, actual_decision, actual_cached, actual_local=local)
             self.emit(
                 "finish",
@@ -836,8 +860,8 @@ class InProcessRuntime:
                     else {}
                 ),
                 **(
-                    {"min_net_saving_ms": self.cfg.affinity_min_net_saving_ms}
-                    if self.cfg.affinity_min_net_saving_ms is not None
+                    {"min_net_saving_ms": self.cfg.affinity_min_net_saving_ms or 0.0}
+                    if self.cfg.affinity_min_net_saving_ms is not None or self.cfg.affinity_ttft_priority
                     else {}
                 ),
             },

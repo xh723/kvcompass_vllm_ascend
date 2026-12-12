@@ -91,6 +91,8 @@ class Config:
     # Only changes the veto. The native preview must still mirror vLLM's fixed 0.5.
     affinity_kv_pressure_threshold: float = 0.5
     affinity_min_net_saving_ms: float | None = None
+    # Rerank feasible native-relative overrides by the single request's TTFT.
+    affinity_ttft_priority: bool = False
     lambda_max: float = 8.0
     tau_ms: float = 100.0
     belief_alpha: float = 0.2
@@ -206,6 +208,10 @@ class Config:
             raise ValueError("affinity_native_pressure_guard must be boolean")
         if type(self.affinity_native_gain_guard) is not bool:
             raise ValueError("affinity_native_gain_guard must be boolean")
+        if type(self.affinity_ttft_priority) is not bool or (
+            self.affinity_ttft_priority and not self.affinity_native_pressure_guard
+        ):
+            raise ValueError("affinity_ttft_priority must be boolean and requires native_pressure")
         finite_number(self.affinity_kv_pressure_threshold, "affinity_kv_pressure_threshold")
         if self.affinity_kv_pressure_threshold > 1 or (
             self.affinity_kv_pressure_threshold != 0.5 and not self.affinity_native_pressure_guard
@@ -333,6 +339,7 @@ class Config:
         if not self.affinity_native_gain_guard:
             result.pop("affinity_native_gain_guard")
         defaults = dict(
+            affinity_ttft_priority=False,
             affinity_kv_pressure_threshold=0.5,
             affinity_min_net_saving_ms=None,
             engine_state_enabled=True,

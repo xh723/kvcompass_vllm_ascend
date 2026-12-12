@@ -84,6 +84,7 @@ def test_original_configuration_canonical_fingerprint_is_preserved(cfg):
         "affinity_native_gain_guard",
         "affinity_kv_pressure_threshold",
         "affinity_min_net_saving_ms",
+        "affinity_ttft_priority",
     ):
         original.pop(key)
     assert cfg.to_dict() == original
