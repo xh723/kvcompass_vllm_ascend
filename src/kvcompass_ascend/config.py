@@ -99,6 +99,14 @@ class Config:
     affinity_legacy_equal_cache: bool = False
     affinity_conditional_reload: bool = False
     affinity_throughput_mode: str = "off"
+    # Opt-in shared-offload HBM residency protection (fraction of beta per external token, in [0, 0.5)).
+    affinity_hbm_stickiness_ratio: float = 0.0
+    # Opt-in physics-based HBM block-pool admission guard replacing blunt static kv_usage veto.
+    affinity_hbm_capacity_guard: bool = False
+    affinity_hbm_capacity_headroom: float = 0.05
+    # Opt-in soft consistent-hash prefix homing for cold / equal-shared-cache requests.
+    affinity_soft_prefix_home: bool = False
+    affinity_soft_prefix_home_max_skew: int = 1
     lambda_max: float = 8.0
     tau_ms: float = 100.0
     belief_alpha: float = 0.2
@@ -166,6 +174,8 @@ class Config:
             "engine_state_offload",
             "affinity_legacy_equal_cache",
             "affinity_conditional_reload",
+            "affinity_hbm_capacity_guard",
+            "affinity_soft_prefix_home",
         ):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be boolean")
@@ -246,8 +256,38 @@ class Config:
             self.affinity_balance_equal_cache and not self.affinity_ttft_priority
         ):
             raise ValueError("affinity_balance_equal_cache must be boolean and requires native_ttft")
-        if self.affinity_throughput_mode not in ("off", "observe", "active"):
-            raise ValueError("affinity_throughput_mode must be off/observe/active")
+        if self.affinity_throughput_mode not in ("off", "observe", "active", "pd_observe", "pd_balanced"):
+            raise ValueError("affinity_throughput_mode must be off/observe/active/pd_observe/pd_balanced")
+        finite_number(self.affinity_hbm_stickiness_ratio, "affinity_hbm_stickiness_ratio")
+        if self.affinity_hbm_stickiness_ratio >= 0.5:
+            raise ValueError("affinity_hbm_stickiness_ratio must be in [0, 0.5)")
+        if self.affinity_hbm_stickiness_ratio > 0 and not (
+            self.shared_offload and self.affinity_ttft_priority
+        ):
+            raise ValueError(
+                "affinity_hbm_stickiness_ratio requires shared offload with native_ttft admission"
+            )
+        finite_number(self.affinity_hbm_capacity_headroom, "affinity_hbm_capacity_headroom")
+        if self.affinity_hbm_capacity_headroom > 0.5 or (
+            self.affinity_hbm_capacity_headroom != 0.05 and not self.affinity_hbm_capacity_guard
+        ):
+            raise ValueError(
+                "affinity_hbm_capacity_headroom must be in [0, 0.5] and requires affinity_hbm_capacity_guard"
+            )
+        if self.affinity_hbm_capacity_guard and not self.affinity_native_pressure_guard:
+            raise ValueError("affinity_hbm_capacity_guard requires native_pressure or native_ttft admission")
+        if type(self.affinity_soft_prefix_home_max_skew) is not int or self.affinity_soft_prefix_home_max_skew < 0:
+            raise ValueError("affinity_soft_prefix_home_max_skew must be a nonnegative integer")
+        if self.affinity_soft_prefix_home_max_skew != 1 and not self.affinity_soft_prefix_home:
+            raise ValueError("affinity_soft_prefix_home_max_skew requires affinity_soft_prefix_home")
+        if self.affinity_soft_prefix_home and not (
+            self.affinity_enabled
+            and self.workers >= 2
+            and self.policy == "kvcompass"
+            and self.load_model == "legacy"
+            and self.hbm_load_mode != "active"
+        ):
+            raise ValueError("affinity_soft_prefix_home requires legacy KVCompass with >=2 workers")
         if self.affinity_conditional_reload and not (
             self.shared_offload
             and self.affinity_enabled
@@ -398,6 +438,11 @@ class Config:
             affinity_legacy_equal_cache=False,
             affinity_conditional_reload=False,
             affinity_throughput_mode="off",
+            affinity_hbm_stickiness_ratio=0.0,
+            affinity_hbm_capacity_guard=False,
+            affinity_hbm_capacity_headroom=0.05,
+            affinity_soft_prefix_home=False,
+            affinity_soft_prefix_home_max_skew=1,
             affinity_kv_pressure_threshold=0.5,
             affinity_min_net_saving_ms=None,
             engine_state_enabled=True,

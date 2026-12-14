@@ -89,6 +89,11 @@ def test_original_configuration_canonical_fingerprint_is_preserved(cfg):
         "affinity_legacy_equal_cache",
         "affinity_conditional_reload",
         "affinity_throughput_mode",
+        "affinity_hbm_stickiness_ratio",
+        "affinity_hbm_capacity_guard",
+        "affinity_hbm_capacity_headroom",
+        "affinity_soft_prefix_home",
+        "affinity_soft_prefix_home_max_skew",
     ):
         original.pop(key)
     assert cfg.to_dict() == original

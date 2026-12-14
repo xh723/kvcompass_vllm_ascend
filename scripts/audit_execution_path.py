@@ -9,7 +9,9 @@ from pathlib import Path
 
 from kvcompass_ascend.config import Config
 from kvcompass_ascend.events import coalesce_local_target
+from kvcompass_ascend.index import DRAM, SSD
 from kvcompass_ascend.native_gain import check_coalesced_rank, native_gain_evidence, throughput_projection
+from kvcompass_ascend.prefix_home import verify_soft_prefix_home_guards
 
 
 def assess(cfg, rows, status, require_passthrough=False):
@@ -44,6 +46,7 @@ def assess(cfg, rows, status, require_passthrough=False):
             finishes[row["request_id"]].append(row)
     overrides, mismatches, gains, missing_preview = [], [], [], 0
     coalesced = []
+    homed = []
     projections, projection_errors = Counter(), []
     local_targets = defaultdict(int)
     for events in dispatches.values():
@@ -63,9 +66,29 @@ def assess(cfg, rows, status, require_passthrough=False):
             or (cfg.affinity_min_net_saving_ms is not None)
         )
         unavailable = (row.get("admission") or {}).get("unavailable_ranks", ())
-        work = row.get("load_snapshot", {}).get("prefill_work_ms")
-        decode = row.get("load_snapshot", {}).get("decode_counts")
+        load = row.get("load_snapshot") or {}
+        work = load.get("prefill_work_ms")
+        decode = load.get("decode_counts")
+        prefill_counts = load.get("prefill_counts")
+        prefill_prompt_tokens = load.get("prefill_prompt_tokens")
+        decode_context = load.get("decode_context_tokens")
+        decode_remaining = load.get("decode_remaining_tokens")
+        total_remaining = load.get("total_remaining_output_tokens")
+        remaining_complete = load.get("remaining_output_complete")
+        output_tokens = row.get("requested_output_tokens")
         logged = row.get("admission") or {}
+        evidence_kwargs = dict(
+            unavailable=unavailable,
+            prefill_work_ms=work,
+            decode_counts=decode,
+            output_tokens=output_tokens,
+            prefill_counts=prefill_counts,
+            prefill_prompt_tokens=prefill_prompt_tokens,
+            decode_context_tokens=decode_context,
+            decode_remaining_tokens=decode_remaining,
+            total_remaining_output_tokens=total_remaining,
+            remaining_output_complete=remaining_complete,
+        )
         if cfg.affinity_throughput_mode != "off" and (logged.get("rank_gates") or logged.get("throughput")):
             try:
                 evidence = native_gain_evidence(
@@ -73,12 +96,21 @@ def assess(cfg, rows, status, require_passthrough=False):
                     row["decision"],
                     native,
                     row["prompt_tokens"],
-                    unavailable=unavailable,
-                    prefill_work_ms=work,
-                    decode_counts=decode,
+                    **evidence_kwargs,
                 )
                 projection = evidence.get("throughput") or throughput_projection(
-                    cfg, row["decision"], native, row["prompt_tokens"], decode, evidence
+                    cfg,
+                    row["decision"],
+                    native,
+                    row["prompt_tokens"],
+                    decode,
+                    evidence,
+                    prefill_work_ms=work,
+                    decode_context_tokens=decode_context,
+                    decode_remaining_tokens=decode_remaining,
+                    total_remaining_output_tokens=total_remaining,
+                    remaining_output_complete=remaining_complete,
+                    capacity_plan=evidence.get("hbm_capacity"),
                 )
                 if (
                     projection != logged.get("throughput")
@@ -97,6 +129,7 @@ def assess(cfg, rows, status, require_passthrough=False):
                     projections["requests_with_veto"] += bool(projection["vetoed"])
             except (ValueError, TypeError, KeyError, IndexError):
                 projection_errors.append(row["request_id"])
+        home = row.get("soft_prefix_home") or {}
         if row.get("override_rank") is not None and hint.get("reason") == "eligible":
             try:
                 valid = row["dispatch_rank"] not in unavailable
@@ -123,25 +156,33 @@ def assess(cfg, rows, status, require_passthrough=False):
                 if guard_revision:
                     estimates = None
                     throughput = None
+                    capacity_plan = None
                     if strict:
                         evidence = native_gain_evidence(
                             cfg,
                             row["decision"],
                             native,
                             row["prompt_tokens"],
-                            unavailable=unavailable,
-                            prefill_work_ms=work,
-                            decode_counts=decode,
+                            **evidence_kwargs,
                         )
-                        estimates = evidence["unpriced_estimates_ms"]
+                        estimates = evidence.get("effective_estimates_ms") or evidence["unpriced_estimates_ms"]
                         throughput = evidence.get("throughput")
+                        capacity_plan = evidence.get("hbm_capacity")
                         if cfg.pairwise_balance:
                             valid &= row["dispatch_rank"] in evidence["queue_peers"]
-                        if evidence["gate"] is None and evidence.get("candidate_basis") == "queue_only":
+                        if evidence["gate"] is None and evidence.get("candidate_basis") in (
+                            "queue_only",
+                            "pd_balance",
+                        ):
                             costs = throughput["cost_ms"] if throughput else estimates
                             valid &= costs[row["dispatch_rank"]] <= costs[evidence["candidate_rank"]]
                     gate, saving = check_coalesced_rank(
-                        cfg, native, row["dispatch_rank"], estimates, throughput
+                        cfg,
+                        native,
+                        row["dispatch_rank"],
+                        estimates,
+                        throughput,
+                        capacity_plan=capacity_plan,
                     )
                     valid &= gate is None and hint["final_gate"] is None
                     if strict:
@@ -161,6 +202,69 @@ def assess(cfg, rows, status, require_passthrough=False):
                     ),
                 )
             )
+        elif row.get("override_rank") is not None and home.get("reason") == "eligible":
+            try:
+                evidence = (
+                    native_gain_evidence(
+                        cfg,
+                        row["decision"],
+                        native,
+                        row["prompt_tokens"],
+                        **evidence_kwargs,
+                    )
+                    if strict
+                    else None
+                )
+                allowed_peers = (
+                    {native["rank"], *evidence["queue_peers"]}
+                    if (cfg.pairwise_balance and evidence is not None and native)
+                    else None
+                )
+                estimates = (
+                    (evidence.get("effective_estimates_ms") or evidence["unpriced_estimates_ms"])
+                    if evidence is not None
+                    else None
+                )
+                throughput = evidence.get("throughput") if evidence is not None else None
+                capacity_plan = evidence.get("hbm_capacity") if evidence is not None else None
+                ext_tok = 0.0
+                if native and row.get("decision"):
+                    dec = row["decision"]
+                    nrank = native["rank"]
+                    quotes = dec.get("tier_quotes")
+                    if quotes:
+                        ext_tok = float(quotes[nrank]["expected_dram"]) + float(quotes[nrank]["expected_ssd"])
+                    elif dec["tiers"][nrank] in (DRAM, SSD):
+                        ext_tok = float(dec["matches"][nrank] * dec["effective_belief"][nrank])
+                home_gate, _ = verify_soft_prefix_home_guards(
+                    cfg,
+                    native,
+                    row["dispatch_rank"],
+                    max_skew=cfg.affinity_soft_prefix_home_max_skew,
+                    unhealthy_ranks=unavailable,
+                    allowed_peers=allowed_peers,
+                    prefill_work_ms=work,
+                    estimates=estimates,
+                    throughput=throughput,
+                    capacity_plan=capacity_plan,
+                    external_tokens=ext_tok,
+                )
+                valid = home_gate is None and (evidence is None or evidence["gate"] is not None)
+            except (ValueError, TypeError, KeyError, IndexError):
+                valid = False
+            homed.append(
+                dict(
+                    request_id=row["request_id"],
+                    valid=bool(
+                        valid
+                        and native
+                        and row.get("routing_mode") == "active"
+                        and row["dispatch_rank"] == row["override_rank"] == home.get("candidate_rank")
+                        and row["dispatch_rank"] != native["rank"]
+                        and row.get("soft_prefix_home_applied", True) is True
+                    ),
+                )
+            )
         elif row.get("override_rank") is not None and strict:
             evidence = None
             try:
@@ -169,9 +273,7 @@ def assess(cfg, rows, status, require_passthrough=False):
                     row["decision"],
                     native,
                     row["prompt_tokens"],
-                    unavailable=unavailable,
-                    prefill_work_ms=work,
-                    decode_counts=decode,
+                    **evidence_kwargs,
                 )
                 reported = row["admission"]["estimated_net_saving_ms"]
                 valid = evidence["gate"] is None and math.isclose(
@@ -242,6 +344,7 @@ def assess(cfg, rows, status, require_passthrough=False):
         active_gain_contract=all(r["valid"] for r in gains),
         throughput_contract=not projection_errors,
         coalescing_contract=all(r["valid"] for r in coalesced),
+        soft_prefix_home_contract=all(r["valid"] for r in homed),
     )
     if cfg.affinity_throughput_mode != "off":
         counters = status.get("counters", {})
@@ -282,6 +385,7 @@ def assess(cfg, rows, status, require_passthrough=False):
         coalesce_target_revision=target_revision,
         coalesced_local_targets=dict(local_targets),
         coalescing=coalesced,
+        soft_prefix_home=homed,
         observer_timings=status.get("observer_timings", {"available": False}),
         preemption_timeline_available=previous is not None,
         preemption_intervals=timeline,

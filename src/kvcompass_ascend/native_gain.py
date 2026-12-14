@@ -2,8 +2,25 @@
 
 import math
 
+from .hbm_capacity import estimate_hbm_capacity, hbm_capacity_veto
 from .index import DRAM, SSD, reload_cost_ms
 from .load_model import service_ms
+
+
+def _external_tokens(decision, rank, reused):
+    quotes = decision.get("tier_quotes")
+    if quotes is not None:
+        quote = quotes[rank]
+        return float(quote["expected_dram"]) + float(quote["expected_ssd"])
+    return float(reused) if decision["tiers"][rank] in (DRAM, SSD) else 0.0
+
+
+def _pressure_or_capacity_gate(cfg, native_view, rank, capacity_plan=None):
+    if cfg.affinity_hbm_capacity_guard and capacity_plan is not None:
+        return "hbm_capacity" if hbm_capacity_veto(capacity_plan, rank, native_view["rank"]) else None
+    if cfg.affinity_native_pressure_guard and pressure_veto(cfg, native_view, rank):
+        return "kv_pressure"
+    return None
 
 
 def _lower_cost(a, b):
@@ -58,9 +75,12 @@ def pressure_veto(cfg, native_view, rank):
     )
 
 
-def check_coalesced_rank(cfg, native_view, rank, estimates, throughput=None):
+def check_coalesced_rank(cfg, native_view, rank, estimates, throughput=None, *, capacity_plan=None):
     """Recheck the final rank. A matching request digest proves no future local hit."""
-    if cfg.affinity_native_pressure_guard and pressure_veto(cfg, native_view, rank):
+    if cfg.affinity_hbm_capacity_guard and capacity_plan is not None:
+        if hbm_capacity_veto(capacity_plan, rank, native_view["rank"]):
+            return "coalesce_hbm_capacity", None
+    elif cfg.affinity_native_pressure_guard and pressure_veto(cfg, native_view, rank):
         return "coalesce_kv_pressure", None
     if not (
         cfg.affinity_ttft_priority
@@ -76,7 +96,7 @@ def check_coalesced_rank(cfg, native_view, rank, estimates, throughput=None):
     floor = cfg.affinity_min_net_saving_ms or 0
     if saving <= floor or (cfg.affinity_balance_equal_cache and not _lower_cost(floor, saving)):
         return "coalesce_no_latency_advantage", saving
-    if cfg.affinity_throughput_mode == "active":
+    if cfg.affinity_throughput_mode in ("active", "pd_balanced"):
         if not throughput or not throughput.get("available"):
             return "coalesce_missing_load", saving
         costs = throughput["cost_ms"]
@@ -113,12 +133,33 @@ def _same_price(decision, rank, native):
     )
 
 
-def throughput_projection(cfg, decision, view, prompt_tokens, decode_counts, admission):
-    """Ordinary Q overrides only. Score lost decode opportunity, not measured TTFT.
+def throughput_projection(
+    cfg,
+    decision,
+    view,
+    prompt_tokens,
+    decode_counts,
+    admission,
+    *,
+    prefill_work_ms=None,
+    decode_context_tokens=None,
+    decode_remaining_tokens=None,
+    total_remaining_output_tokens=None,
+    remaining_output_complete=None,
+    capacity_plan=None,
+):
+    """Ordinary Q overrides and soft PD / makespan balancing.
 
-    A full rank of decoding streams exposes one extra prefill-equivalent
-    of concurrent work. Normalize by the mean number of in-flight requests
-    per replica at dispatch. Async external reads aren't compute interruptions.
+    In legacy observe/active modes, score lost decode opportunity as
+    residual_ms * decode_counts / mean_inflight.
+    In pd_observe/pd_balanced modes:
+      - weight active decode load by sequence count, active KV context footprint,
+        and remaining decode output tokens (when complete),
+      - scale prefill disruption by cold_fraction so low-residual hot HBM hits
+        stay pinned while large-residual cold prefills steer away from heavy
+        decode ranks (soft PD separation),
+      - include external reload bandwidth contention on decode streams, and
+      - admit safe equal-cache peers that improve combined PD/makespan cost.
     """
     native = view["rank"]
     inflight = view.get("inflight")
@@ -132,38 +173,159 @@ def throughput_projection(cfg, decision, view, prompt_tokens, decode_counts, adm
     if any(d > n for d, n in zip(decode_counts, inflight)):
         return dict(available=False, reason="inconsistent_load")
     scale = max(1.0, sum(inflight) / cfg.workers)
-    penalties = [
-        cfg.beta_ms_per_token[r]
-        * max(0, prompt_tokens - decision["matches"][r] * decision["effective_belief"][r])
-        * n
-        / scale
-        for r, n in enumerate(decode_counts)
-    ]
     estimates = admission["unpriced_estimates_ms"]
-    costs = [t + p for t, p in zip(estimates, penalties)]
+
+    if cfg.affinity_throughput_mode not in ("pd_observe", "pd_balanced"):
+        penalties = [
+            cfg.beta_ms_per_token[r]
+            * max(0, prompt_tokens - decision["matches"][r] * decision["effective_belief"][r])
+            * n
+            / scale
+            for r, n in enumerate(decode_counts)
+        ]
+        costs = [t + p for t, p in zip(estimates, penalties)]
+        if not all(math.isfinite(t) for t in costs):
+            return dict(available=False, reason="invalid_cost")
+        eligible = [r for r, g in enumerate(admission["rank_gates"]) if g is None]
+        safe = [r for r in eligible if _lower_cost(costs[r], costs[native])]
+        proposed = min(
+            safe,
+            key=lambda r: (costs[r], estimates[r], decision["scores_ms"][r], r != decision["rank"], r),
+            default=None,
+        )
+        return dict(
+            available=True,
+            decode_counts=list(decode_counts),
+            normalizer=scale,
+            penalty_ms=penalties,
+            cost_ms=costs,
+            q_override=admission["candidate_rank"] if eligible else None,
+            proposed_override=proposed,
+            vetoed=[r for r in eligible if r not in safe],
+        )
+
+    total_decodes = sum(decode_counts)
+    components = [[n / scale for n in decode_counts]]
+    if (
+        total_decodes > 0
+        and isinstance(decode_context_tokens, (list, tuple))
+        and len(decode_context_tokens) == cfg.workers
+        and all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in decode_context_tokens)
+        and sum(decode_context_tokens) > 0
+    ):
+        mean_ctx = sum(decode_context_tokens) / total_decodes
+        components.append([(float(c) / mean_ctx) / scale for c in decode_context_tokens])
+    rem_complete_ok = remaining_output_complete is None or (
+        isinstance(remaining_output_complete, (list, tuple))
+        and len(remaining_output_complete) == cfg.workers
+        and all(v is True for v in remaining_output_complete)
+    )
+    if (
+        total_decodes > 0
+        and rem_complete_ok
+        and isinstance(decode_remaining_tokens, (list, tuple))
+        and len(decode_remaining_tokens) == cfg.workers
+        and all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in decode_remaining_tokens)
+        and sum(decode_remaining_tokens) > 0
+    ):
+        mean_rem = sum(decode_remaining_tokens) / total_decodes
+        components.append([(float(v) / mean_rem) / scale for v in decode_remaining_tokens])
+    decode_weight = [
+        sum(comp[r] for comp in components) / len(components) for r in range(cfg.workers)
+    ]
+    if (
+        rem_complete_ok
+        and isinstance(total_remaining_output_tokens, (list, tuple))
+        and len(total_remaining_output_tokens) == cfg.workers
+        and all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in total_remaining_output_tokens)
+    ):
+        makespan_rem = [float(v) for v in total_remaining_output_tokens]
+    else:
+        makespan_rem = [0.0] * cfg.workers
+
+    penalties = []
+    for r in range(cfg.workers):
+        reused = decision["matches"][r] * decision["effective_belief"][r]
+        residual_tokens = max(0.0, prompt_tokens - reused)
+        residual_ms = cfg.beta_ms_per_token[r] * residual_tokens
+        cold_fraction = residual_tokens / prompt_tokens
+        reload_ms = _quoted_reload(cfg, decision, r, reused)
+        penalties.append((residual_ms * cold_fraction + reload_ms) * decode_weight[r])
+
+    base = admission.get("effective_estimates_ms") or estimates
+    costs = [b + p for b, p in zip(base, penalties)]
     if not all(math.isfinite(t) for t in costs):
         return dict(available=False, reason="invalid_cost")
-    eligible = [r for r, g in enumerate(admission["rank_gates"]) if g is None]
-    safe = [r for r in eligible if _lower_cost(costs[r], costs[native])]
+
+    ordinary_eligible = [r for r, g in enumerate(admission["rank_gates"]) if g is None]
+    floor = cfg.affinity_min_net_saving_ms or 0.0
+    pd_peers = []
+    can_balance = admission.get("can_balance")
+    if can_balance is None:
+        can_balance = (
+            cfg.affinity_balance_equal_cache
+            and isinstance(prefill_work_ms, (list, tuple))
+            and len(prefill_work_ms) == cfg.workers
+            and all(type(t) in (int, float) and math.isfinite(t) and t >= 0 for t in prefill_work_ms)
+        )
+    if can_balance:
+        queue_peers = admission.get("queue_peers") or ()
+        gates = admission["rank_gates"]
+        for r in queue_peers:
+            if gates[r] not in ("no_queue_advantage", "no_native_latency_advantage"):
+                continue
+            if _pressure_or_capacity_gate(cfg, view, r, capacity_plan) is not None:
+                continue
+            if _lower_cost(costs[r], costs[native]) and _lower_cost(floor, costs[native] - costs[r]):
+                pd_peers.append(r)
+
+    all_candidates = list(dict.fromkeys([*ordinary_eligible, *pd_peers]))
+    safe = [r for r in all_candidates if _lower_cost(costs[r], costs[native])]
+    pd_admitted = [r for r in pd_peers if r in safe]
     proposed = min(
         safe,
-        key=lambda r: (costs[r], estimates[r], decision["scores_ms"][r], r != decision["rank"], r),
+        key=lambda r: (
+            costs[r],
+            makespan_rem[r],
+            base[r],
+            estimates[r],
+            decision["scores_ms"][r],
+            r != decision["rank"],
+            r,
+        ),
         default=None,
     )
     return dict(
         available=True,
+        mode=cfg.affinity_throughput_mode,
         decode_counts=list(decode_counts),
+        decode_weight=decode_weight,
         normalizer=scale,
         penalty_ms=penalties,
         cost_ms=costs,
-        q_override=admission["candidate_rank"] if eligible else None,
+        q_override=admission["candidate_rank"] if ordinary_eligible else None,
         proposed_override=proposed,
-        vetoed=[r for r in eligible if r not in safe],
+        vetoed=[r for r in ordinary_eligible if r not in safe],
+        pd_admitted=pd_admitted,
     )
 
 
 def native_gain_evidence(
-    cfg, decision, native_view, prompt_tokens, *, unavailable=(), prefill_work_ms=None, decode_counts=None
+    cfg,
+    decision,
+    native_view,
+    prompt_tokens,
+    *,
+    unavailable=(),
+    prefill_work_ms=None,
+    decode_counts=None,
+    output_tokens=None,
+    prefill_counts=None,
+    prefill_prompt_tokens=None,
+    decode_context_tokens=None,
+    decode_remaining_tokens=None,
+    total_remaining_output_tokens=None,
+    remaining_output_complete=None,
 ):
     if native_view is None or type(prompt_tokens) is not int or prompt_tokens <= 0:
         raise ValueError("native gain needs a native preview and actual prompt length")
@@ -174,7 +336,7 @@ def native_gain_evidence(
         if len(decision[key]) != cfg.workers:
             raise ValueError("decision shape differs from workers")
     ref_beta = cfg.beta_ms_per_token[native]
-    effective, residual, estimates, cache_savings = [], [], [], []
+    effective, residual, estimates, cache_savings, external_tokens = [], [], [], [], []
     for rank in range(cfg.workers):
         match, belief, queue = (decision[k][rank] for k in ("matches", "effective_belief", "queue_ms"))
         if (
@@ -193,8 +355,43 @@ def native_gain_evidence(
         residual.append(prefill)
         estimates.append(cfg.network_ms[rank] + queue + service_ms(cfg, rank) + prefill + reload_ms)
         cache_savings.append(ref_beta * reused - reload_ms)
+        external_tokens.append(_external_tokens(decision, rank, reused))
     if any(not math.isfinite(value) for value in (*estimates, *cache_savings)):
         raise ValueError("unpriced latency estimate is not finite")
+
+    stickiness_penalties = None
+    effective_estimates = estimates
+    if cfg.affinity_hbm_stickiness_ratio > 0:
+        kv_usage = native_view.get("kv_usage")
+        if (
+            not isinstance(kv_usage, (list, tuple))
+            or len(kv_usage) != cfg.workers
+            or any(
+                type(u) not in (int, float) or not math.isfinite(u) or not 0.0 <= u <= 1.0 for u in kv_usage
+            )
+        ):
+            raise ValueError("HBM stickiness requires valid native kv_usage")
+        stickiness_penalties = [
+            cfg.affinity_hbm_stickiness_ratio
+            * cfg.beta_ms_per_token[r]
+            * external_tokens[r]
+            * (1.0 + float(kv_usage[r]))
+            for r in range(cfg.workers)
+        ]
+        effective_estimates = [e + p for e, p in zip(estimates, stickiness_penalties)]
+
+    capacity_plan = (
+        estimate_hbm_capacity(
+            cfg,
+            native_view,
+            prompt_tokens,
+            output_tokens=output_tokens,
+            prefill_counts=prefill_counts,
+            prefill_prompt_tokens=prefill_prompt_tokens,
+        )
+        if cfg.affinity_hbm_capacity_guard
+        else None
+    )
 
     can_balance = (
         cfg.affinity_balance_equal_cache
@@ -228,12 +425,13 @@ def native_gain_evidence(
                 return "no_queue_advantage"
         elif effective[rank] <= 0 or cache_savings[rank] <= cache_savings[native]:
             return "no_native_cache_advantage"
-        gain = estimates[native] - estimates[rank]
+        gain = effective_estimates[native] - effective_estimates[rank]
         floor = cfg.affinity_min_net_saving_ms or 0
         if gain <= floor or (balance and not _lower_cost(floor, gain)):
             return "no_native_latency_advantage"
-        if cfg.affinity_native_pressure_guard and pressure_veto(cfg, native_view, rank):
-            return "kv_pressure"
+        cap_gate = _pressure_or_capacity_gate(cfg, native_view, rank, capacity_plan)
+        if cap_gate is not None:
+            return cap_gate
         return None
 
     selection = {}
@@ -245,23 +443,41 @@ def native_gain_evidence(
         eligible = [r for r, gate in enumerate(gates) if gate is None]
         if eligible:
             candidate = min(
-                eligible, key=lambda r: (estimates[r], decision["scores_ms"][r], r != candidate, r)
+                eligible,
+                key=lambda r: (effective_estimates[r], estimates[r], decision["scores_ms"][r], r != candidate, r),
             )
         if cfg.pairwise_balance:
             selection.update(queue_peers=queue_peers, all_ranks_equal=equal)
-        if cfg.affinity_throughput_mode == "active":
+        pd_admitted = []
+        if cfg.affinity_throughput_mode in ("active", "pd_balanced"):
+            proj_admission = dict(
+                rank_gates=gates,
+                candidate_rank=candidate,
+                unpriced_estimates_ms=estimates,
+                effective_estimates_ms=effective_estimates,
+                queue_peers=queue_peers,
+                can_balance=can_balance,
+            )
             projection = throughput_projection(
                 cfg,
                 decision,
                 native_view,
                 prompt_tokens,
                 decode_counts,
-                dict(rank_gates=gates, candidate_rank=candidate, unpriced_estimates_ms=estimates),
+                proj_admission,
+                decode_context_tokens=decode_context_tokens,
+                decode_remaining_tokens=decode_remaining_tokens,
+                total_remaining_output_tokens=total_remaining_output_tokens,
+                remaining_output_complete=remaining_output_complete,
+                capacity_plan=capacity_plan,
             )
             selection["throughput"] = projection
             if projection["available"]:
                 for r in projection["vetoed"]:
                     gates[r] = "decode_pressure"
+                pd_admitted = list(projection.get("pd_admitted", ()))
+                for r in pd_admitted:
+                    gates[r] = None
                 if projection["proposed_override"] is not None:
                     candidate = projection["proposed_override"]
             else:
@@ -269,12 +485,23 @@ def native_gain_evidence(
                     gates[r] = "throughput_missing_load"
         gate = gates[candidate]
         if cfg.affinity_balance_equal_cache:
-            balance = can_balance and (candidate in queue_peers or (equal and candidate == native))
-            selection["candidate_basis"] = "queue_only" if balance else "cache"
-            if balance:
+            if candidate in pd_admitted:
+                selection["candidate_basis"] = "pd_balance"
                 selection["prefill_work_advantage_ms"] = prefill_work_ms[native] - prefill_work_ms[candidate]
+            else:
+                balance = can_balance and (candidate in queue_peers or (equal and candidate == native))
+                selection["candidate_basis"] = "queue_only" if balance else "cache"
+                if balance:
+                    selection["prefill_work_advantage_ms"] = prefill_work_ms[native] - prefill_work_ms[candidate]
     else:
         gate = gate_for(candidate)
+    extra = {}
+    if stickiness_penalties is not None:
+        extra["hbm_stickiness_penalty_ms"] = stickiness_penalties
+        extra["effective_estimates_ms"] = effective_estimates
+        extra["effective_net_saving_ms"] = effective_estimates[native] - effective_estimates[candidate]
+    if capacity_plan is not None:
+        extra["hbm_capacity"] = capacity_plan
     return dict(
         gate=gate,
         candidate_rank=candidate,
@@ -287,5 +514,6 @@ def native_gain_evidence(
         min_net_saving_ms=cfg.affinity_min_net_saving_ms or 0.0,
         unpriced_estimates_ms=estimates,
         capacity_price_used_for_admission=False,
+        **extra,
         **selection,
     )

@@ -224,8 +224,33 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--throughput-mode",
-        choices=("off", "observe", "active"),
-        help="project or use decode interference on shared Q",
+        choices=("off", "observe", "active", "pd_observe", "pd_balanced"),
+        help="project or use decode interference / soft PD balancing on shared Q",
+    )
+    parser.add_argument(
+        "--hbm-stickiness-ratio",
+        type=float,
+        help="shared-offload HBM residency protection ratio in [0, 0.5) of beta per external token",
+    )
+    parser.add_argument(
+        "--hbm-capacity-guard",
+        action="store_true",
+        help="use exact engine_contract HBM block-pool admission guard instead of static kv_usage veto",
+    )
+    parser.add_argument(
+        "--hbm-capacity-headroom",
+        type=float,
+        help="safety headroom fraction in [0, 0.5] of usable HBM pool blocks (requires --hbm-capacity-guard)",
+    )
+    parser.add_argument(
+        "--soft-prefix-home",
+        action="store_true",
+        help="enable soft consistent-hash prefix homing for cold and equal-shared-cache requests",
+    )
+    parser.add_argument(
+        "--soft-prefix-home-max-skew",
+        type=int,
+        help="maximum inflight skew above native permitted for soft prefix homing (default 1)",
     )
     parser.add_argument(
         "--observe-engine-progress",
@@ -241,6 +266,11 @@ if __name__ == "__main__":
         config.affinity_legacy_equal_cache = False
         config.affinity_conditional_reload = False
         config.affinity_throughput_mode = "off"
+        config.affinity_hbm_stickiness_ratio = 0.0
+        config.affinity_hbm_capacity_guard = False
+        config.affinity_hbm_capacity_headroom = 0.05
+        config.affinity_soft_prefix_home = False
+        config.affinity_soft_prefix_home_max_skew = 1
         if config.affinity_ttft_priority and config.hbm_load_mode == "observe":
             config.hbm_load_mode, config.hbm_load_model = "off", None
     overrides = (args.workers, args.served_model, args.namespace)
@@ -288,6 +318,16 @@ if __name__ == "__main__":
         config.affinity_conditional_reload = True
     if args.throughput_mode is not None:
         config.affinity_throughput_mode = args.throughput_mode
+    if args.hbm_stickiness_ratio is not None:
+        config.affinity_hbm_stickiness_ratio = args.hbm_stickiness_ratio
+    if args.hbm_capacity_guard:
+        config.affinity_hbm_capacity_guard = True
+    if args.hbm_capacity_headroom is not None:
+        config.affinity_hbm_capacity_headroom = args.hbm_capacity_headroom
+    if args.soft_prefix_home:
+        config.affinity_soft_prefix_home = True
+    if args.soft_prefix_home_max_skew is not None:
+        config.affinity_soft_prefix_home_max_skew = args.soft_prefix_home_max_skew
     if args.observe_engine_progress:
         if not (config.affinity_ttft_priority and config.engine_state_offload_tiers):
             parser.error("--observe-engine-progress requires native_ttft on tiered offload")

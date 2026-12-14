@@ -36,6 +36,11 @@ def test_existing_controls_keep_their_default_semantics_and_canonical_fingerprin
     original.pop("affinity_legacy_equal_cache")
     original.pop("affinity_conditional_reload")
     original.pop("affinity_throughput_mode")
+    original.pop("affinity_hbm_stickiness_ratio")
+    original.pop("affinity_hbm_capacity_guard")
+    original.pop("affinity_hbm_capacity_headroom")
+    original.pop("affinity_soft_prefix_home")
+    original.pop("affinity_soft_prefix_home_max_skew")
     for name in (
         "engine_state_offload",
         "engine_state_host",

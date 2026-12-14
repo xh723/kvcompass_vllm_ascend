@@ -3,6 +3,7 @@
 import math
 import time
 
+from .hbm_capacity import estimate_hbm_capacity, hbm_capacity_veto
 from .load_model import in_scope, service_ms, v2_scope_reason
 from .native_gain import native_gain_evidence, pressure_veto
 
@@ -47,7 +48,7 @@ def native_lb_view(client):
     return dict(rank=rank, scores=scores, waiting=waiting, running=running, kv_usage=usage, inflight=inflight)
 
 
-def affinity_admission(policy, decision, native_view=None, prompt_tokens=None):
+def affinity_admission(policy, decision, native_view=None, prompt_tokens=None, *, output_tokens=None):
     """Require relative cache gain; optionally bound the override's request occupancy."""
     cfg = policy.cfg
     if not cfg.affinity_admission_enabled:
@@ -88,6 +89,13 @@ def affinity_admission(policy, decision, native_view=None, prompt_tokens=None):
                     unavailable=unavailable,
                     prefill_work_ms=policy.phase_load.get("prefill_work_ms"),
                     decode_counts=policy.phase_load.get("decode_counts"),
+                    output_tokens=output_tokens,
+                    prefill_counts=policy.phase_load.get("prefill_counts"),
+                    prefill_prompt_tokens=policy.phase_load.get("prefill_prompt_tokens"),
+                    decode_context_tokens=policy.phase_load.get("decode_context_tokens"),
+                    decode_remaining_tokens=policy.phase_load.get("decode_remaining_tokens"),
+                    total_remaining_output_tokens=policy.phase_load.get("total_remaining_output_tokens"),
+                    remaining_output_complete=policy.phase_load.get("remaining_output_complete"),
                 )
             except (ValueError, TypeError, KeyError):
                 return "native_gain_unavailable", detail
@@ -106,6 +114,20 @@ def affinity_admission(policy, decision, native_view=None, prompt_tokens=None):
             return "native_already_best", detail
         if effective[rank] <= 0 or candidate_saving <= native_saving:
             return "no_native_cache_advantage", detail
+        if cfg.affinity_hbm_capacity_guard:
+            plan = estimate_hbm_capacity(
+                cfg,
+                native_view,
+                prompt_tokens,
+                output_tokens=output_tokens,
+                prefill_counts=policy.phase_load.get("prefill_counts"),
+                prefill_prompt_tokens=policy.phase_load.get("prefill_prompt_tokens"),
+            )
+            if plan is not None:
+                detail["hbm_capacity"] = plan
+                if hbm_capacity_veto(plan, rank, native_rank):
+                    return "hbm_capacity", detail
+                return None, detail
         if pressure_veto(cfg, native_view, rank):
             return "kv_pressure", detail
         return None, detail
@@ -142,6 +164,8 @@ class PhaseReservations:
         entry = {
             "rank": rank,
             "prompt_tokens": prompt_tokens,
+            "output_tokens": output_tokens if type(output_tokens) is int and output_tokens > 0 else None,
+            "generated_tokens": 0,
             "phase": "prefill",
             "prefill_ms": prefill,
             "prefill_work_ms": work,
@@ -157,6 +181,11 @@ class PhaseReservations:
         self.entries[request_id] = entry
         self.policy.reservations[request_id] = (rank, prefill + decode)
         return dict(entry)
+
+    def progress(self, request_id, generated_tokens):
+        entry = self.entries.get(request_id)
+        if entry is not None and type(generated_tokens) is int and generated_tokens >= 0:
+            entry["generated_tokens"] = generated_tokens
 
     def first_token(self, request_id):
         entry = self.entries.get(request_id)
@@ -186,12 +215,43 @@ class PhaseReservations:
         costs, prefills, decodes = [0.0] * workers, [0] * workers, [0] * workers
         work = [0.0] * workers
         retained = [0.0] * workers
+        prefill_prompts = [0] * workers
+        decode_context = [0] * workers
+        decode_remaining = [0] * workers
+        total_remaining = [0] * workers
+        remaining_complete = [True] * workers
+        contract = getattr(self.policy.cfg, "engine_contract", None)
+        max_model_len = (
+            (contract.get("runtime_limits") or {}).get("max_model_len")
+            if isinstance(contract, dict)
+            else None
+        )
         for rid, entry in self.entries.items():
             rank = entry["rank"]
             costs[rank] += self.policy.reservations[rid][1]
             work[rank] += entry["prefill_work_ms"]
             retained[rank] += entry["retained_prefill_ms"]
-            (prefills if entry["phase"] == "prefill" else decodes)[rank] += 1
+            prompt = entry["prompt_tokens"]
+            done = entry.get("generated_tokens", 0)
+            limit = entry.get("output_tokens")
+            if type(limit) is int and limit > 0:
+                if type(max_model_len) is int and max_model_len > prompt:
+                    limit = min(limit, max_model_len - prompt)
+                rem = max(1, limit - done)
+            else:
+                rem = None
+                remaining_complete[rank] = False
+            if entry["phase"] == "prefill":
+                prefills[rank] += 1
+                prefill_prompts[rank] += prompt
+                if rem is not None:
+                    total_remaining[rank] += rem
+            else:
+                decodes[rank] += 1
+                decode_context[rank] += prompt + done
+                if rem is not None:
+                    decode_remaining[rank] += rem
+                    total_remaining[rank] += rem
         return {
             "count": len(self.entries),
             "cost_ms": costs,
@@ -199,6 +259,11 @@ class PhaseReservations:
             "retained_prefill_ms": retained,
             "prefill_counts": prefills,
             "decode_counts": decodes,
+            "prefill_prompt_tokens": prefill_prompts,
+            "decode_context_tokens": decode_context,
+            "decode_remaining_tokens": decode_remaining,
+            "total_remaining_output_tokens": total_remaining,
+            "remaining_output_complete": remaining_complete,
             "out_of_scope": sum(not e["in_scope"] for e in self.entries.values()),
         }
 

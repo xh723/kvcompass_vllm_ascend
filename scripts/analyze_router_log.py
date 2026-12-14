@@ -433,9 +433,15 @@ def tier_routing_profile(rows):
             and (local is None or external is None or local + external == total)
         )
         if active and changed and row.get("explicit_rank") is None and type(rank) is int:
-            if not applied and (admission or {}).get("candidate_basis") == "queue_only":
-                totals["queue_only_redirects"] += 1
-                totals["pairwise_queue_redirects"] += admission.get("all_ranks_equal") is False
+            if not applied:
+                basis = (admission or {}).get("candidate_basis")
+                if row.get("soft_prefix_home_applied"):
+                    totals["soft_prefix_home_redirects"] += 1
+                elif basis == "queue_only":
+                    totals["queue_only_redirects"] += 1
+                    totals["pairwise_queue_redirects"] += admission.get("all_ranks_equal") is False
+                elif basis == "pd_balance":
+                    totals["pd_balance_redirects"] += 1
             decision = row.get("decision") or {}
             relation = _cache_relation(decision, rank, native)
             queues = decision.get("queue_ms") or []
