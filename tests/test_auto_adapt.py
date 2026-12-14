@@ -1,0 +1,568 @@
+"""Comprehensive multi-workload unit and end-to-end tests for zero-knob --auto-adapt."""
+
+import copy
+import json
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from test_active import dispatch_rows
+from test_completion_reservation import script
+from test_engine_state import DirectClient
+from test_inprocess import batch, request
+from test_offload_synergy_v2 import _bootstrap_4dp_runtime, _hybrid_layout, _quote, _shared_offload_cfg, _view
+
+from kvcompass_ascend import inprocess
+from kvcompass_ascend.auto_adapt import (
+    AIMD_CLEAN_WINDOW,
+    AIMD_MAX_HEADROOM,
+    STICKINESS_FLOOR,
+    STICKINESS_MAX,
+    AdaptivePrefixDepth,
+    AutoAdaptController,
+    canonical_ladder_depths,
+    compute_headroom_floor,
+    extract_ladder_digests,
+)
+from kvcompass_ascend.config import Config
+from kvcompass_ascend.engine_state import EngineRegistry
+from kvcompass_ascend.engine_subscriber import EngineStateSubscriber
+from kvcompass_ascend.events import Discovery
+from kvcompass_ascend.index import DRAM, HBM, NONE, ExactIndex
+from kvcompass_ascend.native_gain import native_gain_evidence
+from kvcompass_ascend.policy import RouterPolicy
+
+audit = script("audit_execution_path").assess
+
+
+def _auto_cfg(*, workers=4, pool_blocks=2040, block_size=384, ssd=True, throughput_mode="pd_balanced"):
+    cfg = _shared_offload_cfg(
+        workers=workers,
+        pool_blocks=pool_blocks,
+        block_size=block_size,
+        ssd=ssd,
+        stickiness=0.0,
+        throughput_mode=throughput_mode,
+        capacity_guard=True,
+        soft_prefix_home=True,
+        conditional_reload=True,
+    )
+    cfg.affinity_auto_adapt = True
+    cfg.validate()
+    return cfg
+
+
+# ---------------------------------------------------------------------------
+# 1. Discovery O(1) GPU resident block & eviction accounting
+# ---------------------------------------------------------------------------
+
+
+async def test_discovery_gpu_resident_block_tracking_across_lifecycle():
+    cfg = _auto_cfg(workers=2, pool_blocks=500, block_size=4)
+    cfg.group_modes = {0: "full"}
+    cfg.cuts = [4, 8]
+    cfg.engine_contract = None
+    cfg.affinity_auto_adapt = False
+    cfg.affinity_hbm_capacity_guard = False
+    cfg.validate()
+    disc = Discovery(cfg, ExactIndex(2), require_layout=False)
+
+    # Store 3 GPU blocks on rank 0; duplicate store must not double-count.
+    ev_store = dict(
+        type="BlockStored",
+        group_idx=0,
+        medium="GPU",
+        block_hashes=[1, 2, 3],
+        parent_block_hash=None,
+        token_ids=list(range(12)),
+        block_size=4,
+    )
+    disc.apply(0, ev_store)
+    assert disc.ranks[0].gpu_resident_blocks == 3
+    disc.apply(0, ev_store)
+    assert disc.ranks[0].gpu_resident_blocks == 3
+
+    # CPU/SSD-only store must not change GPU resident count.
+    disc.apply(0, dict(ev_store, medium="CPU", block_hashes=[10], token_ids=[99, 98, 97, 96]))
+    assert disc.ranks[0].gpu_resident_blocks == 3
+
+    # Removing 2 GPU blocks decrements count and records evictions.
+    disc.apply(0, dict(type="BlockRemoved", group_idx=0, medium="GPU", block_hashes=[2, 3]))
+    assert disc.ranks[0].gpu_resident_blocks == 1
+    assert disc.ranks[0].gpu_evictions == 2
+
+    # AllBlocksCleared(GPU) drains remaining GPU block.
+    disc.apply(0, dict(type="AllBlocksCleared", medium="GPU"))
+    assert disc.ranks[0].gpu_resident_blocks == 0
+    assert disc.ranks[0].gpu_evictions == 3
+
+    # Snapshot restore via EngineStateSubscriber initializes gpu_resident_blocks accurately.
+    cfg_es = _auto_cfg(workers=2, pool_blocks=500, block_size=384)
+    disc_es = Discovery(cfg_es, ExactIndex(2), require_layout=True)
+    rec = _hybrid_layout(0, "ep-0", workers=2, pool_blocks=500, block_size=384, ssd=True)
+    registry = EngineRegistry(rec)
+    registry.ingest(
+        [
+            dict(
+                type="BlockStored",
+                group_idx=0,
+                medium="GPU",
+                block_hashes=[101, 102],
+                parent_block_hash=None,
+                token_ids=list(range(768)),
+                block_size=384,
+            )
+        ]
+    )
+    await EngineStateSubscriber(cfg_es, disc_es, 0, client=DirectClient(registry)).restore()
+    assert disc_es.ranks[0].gpu_resident_blocks == 2
+
+
+# ---------------------------------------------------------------------------
+# 2. Loop 1: Zero-noise Primal-Dual HBM shadow price
+# ---------------------------------------------------------------------------
+
+
+def test_loop1_hbm_shadow_price_adapts_across_cold_full_ssd_spill_and_dram_loss():
+    cfg = _auto_cfg(workers=4, pool_blocks=2040, ssd=True)
+    disc = Discovery(cfg, ExactIndex(4), require_layout=False)
+    policy = RouterPolicy(cfg, disc)
+    ctrl = AutoAdaptController(cfg)
+
+    # A. Cold startup (empty HBM, healthy DRAM): stays at floor (~0.03).
+    nv_cold = _view(0, kv_usage=[0.10] * 4)
+    snap_cold = ctrl.snapshot_for_dispatch(disc, policy, nv_cold)
+    assert all(r == pytest.approx(STICKINESS_FLOOR) for r in snap_cold["hbm_stickiness_ratios"])
+    assert snap_cold["spill_pressure"] == 0.0
+
+    # B. Full HBM cache (even when active ref_cnt>0 kv_usage is only 0.33, like 9B @ C32!), healthy 40G DRAM:
+    # Discovery reports 1950/2039 GPU resident blocks (~95.6% fill) -> automatically ramps to ~0.145!
+    for state in disc.ranks:
+        state.gpu_resident_blocks = 1950
+    nv_c32 = _view(0, kv_usage=[0.33] * 4)
+    snap_full = ctrl.snapshot_for_dispatch(disc, policy, nv_c32)
+    assert snap_full["hbm_fill"][0] > 0.95
+    assert 0.13 < snap_full["hbm_stickiness_ratios"][0] < 0.16
+
+    # C. 4G 3-tier spilling to SSD (50% of external blocks on SSD): automatically ramps to ~0.24!
+    for key in range(10):
+        disc.shared_dram_holders[key].add(0)
+    for key in range(10, 20):
+        disc.shared_ssd_holders[key].add(0)
+    snap_ssd = ctrl.snapshot_for_dispatch(disc, policy, nv_c32)
+    assert snap_ssd["spill_pressure"] == pytest.approx(0.5)
+    assert snap_ssd["hbm_stickiness_ratios"][0] > snap_full["hbm_stickiness_ratios"][0] + 0.08
+
+    # D. DRAM-only eviction loss (shared_belief[DRAM] drops to 0.55): automatically raises shadow price,
+    # strictly capped at STICKINESS_MAX (0.35 < 0.50).
+    disc.shared_ssd_holders.clear()
+    policy.shared_belief[DRAM] = 0.55
+    snap_dram_loss = ctrl.snapshot_for_dispatch(disc, policy, nv_c32)
+    assert snap_dram_loss["spill_pressure"] == pytest.approx(0.45)
+    assert snap_dram_loss["hbm_stickiness_ratios"][0] > snap_full["hbm_stickiness_ratios"][0] + 0.07
+
+    # Extreme saturation stays strictly below 0.50 (so shared DRAM/SSD always beats cold recompute).
+    policy.shared_belief[DRAM] = 0.0
+    snap_max = ctrl.snapshot_for_dispatch(disc, policy, _view(0, kv_usage=[1.0] * 4))
+    assert all(r == pytest.approx(STICKINESS_MAX) and r < 0.5 for r in snap_max["hbm_stickiness_ratios"])
+
+
+# ---------------------------------------------------------------------------
+# 3. Loop 2: Clean decode-only cluster TPOT + chunk-aware PD & makespan
+# ---------------------------------------------------------------------------
+
+
+def test_loop2_clean_decode_tpot_ignores_prefill_stalls_and_scales_makespan():
+    cfg = _auto_cfg(workers=4, pool_blocks=2040)
+    ctrl = AutoAdaptController(cfg)
+
+    # Feed 5 clean decode steps on rank 0 & rank 1: 120ms step with MTP=3 accepted tokens -> 40ms/tok.
+    t = 1_000_000_000
+    ctrl.observe_engine_step(0, t, decode_token_counts=[3, 3], prefill_active=False, remaining_decodes=2)
+    for step in range(1, 6):
+        t += 120_000_000  # 120ms
+        ctrl.observe_engine_step(0, t, decode_token_counts=[3, 3], prefill_active=False, remaining_decodes=2)
+    assert ctrl.tpot_samples == 5
+    assert ctrl.cluster_tpot_ewma_ms == pytest.approx(40.0, rel=1e-3)
+
+    # Prefill-interrupted step resets timer and MUST NOT contaminate TPOT even if 1500ms passes!
+    t += 1_500_000_000
+    ctrl.observe_engine_step(0, t, decode_token_counts=[3], prefill_active=True, remaining_decodes=1)
+    assert ctrl.tpot_samples == 5
+    assert ctrl.cluster_tpot_ewma_ms == pytest.approx(40.0, rel=1e-3)
+
+    # Next step after prefill only re-arms the clock (no biased 1500ms delta).
+    t += 800_000_000
+    ctrl.observe_engine_step(0, t, decode_token_counts=[3], prefill_active=False, remaining_decodes=1)
+    assert ctrl.tpot_samples == 5
+
+    # Idle gap (> 2000ms) is also ignored cleanly.
+    t += 5_000_000_000
+    ctrl.observe_engine_step(0, t, decode_token_counts=[3], prefill_active=False, remaining_decodes=1)
+    assert ctrl.tpot_samples == 5
+
+    # Physically scaled makespan balances remaining 512-output work on equal cold prompts...
+    auto_snap = dict(
+        hbm_fill=[0.9] * 4,
+        spill_pressure=0.0,
+        hbm_stickiness_ratios=[0.15] * 4,
+        cluster_tpot_ms=55.0,
+        capacity_headroom=0.02,
+        home_depth=None,
+    )
+    prompt = 32768
+    q_cold = _quote(cfg)
+    dec_cold = dict(
+        rank=0,
+        matches=[0] * 4,
+        tiers=[NONE] * 4,
+        effective_belief=[1.0] * 4,
+        queue_ms=[0.0] * 4,
+        scores_ms=[2785.0] * 4,
+        tier_quotes=[q_cold] * 4,
+    )
+    nv = _view(0, inflight=[8] * 4, running=[8] * 4, kv_usage=[0.4] * 4)
+    ev_cold = native_gain_evidence(
+        cfg,
+        dec_cold,
+        nv,
+        prompt,
+        prefill_work_ms=[0.0] * 4,
+        decode_counts=[8] * 4,
+        output_tokens=512,
+        decode_context_tokens=[8 * 32768] * 4,
+        decode_remaining_tokens=[3840, 2800, 2400, 480],
+        total_remaining_output_tokens=[3840, 2800, 2400, 480],
+        remaining_output_complete=[True] * 4,
+        auto_adapt=auto_snap,
+    )
+    assert ev_cold["gate"] is None and ev_cold["candidate_rank"] == 3
+    assert ev_cold["throughput"]["cluster_tpot_ms"] == 55.0
+    assert ev_cold["throughput"]["makespan_ms"][0] > ev_cold["throughput"]["makespan_ms"][3] + 1000.0
+
+    # ...yet NEVER throws away a real 20K HBM cache hit (proving marginal scaling avoids 12x blow-up!).
+    hit = 20000
+    dec_hit = dict(
+        rank=0,
+        matches=[hit, 0, 0, 0],
+        tiers=[HBM, NONE, NONE, NONE],
+        effective_belief=[1.0] * 4,
+        queue_ms=[0.0] * 4,
+        scores_ms=[1085.0, 2785.0, 2785.0, 2785.0],
+        tier_quotes=[_quote(cfg, hbm=hit), q_cold, q_cold, q_cold],
+    )
+    nv_native_fast = _view(3, inflight=[8] * 4, running=[8] * 4, kv_usage=[0.4] * 4)
+    ev_hit = native_gain_evidence(
+        cfg,
+        dec_hit,
+        nv_native_fast,
+        prompt,
+        prefill_work_ms=[0.0] * 4,
+        decode_counts=[8] * 4,
+        output_tokens=512,
+        decode_context_tokens=[8 * 32768] * 4,
+        decode_remaining_tokens=[3840, 2800, 2400, 480],
+        total_remaining_output_tokens=[3840, 2800, 2400, 480],
+        remaining_output_complete=[True] * 4,
+        auto_adapt=auto_snap,
+    )
+    assert ev_hit["gate"] is None and ev_hit["candidate_rank"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 4. Loop 3: Preemption-driven AIMD capacity headroom
+# ---------------------------------------------------------------------------
+
+
+def test_loop3_preemption_aimd_tightens_and_relaxes_to_physical_chunk_floor():
+    cfg_9b = _auto_cfg(pool_blocks=2040, block_size=384)
+    cfg_27b = _auto_cfg(pool_blocks=700, block_size=384)
+    floor_9b = compute_headroom_floor(cfg_9b)
+    floor_27b = compute_headroom_floor(cfg_27b)
+    # 1 chunk of 4096 tokens = 11 blocks -> ~0.5% clamped to 1% on 9B, ~1.57% on 27B.
+    assert floor_9b == pytest.approx(0.01)
+    assert 0.015 < floor_27b < 0.02
+
+    ctrl = AutoAdaptController(cfg_27b)
+    assert ctrl.capacity_headroom == pytest.approx(floor_27b)
+
+    # Real preemption tightens headroom immediately.
+    ctrl.observe_preemption(1)
+    raised = ctrl.capacity_headroom
+    assert raised >= floor_27b + 0.03
+    assert ctrl.preemption_adjustments == 1
+
+    # Repeated preemptions cap cleanly at AIMD_MAX_HEADROOM (0.25).
+    for _ in range(10):
+        ctrl.observe_preemption(1)
+    assert ctrl.capacity_headroom == pytest.approx(AIMD_MAX_HEADROOM)
+
+    # Sustained preemption-free completions slowly relax headroom back down.
+    for _ in range(AIMD_CLEAN_WINDOW):
+        ctrl.observe_completion(preempted=False)
+    assert ctrl.capacity_headroom < AIMD_MAX_HEADROOM
+
+
+# ---------------------------------------------------------------------------
+# 5. Loop 4: Online prefix-branching entropy depth with hysteresis
+# ---------------------------------------------------------------------------
+
+
+def test_loop4_adaptive_prefix_depth_handles_diverse_workloads():
+    ns = "test:entropy"
+    block = 384
+
+    # Workload A: No global system prompt, 4 recurring document families -> picks shallowest ladder depth (1536).
+    det_a = AdaptivePrefixDepth(workers=4, window_size=32, min_samples=8)
+    for i in range(16):
+        fam = i % 4
+        toks = [fam * 100000 + j for j in range(10000)] + [9000000 + i * 100 + k for k in range(500)]
+        det_a.observe(extract_ladder_digests(toks, ns, block))
+    assert det_a.active_depth == 4 * block
+
+    # Workload B: 4,096-token global system prompt shared by 100% of requests, followed by 4 doc families!
+    # Ladder is 1536, 2304, 3072, 4608, 6144... -> MUST skip <=3072 (top_share=1.0) and pick 4608!
+    det_b = AdaptivePrefixDepth(workers=4, window_size=32, min_samples=8)
+    global_sys = [7770000 + j for j in range(4096)]
+    for i in range(16):
+        fam = i % 4
+        doc = [fam * 100000 + j for j in range(8000)]
+        suffix = [8000000 + i * 100 + k for k in range(500)]
+        det_b.observe(extract_ladder_digests(global_sys + doc + suffix, ns, block))
+    assert det_b.active_depth == 4608
+
+    # Workload C: 100% unique random prompts (zero prefix reuse) -> auto-disables (None)!
+    det_c = AdaptivePrefixDepth(workers=4, window_size=32, min_samples=8)
+    for i in range(16):
+        toks = [i * 200000 + j for j in range(10000)]
+        det_c.observe(extract_ladder_digests(toks, ns, block))
+    assert det_c.active_depth is None
+
+    # Workload D: 4,096-token global system prompt + 100% unique user questions -> auto-disables (None)!
+    det_d = AdaptivePrefixDepth(workers=4, window_size=32, min_samples=8)
+    for i in range(16):
+        user = [5000000 + i * 50000 + j for j in range(6000)]
+        det_d.observe(extract_ladder_digests(global_sys + user, ns, block))
+    assert det_d.active_depth is None
+
+    # Workload E: Hysteresis prevents mid-flight churn when top_share rises modestly to 0.65 (in [0.60, 0.75]).
+    det_e = AdaptivePrefixDepth(workers=4, window_size=20, min_samples=8)
+    for i in range(12):
+        fam = i % 4
+        toks = [fam * 100000 + j for j in range(6000)]
+        det_e.observe(extract_ladder_digests(toks, ns, block))
+    locked = det_e.active_depth
+    assert locked == 4 * block
+    # Push 8 more requests of family 0 -> total window=20, family 0 share = (3+8)/20 = 0.55..0.65 (< 0.75 exit).
+    for i in range(10):
+        toks = [0 * 100000 + j for j in range(6000)]
+        det_e.observe(extract_ladder_digests(toks, ns, block))
+    assert det_e.active_depth == locked
+
+    # Ladder depths are identical for 24K and 36K prompts at all shared depths.
+    assert canonical_ladder_depths(24000, block)[:6] == canonical_ladder_depths(36000, block)[:6]
+
+
+# ---------------------------------------------------------------------------
+# 6. End-to-End Runtime + Audit + Single --auto-adapt CLI flag
+# ---------------------------------------------------------------------------
+
+
+async def test_end_to_end_auto_adapt_runtime_and_audit(tmp_path, monkeypatch):
+    cfg = _auto_cfg(workers=4, pool_blocks=2040, block_size=384, ssd=True)
+    client, state = await _bootstrap_4dp_runtime(tmp_path, cfg, coalesce=True)
+    assert state.auto_adapt is not None
+
+    # Control monotonic clock so decode steps measure clean 50ms/token cluster TPOT deterministically.
+    clock_ns = [10_000_000_000]
+    monkeypatch.setattr(inprocess.time, "monotonic_ns", lambda: clock_ns[0])
+
+    # Feed 12 warm-up requests with a 4,096-token global system prompt + 4 recurring families.
+    # Loop 4 must skip <=3072 and automatically activate home_depth=4608!
+    global_sys = [6000000 + j for j in range(4096)]
+    families = [global_sys + [fam * 100000 + j for j in range(2000)] for fam in range(4)]
+
+    for i in range(12):
+        fam_toks = families[i % 4] + [9000000 + i]
+        r = request(f"warm-{i}", prompt_token_ids=fam_toks)
+        r.sampling_params = SimpleNamespace(max_tokens=512, extra_args=None)
+        chosen = client.get_core_engine_for_request(r)
+        rank = client.core_engines.index(chosen)
+        await client.process_engine_outputs(client, batch(f"warm-{i}", rank, tokens=(1,), cached=0, done=True))
+
+    assert state.auto_adapt.prefix_depth.active_depth == 4608
+
+    # Now pick a family whose 4608-depth home_rank != 0 and verify soft prefix home applies at depth 4608!
+    target_fam = None
+    for fam_toks in families:
+        dig = dict(extract_ladder_digests(fam_toks + [1], cfg.namespace, 384))[4608]
+        h = state.prefix_homer.home_rank(dig)
+        if h != 0:
+            target_fam = fam_toks
+            expected_home = h
+            break
+    assert target_fam is not None
+
+    # Expire completed coalescing grace entries (simulating a request arriving >2s later)
+    # so Soft Prefix Home handles post-grace consolidation cleanly at adaptive depth 4608!
+    state.inflight_coalescer.expire(inprocess.time.monotonic() + 60.0)
+    client.eng_start_index = 0
+    r_home = request("homed-req", prompt_token_ids=target_fam + [999999])
+    r_home.sampling_params = SimpleNamespace(max_tokens=512, extra_args=None)
+    chosen_h = client.get_core_engine_for_request(r_home)
+    assert client.core_engines.index(chosen_h) == expected_home
+    row_h = dispatch_rows(state)[-1]
+    assert row_h["soft_prefix_home_applied"] is True
+    assert row_h["soft_prefix_home"]["anchor_depth"] == 4608
+    assert row_h["load_snapshot"]["auto_adapt"]["home_depth"] == 4608
+    await client.process_engine_outputs(client, batch("homed-req", expected_home, tokens=(1,), cached=0, done=True))
+
+    # Exercise Loop 2 (clean decode TPOT) + Loop 3 (preemption AIMD) + Loop 1 (GPU fill).
+    for s in state.discovery.ranks:
+        s.gpu_resident_blocks = 1960  # ~96% HBM fill
+    headroom_before = state.auto_adapt.capacity_headroom
+    state.engine_progress(
+        0,
+        dict(
+            available=True,
+            engine_epoch="epoch-0",
+            revision=1,
+            received_monotonic=1.0,
+            observed_monotonic=1.0,
+            requests=[],
+            preempted_request_ids=["ghost-preempted"],
+        ),
+    )
+    assert state.auto_adapt.capacity_headroom > headroom_before
+
+    # Place 1 decoding request per rank; advance 4 clean decode steps on Rank 0 to warm up cluster_tpot_ms.
+    for r in range(4):
+        req = request(f"dec-{r}", prompt_token_ids=[300000 + r * 20000 + j for j in range(4096)], data_parallel_rank=r)
+        req.sampling_params = SimpleNamespace(max_tokens=512, extra_args=None)
+        client.get_core_engine_for_request(req)
+        await client.process_engine_outputs(
+            client, batch(f"dec-{r}", r, tokens=tuple(range(450 if r == 2 else 10)), cached=0, done=False)
+        )
+        client.lb_engines[r] = [0, 1, 0.35]
+
+    for _ in range(4):
+        clock_ns[0] += 150_000_000  # 150ms / 3 tokens = 50ms/tok
+        await client.process_engine_outputs(client, batch("dec-0", 0, tokens=(1, 2, 3), cached=0, done=False))
+    assert state.auto_adapt.cluster_tpot_ewma_ms == pytest.approx(50.0, rel=1e-2)
+
+    # Dispatch a cold request with native=0 -> Loop 2 physically-scaled makespan steers to nearly-done Rank 2!
+    client.eng_start_index = 0
+    r_mk = request("mk-req", prompt_token_ids=[444000 + j for j in range(4096)])
+    r_mk.sampling_params = SimpleNamespace(max_tokens=512, extra_args=None)
+    chosen_mk = client.get_core_engine_for_request(r_mk)
+    assert client.core_engines.index(chosen_mk) == 2
+    row_mk = dispatch_rows(state)[-1]
+    assert row_mk["admission"]["throughput"]["cluster_tpot_ms"] == pytest.approx(50.0, rel=1e-2)
+    assert row_mk["load_snapshot"]["auto_adapt"]["hbm_stickiness_ratios"][0] > 0.13
+
+    # Drain all requests and verify full deterministic offline audit!
+    await client.process_engine_outputs(client, batch("mk-req", 2, tokens=(1,), cached=0, done=True))
+    for r in range(4):
+        await client.process_engine_outputs(client, batch(f"dec-{r}", r, tokens=(1,), cached=0, done=True))
+    assert not state.pending and not state.policy.reservations
+
+    status = state.snapshot()
+    assert status["active_options"]["auto_adapt"]["enabled"] is True
+    assert status["affinity_admission"]["auto_adapt"] is True
+    report = audit(cfg, list(state.rows), status)
+    assert report["passed"], report
+
+    # Tampering auto_adapt snapshot in the journal MUST be caught by audit!
+    tampered = copy.deepcopy(list(state.rows))
+    for row in tampered:
+        if row.get("type") == "dispatch" and row.get("request_id") == "mk-req":
+            row["load_snapshot"]["auto_adapt"]["cluster_tpot_ms"] = 5.0
+    assert not audit(cfg, tampered, status)["passed"]
+
+    tampered_depth = copy.deepcopy(list(state.rows))
+    for row in tampered_depth:
+        if row.get("type") == "dispatch" and row.get("request_id") == "homed-req":
+            row["load_snapshot"]["auto_adapt"]["home_depth"] = 1536
+    assert not audit(cfg, tampered_depth, status)["passed"]
+
+
+def test_configure_from_log_single_auto_adapt_flag(tmp_path):
+    base = Config(
+        workers=4,
+        served_model="qwen3.8",
+        namespace="test:auto-adapt-cli",
+        beta_ms_per_token=[0.088, 0.084, 0.082, 0.083],
+        network_ms=[0.0] * 4,
+    )
+    base_path = tmp_path / "base.json"
+    base_path.write_text(json.dumps(base.to_dict()), encoding="utf-8")
+    log_path = tmp_path / "layout.log"
+    lines = [
+        "KVCOMPASS_LAYOUT " + json.dumps(_hybrid_layout(r, f"e{r}", workers=4, pool_blocks=2040, ssd=True))
+        for r in range(4)
+    ]
+    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out_auto = tmp_path / "auto.json"
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "configure_from_log.py"
+
+    # ONE single --auto-adapt flag wires everything cleanly without manual knobs.
+    cmd = [
+        sys.executable,
+        str(script_path),
+        "--config",
+        str(base_path),
+        "--log",
+        str(log_path),
+        "--output",
+        str(out_auto),
+        "--gamma",
+        "0.000855",
+        "--gamma-ssd",
+        "0.011463",
+        "--ssd-fixed-overhead-ms",
+        "7.6",
+        "--pool-beta",
+        "--auto-adapt",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    cfg_auto = Config.load(out_auto)
+    assert cfg_auto.affinity_auto_adapt is True
+    assert cfg_auto.affinity_throughput_mode == "pd_balanced"
+    assert cfg_auto.affinity_hbm_capacity_guard is True
+    assert cfg_auto.affinity_soft_prefix_home is True
+    assert cfg_auto.affinity_conditional_reload is True
+    assert cfg_auto.affinity_hbm_stickiness_ratio == 0.0
+
+    # Validation rejects affinity_auto_adapt without its required shared-offload guards.
+    with pytest.raises(ValueError, match="affinity_auto_adapt"):
+        replace(cfg_auto, affinity_hbm_capacity_guard=False).validate()
+    with pytest.raises(ValueError, match="affinity_auto_adapt"):
+        replace(cfg_auto, affinity_soft_prefix_home=False).validate()
+    with pytest.raises(ValueError, match="affinity_auto_adapt"):
+        replace(cfg_auto, affinity_throughput_mode="off").validate()
+
+    # Re-running with --admission native_ttft cleanly resets affinity_auto_adapt.
+    out_reset = tmp_path / "q0.json"
+    proc2 = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--config",
+            str(out_auto),
+            "--log",
+            str(log_path),
+            "--output",
+            str(out_reset),
+            "--admission",
+            "native_ttft",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc2.returncode == 0, proc2.stderr
+    assert Config.load(out_reset).affinity_auto_adapt is False

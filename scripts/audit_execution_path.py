@@ -75,6 +75,7 @@ def assess(cfg, rows, status, require_passthrough=False):
         decode_remaining = load.get("decode_remaining_tokens")
         total_remaining = load.get("total_remaining_output_tokens")
         remaining_complete = load.get("remaining_output_complete")
+        auto_adapt_snap = load.get("auto_adapt")
         output_tokens = row.get("requested_output_tokens")
         logged = row.get("admission") or {}
         evidence_kwargs = dict(
@@ -88,6 +89,7 @@ def assess(cfg, rows, status, require_passthrough=False):
             decode_remaining_tokens=decode_remaining,
             total_remaining_output_tokens=total_remaining,
             remaining_output_complete=remaining_complete,
+            auto_adapt=auto_adapt_snap,
         )
         if cfg.affinity_throughput_mode != "off" and (logged.get("rank_gates") or logged.get("throughput")):
             try:
@@ -106,11 +108,13 @@ def assess(cfg, rows, status, require_passthrough=False):
                     decode,
                     evidence,
                     prefill_work_ms=work,
+                    output_tokens=output_tokens,
                     decode_context_tokens=decode_context,
                     decode_remaining_tokens=decode_remaining,
                     total_remaining_output_tokens=total_remaining,
                     remaining_output_complete=remaining_complete,
                     capacity_plan=evidence.get("hbm_capacity"),
+                    auto_adapt=auto_adapt_snap,
                 )
                 if (
                     projection != logged.get("throughput")
@@ -248,8 +252,20 @@ def assess(cfg, rows, status, require_passthrough=False):
                     throughput=throughput,
                     capacity_plan=capacity_plan,
                     external_tokens=ext_tok,
+                    stickiness_ratio_override=(
+                        auto_adapt_snap["hbm_stickiness_ratios"][row["dispatch_rank"]]
+                        if isinstance(auto_adapt_snap, dict)
+                        and isinstance(auto_adapt_snap.get("hbm_stickiness_ratios"), (list, tuple))
+                        and len(auto_adapt_snap["hbm_stickiness_ratios"]) == cfg.workers
+                        else None
+                    ),
                 )
                 valid = home_gate is None and (evidence is None or evidence["gate"] is not None)
+                if cfg.affinity_auto_adapt:
+                    valid &= (
+                        isinstance(auto_adapt_snap, dict)
+                        and auto_adapt_snap.get("home_depth") == home.get("anchor_depth")
+                    )
             except (ValueError, TypeError, KeyError, IndexError):
                 valid = False
             homed.append(

@@ -107,6 +107,8 @@ class Config:
     # Opt-in soft consistent-hash prefix homing for cold / equal-shared-cache requests.
     affinity_soft_prefix_home: bool = False
     affinity_soft_prefix_home_max_skew: int = 1
+    # Opt-in zero-knob online closed-loop controller (replaces static stickiness/headroom/anchor knobs).
+    affinity_auto_adapt: bool = False
     lambda_max: float = 8.0
     tau_ms: float = 100.0
     belief_alpha: float = 0.2
@@ -176,6 +178,7 @@ class Config:
             "affinity_conditional_reload",
             "affinity_hbm_capacity_guard",
             "affinity_soft_prefix_home",
+            "affinity_auto_adapt",
         ):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be boolean")
@@ -288,6 +291,19 @@ class Config:
             and self.hbm_load_mode != "active"
         ):
             raise ValueError("affinity_soft_prefix_home requires legacy KVCompass with >=2 workers")
+        if self.affinity_auto_adapt and not (
+            self.shared_offload
+            and self.pairwise_balance
+            and self.affinity_enabled
+            and len(set(self.beta_ms_per_token)) == 1
+            and self.affinity_throughput_mode in ("pd_observe", "pd_balanced")
+            and self.affinity_hbm_capacity_guard
+            and self.affinity_soft_prefix_home
+        ):
+            raise ValueError(
+                "affinity_auto_adapt requires shared offload Q with pooled beta, "
+                "pd_observe/pd_balanced throughput mode, hbm_capacity_guard and soft_prefix_home"
+            )
         if self.affinity_conditional_reload and not (
             self.shared_offload
             and self.affinity_enabled
@@ -443,6 +459,7 @@ class Config:
             affinity_hbm_capacity_headroom=0.05,
             affinity_soft_prefix_home=False,
             affinity_soft_prefix_home_max_skew=1,
+            affinity_auto_adapt=False,
             affinity_kv_pressure_threshold=0.5,
             affinity_min_net_saving_ms=None,
             engine_state_enabled=True,

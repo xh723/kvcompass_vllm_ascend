@@ -48,7 +48,9 @@ def native_lb_view(client):
     return dict(rank=rank, scores=scores, waiting=waiting, running=running, kv_usage=usage, inflight=inflight)
 
 
-def affinity_admission(policy, decision, native_view=None, prompt_tokens=None, *, output_tokens=None):
+def affinity_admission(
+    policy, decision, native_view=None, prompt_tokens=None, *, output_tokens=None, auto_adapt=None
+):
     """Require relative cache gain; optionally bound the override's request occupancy."""
     cfg = policy.cfg
     if not cfg.affinity_admission_enabled:
@@ -96,6 +98,7 @@ def affinity_admission(policy, decision, native_view=None, prompt_tokens=None, *
                     decode_remaining_tokens=policy.phase_load.get("decode_remaining_tokens"),
                     total_remaining_output_tokens=policy.phase_load.get("total_remaining_output_tokens"),
                     remaining_output_complete=policy.phase_load.get("remaining_output_complete"),
+                    auto_adapt=auto_adapt,
                 )
             except (ValueError, TypeError, KeyError):
                 return "native_gain_unavailable", detail

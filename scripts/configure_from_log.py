@@ -253,15 +253,22 @@ if __name__ == "__main__":
         help="maximum inflight skew above native permitted for soft prefix homing (default 1)",
     )
     parser.add_argument(
+        "--auto-adapt",
+        action="store_true",
+        help="enable zero-knob online closed-loop adaptation (sets native_ttft + Q + conditional_reload + pd_balanced + capacity_guard + soft_prefix_home)",
+    )
+    parser.add_argument(
         "--observe-engine-progress",
         action="store_true",
         help="collect progress after the selection budget without changing Q routing",
     )
     args = parser.parse_args()
-    if args.balance_equal_cache and args.admission != "native_ttft":
-        parser.error("--balance-equal-cache requires --admission native_ttft")
+    if args.balance_equal_cache and args.admission != "native_ttft" and not args.auto_adapt:
+        parser.error("--balance-equal-cache requires --admission native_ttft or --auto-adapt")
+    if args.auto_adapt and args.admission not in (None, "native_ttft"):
+        parser.error("--auto-adapt requires native_ttft admission")
     config = Config.load(args.config)
-    if args.admission is not None:
+    if args.admission is not None or args.auto_adapt:
         # An explicit ablation must not silently inherit the previous arm's switches.
         config.affinity_legacy_equal_cache = False
         config.affinity_conditional_reload = False
@@ -271,6 +278,7 @@ if __name__ == "__main__":
         config.affinity_hbm_capacity_headroom = 0.05
         config.affinity_soft_prefix_home = False
         config.affinity_soft_prefix_home_max_skew = 1
+        config.affinity_auto_adapt = False
         if config.affinity_ttft_priority and config.hbm_load_mode == "observe":
             config.hbm_load_mode, config.hbm_load_model = "off", None
     overrides = (args.workers, args.served_model, args.namespace)
@@ -304,7 +312,14 @@ if __name__ == "__main__":
         config.ssd_scope = args.ssd_scope
     if args.pool_beta:
         config = pool_beta(config)
-    if args.admission is not None:
+    if args.auto_adapt:
+        config = apply_admission(config, "native_ttft", balance_equal_cache=True)
+        config.affinity_conditional_reload = True
+        config.affinity_throughput_mode = args.throughput_mode or "pd_balanced"
+        config.affinity_hbm_capacity_guard = True
+        config.affinity_soft_prefix_home = True
+        config.affinity_auto_adapt = True
+    elif args.admission is not None:
         config = apply_admission(config, args.admission, balance_equal_cache=args.balance_equal_cache)
     if args.kv_pressure_threshold is not None:
         if not config.affinity_native_pressure_guard:

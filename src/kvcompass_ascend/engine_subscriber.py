@@ -83,7 +83,10 @@ def add_descriptor(discovery, rank, record):
     key = (group, name)
     if key in state.nodes or len(state.nodes) >= discovery.cfg.max_nodes_per_rank:
         raise ValueError("snapshot descriptors duplicate or exceed API capacity")
-    state.nodes[key] = Node(parent, tuple(tokens), set(media))
+    media_set = set(media)
+    state.nodes[key] = Node(parent, tuple(tokens), media_set)
+    if "GPU" in media_set:
+        state.gpu_resident_blocks += 1
     if parent is not None:
         state.children[parent].add(key)
     discovery._propagate(rank, [key])

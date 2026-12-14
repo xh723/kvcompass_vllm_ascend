@@ -94,6 +94,7 @@ def test_original_configuration_canonical_fingerprint_is_preserved(cfg):
         "affinity_hbm_capacity_headroom",
         "affinity_soft_prefix_home",
         "affinity_soft_prefix_home_max_skew",
+        "affinity_auto_adapt",
     ):
         original.pop(key)
     assert cfg.to_dict() == original

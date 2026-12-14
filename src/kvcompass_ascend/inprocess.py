@@ -22,6 +22,7 @@ from .active import (
     native_lb_view,
     validate_options,
 )
+from .auto_adapt import AutoAdaptController, extract_ladder_digests
 from .events import Discovery, EventSubscriber, coalesce_local_target
 from .index import DRAM, HBM, NONE, SSD, make_index
 from .inflight_coalesce import (
@@ -180,6 +181,10 @@ class InProcessRuntime:
             )
         else:
             self.prefix_homer = None
+        self.auto_adapt = (
+            AutoAdaptController(cfg) if cfg.affinity_auto_adapt and mode == "active" and not passthrough else None
+        )
+        self._last_engine_preemption_at = 0.0
         self.budget_ms, self.max_prompt_tokens, self.max_query_cuts = (
             budget_ms,
             max_prompt_tokens,
@@ -267,13 +272,18 @@ class InProcessRuntime:
     def engine_progress(self, rank, snapshot):
         self.policy.update_engine_progress(rank, snapshot)
         epoch = snapshot["engine_epoch"]
+        new_preemptions = 0
         for rid in snapshot.get("preempted_request_ids", []):
             key = (epoch, rid)
             if key not in self.preemptions_seen:
                 self.preemptions_seen[key] = None
+                new_preemptions += 1
                 self.emit("engine_preemption", request_id=rid, engine_index=rank, engine_epoch=epoch)
                 if len(self.preemptions_seen) > 8192:
                     self.preemptions_seen.pop(next(iter(self.preemptions_seen)))
+        if new_preemptions and self.auto_adapt is not None:
+            self._last_engine_preemption_at = time.monotonic()
+            self.auto_adapt.observe_preemption(new_preemptions)
 
     async def _metrics(self):
         # Periodic telemetry only. Dispatch does no HTTP, rendering or tokenization.
@@ -297,6 +307,10 @@ class InProcessRuntime:
             return
         latest = list(tracker.states["preemptions"]["latest"])
         if latest != self.preemption_counts:
+            if self.preemption_counts is not None and self.auto_adapt is not None:
+                delta = sum(max(0, int(after - before)) for before, after in zip(self.preemption_counts, latest))
+                if delta > 0 and time.monotonic() - self._last_engine_preemption_at > 1.0:
+                    self.auto_adapt.observe_preemption(delta)
             self.emit(
                 "preemption_sample",
                 previous=self.preemption_counts,
@@ -368,24 +382,36 @@ class InProcessRuntime:
             )
             self.timings.record("inflight_coalesce_hash", (time.perf_counter_ns() - coalesce_started) / 1000)
         prefix_home_key = None
+        ladder_digests = None
         if text_eligible and self.prefix_homer is not None:
             home_started = time.perf_counter_ns()
-            prefix_home_key = prefix_home_anchor(
-                request.prompt_token_ids,
-                self.cfg.namespace,
-                self.prefix_homer.block_size,
-                min_blocks=self.prefix_homer.min_blocks,
-                anchor_blocks=self.prefix_homer.anchor_blocks,
-                checkpoints=(
+            reusable_cps = (
+                coalesce_checkpoints
+                if (
                     coalesce_checkpoints
-                    if (
-                        coalesce_checkpoints
-                        and self.inflight_coalescer is not None
-                        and self.inflight_coalescer.block_size == self.prefix_homer.block_size
-                    )
-                    else None
-                ),
+                    and self.inflight_coalescer is not None
+                    and self.inflight_coalescer.block_size == self.prefix_homer.block_size
+                )
+                else None
             )
+            if self.auto_adapt is not None:
+                ladder_digests = extract_ladder_digests(
+                    request.prompt_token_ids,
+                    self.cfg.namespace,
+                    self.prefix_homer.block_size,
+                    min_blocks=self.prefix_homer.min_blocks,
+                    checkpoints=reusable_cps,
+                )
+                self.auto_adapt.observe_prefix_ladder(ladder_digests)
+            else:
+                prefix_home_key = prefix_home_anchor(
+                    request.prompt_token_ids,
+                    self.cfg.namespace,
+                    self.prefix_homer.block_size,
+                    min_blocks=self.prefix_homer.min_blocks,
+                    anchor_blocks=self.prefix_homer.anchor_blocks,
+                    checkpoints=reusable_cps,
+                )
             self.timings.record("soft_prefix_home_hash", (time.perf_counter_ns() - home_started) / 1000)
         if self.mode == "active":
             self.policy.native_inflight = [max(0, client.engine_inflight[e]) for e in client.core_engines]
@@ -411,6 +437,7 @@ class InProcessRuntime:
         coalesce_override = None
         prefix_home = None
         home_override = None
+        auto_adapt_snap = None
         gate = active_guard(self, client, request, bypass) if self.mode == "active" else bypass
         if gate is None:
             if self.mode == "active":
@@ -419,7 +446,18 @@ class InProcessRuntime:
                 except (ValueError, TypeError, AttributeError):
                     # Native-relative guards fall back without this context; never run a selector twice.
                     pass
+                if self.auto_adapt is not None:
+                    auto_adapt_snap = self.auto_adapt.snapshot_for_dispatch(
+                        self.discovery, self.policy, native_view
+                    )
+                    home_depth = auto_adapt_snap["home_depth"]
+                    if home_depth is not None and ladder_digests:
+                        prefix_home_key = next(
+                            ((d, dig) for d, dig in ladder_digests if d == home_depth), None
+                        )
             decision = self.policy.decide(request.prompt_token_ids)
+            if self.auto_adapt is not None:
+                self.auto_adapt.observe_quote_media(decision)
             if self.mode == "active":
                 if decision.reason != self.cfg.policy:
                     gate = decision.reason
@@ -432,6 +470,7 @@ class InProcessRuntime:
                         native_view,
                         len(request.prompt_token_ids),
                         output_tokens=self.policy.current_output_tokens,
+                        auto_adapt=auto_adapt_snap,
                     )
                     if admission is not None:
                         # Preserve the original guard result even when a later stage supersedes it.
@@ -553,7 +592,6 @@ class InProcessRuntime:
                                     gate = "coalesce_already_colocated"
                         if (
                             self.prefix_homer is not None
-                            and prefix_home_key is not None
                             and coalesce_override is None
                             and not (coalesce and coalesce.get("reason") == "already_colocated")
                             and no_rank_cache_diff
@@ -565,31 +603,48 @@ class InProcessRuntime:
                                 "native_already_best",
                             )
                         ):
-                            native_rank = native_view.get("rank") if isinstance(native_view, dict) else None
-                            ext_tok = 0.0
-                            if type(native_rank) is int and 0 <= native_rank < self.cfg.workers:
-                                if decision.tier_quotes:
-                                    q_nat = decision.tier_quotes[native_rank]
-                                    ext_tok = float(q_nat.expected_dram) + float(q_nat.expected_ssd)
-                                elif decision.tiers[native_rank] in (DRAM, SSD):
-                                    ext_tok = float(
-                                        decision.matches[native_rank] * decision.effective_belief[native_rank]
-                                    )
-                            prefix_home = self.prefix_homer.recommend(
-                                prefix_home_key,
-                                native_view,
-                                cfg=self.cfg,
-                                unhealthy_ranks=unhealthy,
-                                allowed_peers=allowed_peers,
-                                prefill_work_ms=self.policy.phase_load.get("prefill_work_ms"),
-                                estimates=estimates_for_check,
-                                throughput=throughput,
-                                capacity_plan=capacity_plan,
-                                external_tokens=ext_tok,
-                            )
-                            if prefix_home["reason"] == "eligible":
-                                home_override = prefix_home["candidate_rank"]
-                                gate = None
+                            if self.auto_adapt is not None and (
+                                auto_adapt_snap is None or auto_adapt_snap["home_depth"] is None
+                            ):
+                                prefix_home = {
+                                    "reason": "auto_depth_inactive",
+                                    "candidate_rank": None,
+                                    "anchor_depth": 0,
+                                }
+                            elif prefix_home_key is not None:
+                                native_rank = (
+                                    native_view.get("rank") if isinstance(native_view, dict) else None
+                                )
+                                ext_tok = 0.0
+                                if type(native_rank) is int and 0 <= native_rank < self.cfg.workers:
+                                    if decision.tier_quotes:
+                                        q_nat = decision.tier_quotes[native_rank]
+                                        ext_tok = float(q_nat.expected_dram) + float(q_nat.expected_ssd)
+                                    elif decision.tiers[native_rank] in (DRAM, SSD):
+                                        ext_tok = float(
+                                            decision.matches[native_rank]
+                                            * decision.effective_belief[native_rank]
+                                        )
+                                prefix_home = self.prefix_homer.recommend(
+                                    prefix_home_key,
+                                    native_view,
+                                    cfg=self.cfg,
+                                    unhealthy_ranks=unhealthy,
+                                    allowed_peers=allowed_peers,
+                                    prefill_work_ms=self.policy.phase_load.get("prefill_work_ms"),
+                                    estimates=estimates_for_check,
+                                    throughput=throughput,
+                                    capacity_plan=capacity_plan,
+                                    external_tokens=ext_tok,
+                                    stickiness_ratios=(
+                                        auto_adapt_snap["hbm_stickiness_ratios"]
+                                        if auto_adapt_snap is not None
+                                        else None
+                                    ),
+                                )
+                                if prefix_home["reason"] == "eligible":
+                                    home_override = prefix_home["candidate_rank"]
+                                    gate = None
         elapsed = measured_us(start)
         override = None
         if self.mode == "active" and gate is None:
@@ -625,11 +680,13 @@ class InProcessRuntime:
                     self.policy.phase_load.get("decode_counts"),
                     admission,
                     prefill_work_ms=self.policy.phase_load.get("prefill_work_ms"),
+                    output_tokens=self.policy.current_output_tokens,
                     decode_context_tokens=self.policy.phase_load.get("decode_context_tokens"),
                     decode_remaining_tokens=self.policy.phase_load.get("decode_remaining_tokens"),
                     total_remaining_output_tokens=self.policy.phase_load.get("total_remaining_output_tokens"),
                     remaining_output_complete=self.policy.phase_load.get("remaining_output_complete"),
                     capacity_plan=(admission or {}).get("hbm_capacity"),
+                    auto_adapt=auto_adapt_snap,
                 )
             except Exception as exc:
                 admission["throughput"] = dict(available=False, reason=type(exc).__name__)
@@ -693,6 +750,7 @@ class InProcessRuntime:
                 "metrics_fresh": self.policy.metrics_fresh(),
                 "load_model": self.cfg.load_model,
                 "native_lb": native_view,
+                **({"auto_adapt": auto_adapt_snap} if auto_adapt_snap is not None else {}),
             },
         }
 
@@ -842,6 +900,19 @@ class InProcessRuntime:
             self._native_counts(client)
         rank = outputs.engine_index
         finished = set(outputs.finished_requests or ())
+        decode_token_counts = None
+        prefill_active = False
+        if self.auto_adapt is not None:
+            decode_token_counts = [
+                len(o.new_token_ids)
+                for o in outputs.outputs
+                if o.request_id in self.pending
+                and self.pending[o.request_id]["first_token_seen"]
+                and o.new_token_ids
+            ]
+            prefill_active = any(
+                e["rank"] == rank and e["phase"] == "prefill" for e in self.phases.entries.values()
+            )
         for output in outputs.outputs:
             record = self.pending.get(output.request_id)
             if record is None:
@@ -957,6 +1028,8 @@ class InProcessRuntime:
                     if result == "shortfall":
                         self.counters["inflight_coalesced_local_" + ("partial" if local else "zero")] += 1
                 self.policy.finish(rid, actual_decision, actual_cached, actual_local=local)
+            if self.auto_adapt is not None and not record["abort_requested"] and not record["engine_error"]:
+                self.auto_adapt.observe_completion(preempted=False)
             self.emit(
                 "finish",
                 request_id=rid,
@@ -971,6 +1044,17 @@ class InProcessRuntime:
                 abort_requested=record["abort_requested"],
                 engine_error=record["engine_error"],
                 generated_tokens=record["generated_tokens"],
+            )
+        if self.auto_adapt is not None:
+            remaining_decodes = sum(
+                1 for e in self.phases.entries.values() if e["rank"] == rank and e["phase"] == "decode"
+            )
+            self.auto_adapt.observe_engine_step(
+                rank,
+                time.monotonic_ns(),
+                decode_token_counts=decode_token_counts or [],
+                prefill_active=prefill_active,
+                remaining_decodes=remaining_decodes,
             )
 
     def _verify_rank(self, record, rank):
@@ -1070,6 +1154,11 @@ class InProcessRuntime:
                 "soft_prefix_home": (
                     self.prefix_homer.snapshot() if self.prefix_homer is not None else {"enabled": False}
                 ),
+                "auto_adapt": (
+                    self.auto_adapt.status_snapshot(self.discovery, self.policy)
+                    if self.auto_adapt is not None
+                    else {"enabled": False}
+                ),
                 "budget_ms": self.budget_ms,
                 "max_prompt_tokens": self.max_prompt_tokens,
                 "max_query_cuts": self.max_query_cuts,
@@ -1118,6 +1207,11 @@ class InProcessRuntime:
                 **(
                     {"balance_equal_cache": self.cfg.affinity_balance_equal_cache}
                     if self.cfg.affinity_ttft_priority
+                    else {}
+                ),
+                **(
+                    {"auto_adapt": True}
+                    if self.cfg.affinity_auto_adapt
                     else {}
                 ),
                 "enabled": self.cfg.affinity_admission_enabled,

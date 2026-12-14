@@ -41,6 +41,7 @@ def test_existing_controls_keep_their_default_semantics_and_canonical_fingerprin
     original.pop("affinity_hbm_capacity_headroom")
     original.pop("affinity_soft_prefix_home")
     original.pop("affinity_soft_prefix_home_max_skew")
+    original.pop("affinity_auto_adapt")
     for name in (
         "engine_state_offload",
         "engine_state_host",

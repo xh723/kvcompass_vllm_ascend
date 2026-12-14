@@ -33,6 +33,7 @@ def estimate_hbm_capacity(
     output_tokens: int | None = None,
     prefill_counts: list[int] | tuple[int, ...] | None = None,
     prefill_prompt_tokens: list[int | float] | tuple[int | float, ...] | None = None,
+    headroom_override: float | None = None,
 ) -> dict | None:
     """Estimate per-rank spare HBM pool blocks after admitting this request, or None if unavailable."""
     contract = getattr(cfg, "engine_contract", None)
@@ -124,7 +125,11 @@ def estimate_hbm_capacity(
         growth_blocks.append(growth)
         spare_blocks.append(spare)
 
-    headroom_fraction = float(getattr(cfg, "affinity_hbm_capacity_headroom", 0.05))
+    headroom_fraction = (
+        float(headroom_override)
+        if headroom_override is not None
+        else float(getattr(cfg, "affinity_hbm_capacity_headroom", 0.05))
+    )
     safety_margin = max(1, int(math.ceil(headroom_fraction * usable_blocks))) if headroom_fraction > 0 else 0
     return dict(
         pool_blocks=pool_blocks,

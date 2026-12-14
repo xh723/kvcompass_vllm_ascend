@@ -2,6 +2,7 @@
 
 import math
 
+from .auto_adapt import validate_auto_adapt_snapshot
 from .hbm_capacity import estimate_hbm_capacity, hbm_capacity_veto
 from .index import DRAM, SSD, reload_cost_ms
 from .load_model import service_ms
@@ -142,11 +143,13 @@ def throughput_projection(
     admission,
     *,
     prefill_work_ms=None,
+    output_tokens=None,
     decode_context_tokens=None,
     decode_remaining_tokens=None,
     total_remaining_output_tokens=None,
     remaining_output_complete=None,
     capacity_plan=None,
+    auto_adapt=None,
 ):
     """Ordinary Q overrides and soft PD / makespan balancing.
 
@@ -204,6 +207,9 @@ def throughput_projection(
             vetoed=[r for r in eligible if r not in safe],
         )
 
+    auto_snap = validate_auto_adapt_snapshot(auto_adapt, cfg.workers) if auto_adapt is not None else None
+    cluster_tpot = auto_snap["cluster_tpot_ms"] if auto_snap is not None else None
+
     total_decodes = sum(decode_counts)
     components = [[n / scale for n in decode_counts]]
     if (
@@ -220,8 +226,16 @@ def throughput_projection(
         and len(remaining_output_complete) == cfg.workers
         and all(v is True for v in remaining_output_complete)
     )
+    has_total_rem = (
+        rem_complete_ok
+        and isinstance(total_remaining_output_tokens, (list, tuple))
+        and len(total_remaining_output_tokens) == cfg.workers
+        and all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in total_remaining_output_tokens)
+    )
+    use_tpot_makespan = cluster_tpot is not None and has_total_rem
     if (
-        total_decodes > 0
+        not use_tpot_makespan
+        and total_decodes > 0
         and rem_complete_ok
         and isinstance(decode_remaining_tokens, (list, tuple))
         and len(decode_remaining_tokens) == cfg.workers
@@ -233,15 +247,13 @@ def throughput_projection(
     decode_weight = [
         sum(comp[r] for comp in components) / len(components) for r in range(cfg.workers)
     ]
-    if (
-        rem_complete_ok
-        and isinstance(total_remaining_output_tokens, (list, tuple))
-        and len(total_remaining_output_tokens) == cfg.workers
-        and all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in total_remaining_output_tokens)
-    ):
-        makespan_rem = [float(v) for v in total_remaining_output_tokens]
-    else:
-        makespan_rem = [0.0] * cfg.workers
+    makespan_rem = [float(v) for v in total_remaining_output_tokens] if has_total_rem else [0.0] * cfg.workers
+
+    chunk_tokens = None
+    if auto_snap is not None and isinstance(cfg.engine_contract, dict):
+        limit = (cfg.engine_contract.get("runtime_limits") or {}).get("max_num_batched_tokens")
+        if type(limit) is int and limit > 0:
+            chunk_tokens = float(limit)
 
     penalties = []
     for r in range(cfg.workers):
@@ -249,11 +261,35 @@ def throughput_projection(
         residual_tokens = max(0.0, prompt_tokens - reused)
         residual_ms = cfg.beta_ms_per_token[r] * residual_tokens
         cold_fraction = residual_tokens / prompt_tokens
+        disruption_scale = cold_fraction
+        if chunk_tokens is not None and residual_tokens > chunk_tokens:
+            disruption_scale = max(
+                cold_fraction, min(1.0, (residual_tokens - chunk_tokens) / (4.0 * chunk_tokens))
+            )
         reload_ms = _quoted_reload(cfg, decision, r, reused)
-        penalties.append((residual_ms * cold_fraction + reload_ms) * decode_weight[r])
+        penalties.append((residual_ms * disruption_scale + reload_ms) * decode_weight[r])
+
+    makespan_ms = None
+    if use_tpot_makespan:
+        marginal_tpot = cluster_tpot * min(0.10, 0.5 / max(2.0, scale))
+        makespan_ms = []
+        for r in range(cfg.workers):
+            if inflight[r] <= 0 or makespan_rem[r] <= 0.0:
+                makespan_ms.append(0.0)
+            else:
+                avg_rem = makespan_rem[r] / inflight[r]
+                overlap = (
+                    min(float(output_tokens), avg_rem)
+                    if type(output_tokens) is int and output_tokens > 0
+                    else avg_rem
+                )
+                makespan_ms.append(marginal_tpot * overlap * (inflight[r] / scale))
 
     base = admission.get("effective_estimates_ms") or estimates
-    costs = [b + p for b, p in zip(base, penalties)]
+    costs = [
+        b + p + (makespan_ms[r] if makespan_ms is not None else 0.0)
+        for r, (b, p) in enumerate(zip(base, penalties))
+    ]
     if not all(math.isfinite(t) for t in costs):
         return dict(available=False, reason="invalid_cost")
 
@@ -307,6 +343,11 @@ def throughput_projection(
         proposed_override=proposed,
         vetoed=[r for r in ordinary_eligible if r not in safe],
         pd_admitted=pd_admitted,
+        **(
+            {"cluster_tpot_ms": cluster_tpot, "makespan_ms": makespan_ms}
+            if makespan_ms is not None
+            else {}
+        ),
     )
 
 
@@ -326,6 +367,7 @@ def native_gain_evidence(
     decode_remaining_tokens=None,
     total_remaining_output_tokens=None,
     remaining_output_complete=None,
+    auto_adapt=None,
 ):
     if native_view is None or type(prompt_tokens) is not int or prompt_tokens <= 0:
         raise ValueError("native gain needs a native preview and actual prompt length")
@@ -359,9 +401,19 @@ def native_gain_evidence(
     if any(not math.isfinite(value) for value in (*estimates, *cache_savings)):
         raise ValueError("unpriced latency estimate is not finite")
 
+    auto_snap = validate_auto_adapt_snapshot(auto_adapt, cfg.workers) if auto_adapt is not None else None
+    if cfg.affinity_auto_adapt and auto_snap is None:
+        raise ValueError("affinity_auto_adapt requires a frozen auto_adapt snapshot")
+
     stickiness_penalties = None
     effective_estimates = estimates
-    if cfg.affinity_hbm_stickiness_ratio > 0:
+    if auto_snap is not None:
+        ratios = auto_snap["hbm_stickiness_ratios"]
+        stickiness_penalties = [
+            float(ratios[r]) * cfg.beta_ms_per_token[r] * external_tokens[r] for r in range(cfg.workers)
+        ]
+        effective_estimates = [e + p for e, p in zip(estimates, stickiness_penalties)]
+    elif cfg.affinity_hbm_stickiness_ratio > 0:
         kv_usage = native_view.get("kv_usage")
         if (
             not isinstance(kv_usage, (list, tuple))
@@ -388,6 +440,7 @@ def native_gain_evidence(
             output_tokens=output_tokens,
             prefill_counts=prefill_counts,
             prefill_prompt_tokens=prefill_prompt_tokens,
+            headroom_override=auto_snap["capacity_headroom"] if auto_snap is not None else None,
         )
         if cfg.affinity_hbm_capacity_guard
         else None
@@ -465,11 +518,13 @@ def native_gain_evidence(
                 prompt_tokens,
                 decode_counts,
                 proj_admission,
+                output_tokens=output_tokens,
                 decode_context_tokens=decode_context_tokens,
                 decode_remaining_tokens=decode_remaining_tokens,
                 total_remaining_output_tokens=total_remaining_output_tokens,
                 remaining_output_complete=remaining_output_complete,
                 capacity_plan=capacity_plan,
+                auto_adapt=auto_snap,
             )
             selection["throughput"] = projection
             if projection["available"]:

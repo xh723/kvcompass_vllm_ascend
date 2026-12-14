@@ -64,6 +64,7 @@ def verify_soft_prefix_home_guards(
     throughput: dict | None = None,
     capacity_plan: dict | None = None,
     external_tokens: float = 0.0,
+    stickiness_ratio_override: float | None = None,
 ) -> tuple[str | None, dict]:
     """Deterministic safety verification shared by runtime dispatch and offline audits."""
     if not isinstance(native_view, dict):
@@ -100,8 +101,13 @@ def verify_soft_prefix_home_guards(
             }
 
     tolerance = 0.0
-    if external_tokens > 0.0 and cfg.affinity_hbm_stickiness_ratio > 0.0:
-        tolerance = 0.5 * cfg.affinity_hbm_stickiness_ratio * cfg.beta_ms_per_token[home_rank] * external_tokens
+    effective_stickiness = (
+        float(stickiness_ratio_override)
+        if stickiness_ratio_override is not None
+        else float(cfg.affinity_hbm_stickiness_ratio)
+    )
+    if external_tokens > 0.0 and effective_stickiness > 0.0:
+        tolerance = 0.5 * effective_stickiness * cfg.beta_ms_per_token[home_rank] * external_tokens
 
     if cfg.affinity_throughput_mode in ("active", "pd_balanced"):
         if not throughput or not throughput.get("available"):
@@ -163,6 +169,7 @@ class SoftPrefixHomer:
         throughput: dict | None = None,
         capacity_plan: dict | None = None,
         external_tokens: float = 0.0,
+        stickiness_ratios: list[float] | tuple[float, ...] | None = None,
     ) -> dict:
         if anchor is None:
             self.counters["prompt_too_short"] += 1
@@ -170,6 +177,11 @@ class SoftPrefixHomer:
         depth, digest = anchor
         home = self.home_rank(digest)
         native = native_view.get("rank") if isinstance(native_view, dict) else None
+        ratio_override = (
+            float(stickiness_ratios[home])
+            if stickiness_ratios is not None and len(stickiness_ratios) == self.workers
+            else None
+        )
         gate, detail = verify_soft_prefix_home_guards(
             cfg,
             native_view,
@@ -182,6 +194,7 @@ class SoftPrefixHomer:
             throughput=throughput,
             capacity_plan=capacity_plan,
             external_tokens=external_tokens,
+            stickiness_ratio_override=ratio_override,
         )
         reason = "eligible" if gate is None else gate
         self.counters[reason] += 1

@@ -133,6 +133,8 @@ class RankEvidence:
         self.removals_since_compaction = 0
         self.compacted = False
         self.unresolved_after_compaction: set[str] = set()
+        self.gpu_resident_blocks: int = 0
+        self.gpu_evictions: int = 0
 
 
 class Discovery:
@@ -367,6 +369,9 @@ class Discovery:
             for ident, node in state.nodes.items():
                 if medium in node.media:
                     node.media.remove(medium)
+                    if medium == "GPU":
+                        state.gpu_resident_blocks = max(0, state.gpu_resident_blocks - 1)
+                        state.gpu_evictions += 1
                     changed.append(ident)
                     if not node.media:
                         state.removals_since_compaction += 1
@@ -405,6 +410,9 @@ class Discovery:
                 node = state.nodes.get(ident)
                 if node is not None and medium in node.media:
                     node.media.remove(medium)
+                    if medium == "GPU":
+                        state.gpu_resident_blocks = max(0, state.gpu_resident_blocks - 1)
+                        state.gpu_evictions += 1
                     self._propagate(rank, [ident])
                     if not node.media:
                         state.removals_since_compaction += 1
@@ -443,6 +451,8 @@ class Discovery:
                 # Cache groups can describe the same endpoint with different intervals.
                 # Within one group an ambiguous description cannot be trusted.
                 raise ValueError("conflicting block descriptor; recapture runtime event schema")
+            if medium == "GPU" and "GPU" not in node.media:
+                state.gpu_resident_blocks += 1
             node.media.add(medium)
             self._propagate(rank, [ident])
             if self.require_layout and state.compacted and name not in state.content:
