@@ -160,6 +160,11 @@ class InspectAsyncScheduler(AsyncScheduler):
         if state_enabled == "1":
             from .engine_observer import install_engine_state
 
+            if state_offload == "1":
+                from .offload_lookup_guard import install_offload_lookup_guard
+
+                # Both native and active dispatch use the same guarded connector.
+                record["offload_lookup_guard"] = install_offload_lookup_guard(self, record)
             install_engine_state(self, record)
         if record["checkpoint_trace"]:
             trace_logger = init_logger("vllm.kvcompass_ascend.checkpoint")

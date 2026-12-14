@@ -225,6 +225,12 @@ class EngineStateSubscriber:
 
     async def poll(self):
         response = await self.client.call(dict(op="poll", epoch=self.epoch, after=self.revision))
+        recovery = (response.get("registry") or {}).get("receive_recovery")
+        if recovery and recovery["revision"] > self.revision:
+            # Do not apply pre-failure leases or deltas to the rebuilt view.
+            self.discovery.counters["receive_recovery_resync"] += 1
+            await self.restore()
+            return
         if response["updates"]:
             self.discovery.ranks[self.rank].recovering = True
         self.apply_updates(self.discovery, response)

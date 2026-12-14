@@ -261,10 +261,9 @@ class OffloadTierObserver:
         self.priority_queue.pop(key, None)
         self._non_gpu.pop(key, None)
 
-    def reset_for_capacity(self):
-        """Called under registry.lock. The registry clears the contracted external tiers."""
+    def _invalidate_external(self):
+        """Fence replies in flight. Caller owns registry.lock and clears tier claims."""
         self._generation += 1
-        self.capacity_resets += 1
         self._last_success = None
         for key in self._confirmed:
             self.tracked[key]["external_medium"] = None
@@ -272,6 +271,24 @@ class OffloadTierObserver:
         self._group_confirmed.clear()
         self._recent.clear()
         self._group_recent.clear()
+
+    def reset_after_receive(self, nodes):
+        """Only re-query descriptors backed by the post-cleanup HBM map."""
+        self._invalidate_external()
+        self._group_results.clear()
+        for key in list(self.tracked):
+            if key not in nodes or "GPU" not in nodes[key]["media"]:
+                self._forget(key, [])
+            else:
+                self.tracked[key]["in_gpu"] = True
+                self.tracked[key]["miss_polls"] = 0
+                self._non_gpu.pop(key, None)
+                self._mark_priority_locked(key)
+
+    def reset_for_capacity(self):
+        """Called under registry.lock. The registry clears the contracted external tiers."""
+        self._invalidate_external()
+        self.capacity_resets += 1
         # Avoid growing straight back to the same footprint, including ancestors.
         self.max_tracked = max(1, min(self.max_tracked, len(self.tracked)) // 2)
         while len(self.tracked) > self.max_tracked:
@@ -519,6 +536,8 @@ class OffloadTierObserver:
                 result = self._query(batch)
             except Exception as exc:
                 with self.lock:
+                    if generation != self._generation:
+                        return events
                     self.poll_errors += 1
                     if not self._query_timed_out:
                         events += self._failure_locked(type(exc).__name__ + ": " + str(exc)[:256])

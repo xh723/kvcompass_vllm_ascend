@@ -166,3 +166,61 @@ def test_cli_template_and_screen(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", [*args, "--input", str(path), "--output", str(target)])
     matrix.main()
     assert json.loads(target.read_text(encoding="utf-8"))["screen_only"]
+
+
+def test_explicit_dp2_c32_workload(tmp_path, monkeypatch):
+    path, target = tmp_path / "trials.csv", tmp_path / "report.json"
+    args = [
+        "audit_four_arm_matrix.py",
+        "--datasets",
+        "长输入=131",
+        "--reps",
+        "1",
+        "--cc",
+        "32",
+        "--workers",
+        "2",
+        "--output-tokens-per-request",
+        "256",
+    ]
+    monkeypatch.setattr(sys, "argv", [*args, "--template", str(path)])
+    matrix.main()
+    assert {row["dataset"] for row in csv.DictReader(path.read_text(encoding="utf-8").splitlines())} == {
+        "长输入"
+    }
+    rows = fixtures()
+    for row in rows:
+        row.update(
+            dataset="长输入",
+            cc=32,
+            requests=131,
+            succeeded=131,
+            output_tokens=131 * 256,
+            duration_s=131 * 256 / row["output_tok_s"],
+        )
+    path.write_text(csv_text(rows).getvalue(), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", [*args, "--input", str(path), "--output", str(target)])
+    matrix.main()
+    result = json.loads(target.read_text(encoding="utf-8"))
+    assert result["cc"] == 32 and result["workers"] == 2 and result["output_tokens_per_request"] == 256
+    assert result["datasets"]["长输入"]["aggregate_output_tok_s"]["A3"] == pytest.approx(1050)
+    with pytest.raises(ValueError, match="expected 4 engine epochs"):
+        matrix.audit(csv_text(rows), {"长输入": 131}, reps=1, cc=32, output_tokens_per_request=256, workers=4)
+    with pytest.raises(ValueError, match="requires 131 successful requests x 512"):
+        matrix.audit(csv_text(rows), ["长输入=131"], reps=1, cc=32)
+    with pytest.raises(ValueError, match="requests must equal 132"):
+        matrix.audit(csv_text(rows), ["长输入=132"], reps=1, cc=32, output_tokens_per_request=256)
+
+
+@pytest.mark.parametrize("bad", [["new"], ["hit80", "hit80=200"], ["a=0"], ["=1"], ["x=1.1"], []])
+def test_no_implicit_dataset_size_or_ambiguous_grid(bad):
+    with pytest.raises(ValueError):
+        matrix.audit(csv_text(fixtures()), bad, reps=1)
+
+
+def test_override_old_dataset_size_is_explicit():
+    assert matrix.request_plan(["hit80=61", "hit30"]) == {"hit80": 61, "hit30": 190}
+    assert matrix.request_plan(["hit80"]) == {"hit80": 228}
+    for bad in (dict(cc=0), dict(workers=False), dict(output_tokens_per_request=-1)):
+        with pytest.raises(ValueError, match="positive"):
+            matrix.audit(csv_text(fixtures()), ["hit80"], reps=1, **bad)

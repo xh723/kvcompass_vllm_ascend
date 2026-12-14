@@ -215,7 +215,11 @@ def install_engine_state(
     if any(not pool.enable_kv_cache_events for pool in pools):
         raise ValueError("authoritative engine state requires native KV cache events on every pool")
     offload_tier_observer = None
+    recovery = None
     if offload:
+        from .receive_recovery import ReceiveRecovery
+
+        recovery = registry.receive_recovery = ReceiveRecovery(registry, pools)
         observe_offload_admission(scheduler, registry)
         if offload_tiers:
             from .offload_tier_observer import install_offload_tier_observer
@@ -241,7 +245,12 @@ def install_engine_state(
                         for event in events:
                             if event["type"] == "AllBlocksCleared":
                                 event["medium"] = "GPU"
-                    registry.ingest(events)
+                    if recovery is not None and recovery.quarantine:
+                        with registry.lock:
+                            events = recovery.filter_events(events)
+                            registry.ingest(events)
+                    else:
+                        registry.ingest(events)
                     if offload_tier_observer is not None:
                         offload_tier_observer.observe_gpu_events(events)
                 cursors[id(pool)] = (queue, len(queue))
@@ -282,8 +291,28 @@ def install_engine_state(
         if (offload or dram) and registry.error is None:
             model_output = args[1] if len(args) > 1 else kwargs.get("model_runner_output")
             connector_output = getattr(model_output, "kv_connector_output", None)
-            if getattr(connector_output, "invalid_block_ids", None):
-                registry.fail(ValueError("connector reported invalid blocks during KV receive"))
+            invalid = getattr(connector_output, "invalid_block_ids", None)
+            if invalid:
+                if recovery is None:
+                    registry.fail(ValueError("connector reported invalid blocks during KV receive"))
+                else:
+                    recovery.begin()
+                    try:
+                        invalid_ids = tuple(invalid)
+                    except Exception as exc:
+                        recovery.abort(exc)
+                    else:
+                        recovery.note_waiting(scheduler, invalid_ids)
+                        # Native failure handling owns requests, physical blocks
+                        # and the client-visible error. Never retry in this hook.
+                        try:
+                            result = update(*args, **kwargs)
+                            sample()
+                        except BaseException as exc:
+                            recovery.abort(exc)
+                            raise
+                        recovery.complete(invalid_ids)
+                        return result
         result = update(*args, **kwargs)
         sample()
         return result

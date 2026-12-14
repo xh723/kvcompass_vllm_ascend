@@ -48,10 +48,33 @@ def schedule(datasets, reps, *, routing_pair=False):
                 yield dataset, rep, ARMS[(step + rep - 1 + offset) % 4]
 
 
-def measurements(row, prompt_tokens):
+def request_plan(datasets):
+    """Only the three original names have implicit sizes. Never infer work from measured rows."""
+    plan = {}
+    for name in datasets:
+        count = datasets[name] if isinstance(datasets, dict) else REQUESTS.get(name)
+        if not isinstance(datasets, dict) and "=" in name:
+            name, raw = name.rsplit("=", 1)
+            count = int(raw) if raw.isdecimal() else None
+        if not name or name.strip() != name or name in plan or type(count) is not int or count <= 0:
+            raise ValueError("use unique datasets and specify new workloads as NAME=positive_count")
+        plan[name] = count
+    if not plan:
+        raise ValueError("missing datasets")
+    return plan
+
+
+def validate_workload(cc, length, workers):
+    values = (cc, length) if workers is None else (cc, length, workers)
+    if any(type(n) is not int or n <= 0 for n in values):
+        raise ValueError("expected positive cc, output length and worker count")
+
+
+def measurements(row, prompt_tokens, n=None, cc=64, length=512):
+    if n is None:
+        n = REQUESTS[row["dataset"]]
     counts = ("cc", "requests", "succeeded", "failed")
-    n = REQUESTS[row["dataset"]]
-    for k, expected in zip(counts, (64, n, n, 0)):
+    for k, expected in zip(counts, (cc, n, n, 0)):
         if int(row[k]) != expected:
             raise ValueError(f"{k} must equal {expected}")
     values = {k: float(row[k]) for k in MEASURED}
@@ -67,10 +90,10 @@ def measurements(row, prompt_tokens):
     output = int(row["output_tokens"])
     if not (seconds - 0.05) * (rate - 0.05) <= output <= (seconds + 0.05) * (rate + 0.05):
         raise ValueError("duration_s and output_tok_s inconsistent with output_tokens")
-    if output != n * 512:
+    if output != n * length:
         raise ValueError(
             f"output_tok_s agrees with actual output_tokens={output}, but the fixed workload "
-            f"requires {n} successful requests x 512 = {n * 512} output tokens"
+            f"requires {n} successful requests x {length} = {n * length} output tokens"
         )
     values.update(
         input_tok_s=prompt_tokens / seconds,
@@ -111,7 +134,18 @@ def paired_spread(rows):
     return result
 
 
-def audit(stream, datasets=tuple(REQUESTS), reps=3, *, routing_pair=False):
+def audit(
+    stream,
+    datasets=tuple(REQUESTS),
+    reps=3,
+    *,
+    routing_pair=False,
+    cc=64,
+    output_tokens_per_request=512,
+    workers=None,
+):
+    datasets = request_plan(datasets)
+    validate_workload(cc, output_tokens_per_request, workers)
     reader = csv.DictReader(stream, strict=True)
     header = reader.fieldnames or []
     if len(header) != len(set(header)) or set(COLUMNS) - set(header):
@@ -130,10 +164,13 @@ def audit(stream, datasets=tuple(REQUESTS), reps=3, *, routing_pair=False):
             for name in ("commit", "deployment_sha256", "dataset_sha256"):
                 value = row[name].lower()
                 pattern = r"[a-f0-9]{7,40}" if name == "commit" else r"[a-f0-9]{64}"
-                scope = key[0] if name == "dataset_sha256" else name
+                scope = (name, key[0]) if name == "dataset_sha256" else name
                 if not re.fullmatch(pattern, value) or fingerprints.setdefault(scope, value) != value:
                     raise ValueError(f"invalid or mismatched {name}")
-            for epoch in row["engine_epoch"].split("|"):
+            rank_epochs = row["engine_epoch"].split("|")
+            if workers is not None and len(rank_epochs) != workers:
+                raise ValueError(f"expected {workers} engine epochs per trial")
+            for epoch in rank_epochs:
                 epoch = epoch.strip()
                 if not epoch or epoch in epochs:
                     raise ValueError("empty or reused engine epoch")
@@ -141,26 +178,27 @@ def audit(stream, datasets=tuple(REQUESTS), reps=3, *, routing_pair=False):
             prompt_tokens = int(row["prompt_tokens"])
             if prompt_tokens <= 0 or inputs.setdefault(key[0], prompt_tokens) != prompt_tokens:
                 raise ValueError(f"invalid or mismatched prompt_tokens for {key[0]}")
-            records[key] = measurements(row, prompt_tokens)
+            records[key] = measurements(row, prompt_tokens, datasets[key[0]], cc, output_tokens_per_request)
         except ValueError as exc:
             raise ValueError(f"line {reader.line_num}: {exc}") from exc
     missing = expected - records.keys()
     if missing:
         raise ValueError(f"missing {len(missing)} trials including {sorted(missing)[0]}")
-    if len({fingerprints[d] for d in datasets}) != len(datasets):
+    if len({fingerprints["dataset_sha256", d] for d in datasets}) != len(datasets):
         raise ValueError("distinct datasets cannot share dataset_sha256")
     results = {}
-    for ds in datasets:
+    for ds, n in datasets.items():
         runs = [{a: records[ds, i, a] for a in arms} for i in range(1, reps + 1)]
         pairs = [paired(run, routing_pair=routing_pair) for run in runs]
+        expected_tokens = n * output_tokens_per_request
         aggregate = {
-            a: REQUESTS[ds] * 512 * reps / math.fsum(run[a]["duration_s"] for run in runs) for a in arms
+            a: expected_tokens * reps / math.fsum(run[a]["duration_s"] for run in runs) for a in arms
         }
         results[ds] = dict(
-            dataset_sha256=fingerprints[ds],
-            requests_per_trial=REQUESTS[ds],
+            dataset_sha256=fingerprints["dataset_sha256", ds],
+            requests_per_trial=n,
             prompt_tokens_per_trial=inputs[ds],
-            output_tokens_per_trial=REQUESTS[ds] * 512,
+            output_tokens_per_trial=expected_tokens,
             arm_means={a: means([run[a] for run in runs]) for a in arms},
             aggregate_output_tok_s=aggregate,
             aggregate_output_change_pct={
@@ -185,8 +223,9 @@ def audit(stream, datasets=tuple(REQUESTS), reps=3, *, routing_pair=False):
         routing_pair=routing_pair,
         screen_only=reps == 1,
         trials=len(records),
-        cc=64,
-        output_tokens_per_request=512,
+        cc=cc,
+        output_tokens_per_request=output_tokens_per_request,
+        workers=workers,
         commit=fingerprints["commit"],
         deployment_sha256=fingerprints["deployment_sha256"],
         datasets=results,
@@ -201,7 +240,12 @@ def main():
     mode.add_argument("--template", type=Path, help="write a blank trial manifest in suggested run order")
     mode.add_argument("--input", type=Path, help="read the filled UTF-8 CSV")
     parser.add_argument("--output", type=Path, help="write JSON results to a new file instead of stdout")
-    parser.add_argument("--datasets", nargs="+", choices=REQUESTS, default=list(REQUESTS))
+    parser.add_argument(
+        "--datasets", nargs="+", default=list(REQUESTS), help="hit80, hit50, hit30 or NAME=COUNT"
+    )
+    parser.add_argument("--cc", type=int, default=64)
+    parser.add_argument("--output-tokens-per-request", type=int, default=512)
+    parser.add_argument("--workers", type=int, help="require one engine epoch per DP rank")
     parser.add_argument(
         "--routing-pair",
         action="store_true",
@@ -209,9 +253,11 @@ def main():
     )
     parser.add_argument("--reps", type=int, choices=(1, 3), default=3, help="use 1 for screening only")
     args = parser.parse_args()
-    if len(set(args.datasets)) != len(args.datasets) or (args.template and args.output):
-        parser.error("use unique datasets and specify --output only with --input")
+    if args.template and args.output:
+        parser.error("specify --output only with --input")
     try:
+        datasets = request_plan(args.datasets)
+        validate_workload(args.cc, args.output_tokens_per_request, args.workers)
         target = args.template or args.output
         if target:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -219,11 +265,19 @@ def main():
             with target.open("x", encoding="utf-8", newline="") as stream:
                 writer = csv.DictWriter(stream, fieldnames=COLUMNS)
                 writer.writeheader()
-                for dataset, rep, arm in schedule(args.datasets, args.reps, routing_pair=args.routing_pair):
+                for dataset, rep, arm in schedule(datasets, args.reps, routing_pair=args.routing_pair):
                     writer.writerow(dict(dataset=dataset, rep=rep, arm=arm))
             return
         with args.input.open(encoding="utf-8-sig", newline="") as stream:
-            report = audit(stream, args.datasets, args.reps, routing_pair=args.routing_pair)
+            report = audit(
+                stream,
+                datasets,
+                args.reps,
+                routing_pair=args.routing_pair,
+                cc=args.cc,
+                output_tokens_per_request=args.output_tokens_per_request,
+                workers=args.workers,
+            )
         payload = json.dumps(report, indent=2, allow_nan=False)
         if target:
             with target.open("x", encoding="utf-8") as stream:

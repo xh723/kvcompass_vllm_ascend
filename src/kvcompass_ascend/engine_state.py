@@ -238,10 +238,35 @@ class EngineRegistry:
         self.progress = {"available": False, "reason": "not yet sampled"}
         self.lock = threading.RLock()
         self.offload_tier_observer = None
+        self.receive_recovery = None
+        # Live counters are intentionally separate from the immutable layout contract.
+        self.lookup_guard = layout.get("offload_lookup_guard")
 
     def fail(self, exc):
         with self.lock:
             self.error = type(exc).__name__ + ": " + str(exc)
+
+    def rebuild_after_receive(self, resident):
+        """Fence old snapshots and publish only post-cleanup, independently verified HBM.
+
+        Called on the scheduler thread under lock. A descriptor alone cannot
+        establish a hit. Keep nonresident ancestors of surviving chains.
+        """
+        if self.error:
+            raise ValueError("cannot recover a failed registry")
+        for key, node in self.nodes.items():
+            media = ["GPU"] if key in resident and "GPU" in node["media"] else []
+            self.nodes[key] = {**node, "media": media}
+        self.compact()
+        self.removals_since_compact = 0
+        if self.offload_tier_observer is not None:
+            self.offload_tier_observer.reset_after_receive(self.nodes)
+        self.leases.clear()
+        self.log.clear()
+        self.log_size = 0
+        # Monotonic revisions within the same backend epoch. Old subscribers
+        # also invalidate on this unspecific clear instead of bridging the gap.
+        self.append_log([dict(type="AllBlocksCleared")])
 
     def _apply(self, event):
         kind = event.get("type")
@@ -312,6 +337,8 @@ class EngineRegistry:
         for key, node in self.nodes.items():
             by_hash.setdefault(key[1], []).append(node)
         needed = {key[1] for key, node in self.nodes.items() if node["media"]}
+        if self.receive_recovery is not None:
+            needed.update(self.receive_recovery.descriptor_hashes())
         pending = list(needed)
         while pending:
             for node in by_hash.get(pending.pop(), ()):
@@ -425,6 +452,12 @@ class EngineRegistry:
             )
             if self.offload_tier_observer is not None:
                 result["registry"]["offload_tier_observer"] = self.offload_tier_observer.status()
+            if self.lookup_guard is not None:
+                result["registry"]["offload_lookup_guard"] = self.lookup_guard.copy()
+            if self.receive_recovery is not None:
+                result["registry"]["receive_recovery"] = self.receive_recovery.status()
+                if self.receive_recovery.pending:
+                    return {**result, "error": "receive_recovery_in_progress", "coverage": "unavailable"}
             if body.get("epoch") not in (None, self.epoch):
                 return {**result, "error": "epoch_changed"}
             kind = body.get("op")
@@ -458,6 +491,14 @@ class EngineRegistry:
                 after = body.get("after")
                 if type(after) is not int or not 0 <= after <= self.revision:
                     return {**result, "error": "invalid_revision"}
+                if self.receive_recovery is not None and after < self.receive_recovery.revision:
+                    # Explicit snapshot fence even if the subscriber was already
+                    # several revisions behind. Old clients reject the clear/gap.
+                    return {
+                        **result,
+                        "updates": [[self.receive_recovery.revision, [dict(type="AllBlocksCleared")]]],
+                        "caught_up": False,
+                    }
                 if after < self.revision and (not self.log or self.log[0][0] > after + 1):
                     return {**result, "error": "revision_gap"}
                 rows, size = [], 0

@@ -57,6 +57,8 @@ def assess(
     require_offload_tiers=False,
     require_ssd_evidence=False,
     require_dram_only=False,
+    require_guarded_load=False,
+    require_receive_recovery=False,
 ):
     now = time.time() if now is None else now
     checks = dict(
@@ -69,6 +71,43 @@ def assess(
     )
     if expected_mode == "active":
         checks["active_enabled"] = status.get("effective_active") is True
+    if require_guarded_load or require_receive_recovery:
+        progress = status.get("engine_progress") or []
+        registries = [row.get("registry") or {} for row in progress]
+        ttl = expected_config.event_ttl_s if expected_config else max_age_s
+        checks["offload_state_fresh"] = bool(
+            status.get("engine_state_offload") is True
+            and progress
+            and (not expected_config or len(progress) == expected_config.workers)
+            and all(
+                type(row.get("received_age_s")) in (int, float)
+                and 0 <= row["received_age_s"] + max(0, now - status["updated_at"]) < ttl
+                for row in progress
+            )
+        )
+        if require_guarded_load:
+            guards = [r.get("offload_lookup_guard") or {} for r in registries]
+            checks["guard_installed"] = bool(guards) and all(
+                g.get("applied") is True and g.get("rejected_plans") == 0 for g in guards
+            )
+            checks["guarded_load_observed"] = any(
+                type(g.get("guarded_loads")) is int and g["guarded_loads"] > 0 for g in guards
+            )
+        if require_receive_recovery:
+            recoveries = [r.get("receive_recovery") or {} for r in registries]
+            checks["receive_failure_observed"] = any(
+                type(r.get("failures")) is int and r["failures"] > 0 for r in recoveries
+            )
+            checks["receive_recovery_complete"] = bool(recoveries) and all(
+                r.get("pending") is False
+                and type(r.get("failures")) is int
+                and r["failures"] >= 0
+                and r["failures"] == r.get("rebuilds")
+                and type(r.get("revision")) is int
+                and type(row.get("revision")) is int
+                and (1 if r["failures"] else 0) <= r["revision"] <= row["revision"]
+                for r, row in zip(recoveries, progress)
+            )
     external = None
     if status.get("engine_state_offload_tiers") is True:
         external = _external_evidence(status, expected_config, now)
@@ -155,10 +194,20 @@ def main():
         help="require a fresh MemCache metadata query on every engine after probe traffic",
     )
     medium = parser.add_mutually_exclusive_group()
+    parser.add_argument(
+        "--require-guarded-load",
+        action="store_true",
+        help="after an aligned MTP probe, require guards on all ranks and a positive capped load plan",
+    )
+    parser.add_argument(
+        "--require-receive-recovery",
+        action="store_true",
+        help="only after a receive fault, require a completed rebuild and current API views",
+    )
     medium.add_argument(
         "--require-ssd-evidence",
         action="store_true",
-        help="require fresh all-media queries on all engines and an SSD block seen since startup",
+        help="require fresh all-media queries and an SSD block seen since startup or receive recovery",
     )
     medium.add_argument(
         "--require-dram-only",
@@ -180,6 +229,8 @@ def main():
                 require_offload_tiers=args.require_offload_tiers,
                 require_ssd_evidence=args.require_ssd_evidence,
                 require_dram_only=args.require_dram_only,
+                require_guarded_load=args.require_guarded_load,
+                require_receive_recovery=args.require_receive_recovery,
             )
         except (OSError, ValueError, TypeError, KeyError) as exc:
             result = dict(passed=False, error=type(exc).__name__ + ": " + str(exc))
