@@ -32,6 +32,8 @@ def _external_evidence(status, cfg, now):
                 rank=rank,
                 fresh=fresh,
                 key_info_flag=observer.get("key_info_flag"),
+                ssd_enabled=observer.get("ssd_enabled"),
+                ssd_filtered_blocks=observer.get("ssd_filtered_blocks"),
                 confirmed=observer.get("confirmed"),
                 last_error=observer.get("last_error"),
                 last_success_age_s=age,
@@ -54,6 +56,7 @@ def assess(
     now=None,
     require_offload_tiers=False,
     require_ssd_evidence=False,
+    require_dram_only=False,
 ):
     now = time.time() if now is None else now
     checks = dict(
@@ -69,23 +72,37 @@ def assess(
     external = None
     if status.get("engine_state_offload_tiers") is True:
         external = _external_evidence(status, expected_config, now)
-    if require_offload_tiers or require_ssd_evidence:
+    if require_offload_tiers or require_ssd_evidence or require_dram_only:
         checks["offload_observers_fresh"] = bool(external and external["ready"])
-    if require_ssd_evidence:
-        # The shared pool need not expose an SSD-only block to every DP rank.
-        # Block observations are cumulative for this observer, not a physical read count.
+    if require_ssd_evidence or require_dram_only:
+        # A shared pool need not expose a complete block to every DP rank.
+        # Observations are cumulative metadata, not physical read counts.
         ranks = external["ranks"] if external else []
         checks["all_media_queries"] = bool(ranks) and all(
             type(row["key_info_flag"]) is int and row["key_info_flag"] == 0 for row in ranks
         )
-        ssd_counts = (
-            group.get("query_results", {}).get("SSD")
-            for row in ranks
-            for group in (row["per_group"] or {}).values()
-        )
+        groups = [group for row in ranks for group in (row["per_group"] or {}).values()]
+    if require_ssd_evidence:
+        ssd_counts = (g.get("query_results", {}).get("SSD") for g in groups)
         checks["ssd_block_observed"] = status.get("engine_state_ssd") is True and any(
             type(count) is int and count > 0 for count in ssd_counts
         )
+    if require_dram_only:
+        checks["shared_dram_only"] = (
+            status.get("engine_state_offload") is True
+            and status.get("engine_state_ssd") is False
+            and status.get("cpu_scope") == "shared"
+            and bool(ranks)
+            and all(row["ssd_enabled"] is False for row in ranks)
+        )
+        checks["no_ssd_observed"] = all(row["ssd_filtered_blocks"] == 0 for row in ranks) and all(
+            g.get("ssd_only_shards") == 0
+            and g.get("ssd_with_gva_shards") == 0
+            and g.get("query_results", {}).get("SSD", 0) == 0
+            for g in groups
+        )
+        cpu_counts = (g.get("query_results", {}).get("CPU") for g in groups)
+        checks["dram_block_observed"] = any(type(count) is int and count > 0 for count in cpu_counts)
     if expected_config and expected_config.engine_state_enabled:
         checks["authoritative_state"] = status.get("engine_state_enabled") is True
         checks["offload_scope"] = (
@@ -137,10 +154,16 @@ def main():
         action="store_true",
         help="require a fresh MemCache metadata query on every engine after probe traffic",
     )
-    parser.add_argument(
+    medium = parser.add_mutually_exclusive_group()
+    medium.add_argument(
         "--require-ssd-evidence",
         action="store_true",
         help="require fresh all-media queries on all engines and an SSD block seen since startup",
+    )
+    medium.add_argument(
+        "--require-dram-only",
+        action="store_true",
+        help="require shared MemCache DRAM, fresh all-media queries, a CPU block and no SSD sightings",
     )
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or not 0 <= args.timeout <= 600:
@@ -156,6 +179,7 @@ def main():
                 expected_config=cfg,
                 require_offload_tiers=args.require_offload_tiers,
                 require_ssd_evidence=args.require_ssd_evidence,
+                require_dram_only=args.require_dram_only,
             )
         except (OSError, ValueError, TypeError, KeyError) as exc:
             result = dict(passed=False, error=type(exc).__name__ + ": " + str(exc))

@@ -47,7 +47,15 @@ def variants(
     control.engine_state_offload = bool(contracts[0].get("engine_state_offload", False))
     offload_tiers = bool(contracts[0].get("engine_state_offload_tiers", False))
     control.cpu_enabled = bool(contracts[0].get("engine_state_dram", False)) or offload_tiers
-    control.ssd_enabled = bool(contracts[0].get("engine_state_ssd", False)) or offload_tiers
+    control.ssd_enabled = bool(contracts[0].get("engine_state_ssd", False))
+    if not control.ssd_enabled:
+        control.ssd_scope = "per_rank"
+    if not offload_tiers:
+        control.cpu_scope = "per_rank"
+    elif cfg.engine_contract is None:
+        control.cpu_scope = "shared"
+        if control.ssd_enabled:
+            control.ssd_scope = "shared"
     control.engine_contract = contracts[0]
     if engine_state_period_s is not None:
         control.engine_state_period_s = engine_state_period_s

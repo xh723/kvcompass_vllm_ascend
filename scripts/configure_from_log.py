@@ -151,10 +151,15 @@ def generate_config(cfg, text):
         cfg.engine_contract = None
         if cfg.engine_state_enabled:
             cfg.cpu_enabled = dram_flags[0] or offload_tiers_flags[0]
-            cfg.ssd_enabled = ssd_flags[0] or offload_tiers_flags[0]
+            cfg.ssd_enabled = ssd_flags[0]
+            if not cfg.ssd_enabled:
+                cfg.ssd_scope = "per_rank"
             if offload_tiers_flags[0]:
                 cfg.cpu_scope = "shared"
-                cfg.ssd_scope = "shared"
+                if cfg.ssd_enabled:
+                    cfg.ssd_scope = "shared"
+            else:
+                cfg.cpu_scope = "per_rank"
             from kvcompass_ascend.engine_state import layout_contract
 
             contracts = [layout_contract(layout) for layout in layouts.values()]
@@ -207,10 +212,37 @@ if __name__ == "__main__":
         action="store_true",
         help="allow native_ttft to balance confirmed prefill work on equal quotes, including all cold",
     )
+    parser.add_argument(
+        "--legacy-equal-cache",
+        action="store_true",
+        help="reproduce the original all-rank Q equality test on shared offload",
+    )
+    parser.add_argument(
+        "--conditional-reload",
+        action="store_true",
+        help="charge only uncovered tokens on a verified shared backup path",
+    )
+    parser.add_argument(
+        "--throughput-mode",
+        choices=("off", "observe", "active"),
+        help="project or use decode interference on shared Q",
+    )
+    parser.add_argument(
+        "--observe-engine-progress",
+        action="store_true",
+        help="collect progress after the selection budget without changing Q routing",
+    )
     args = parser.parse_args()
     if args.balance_equal_cache and args.admission != "native_ttft":
         parser.error("--balance-equal-cache requires --admission native_ttft")
     config = Config.load(args.config)
+    if args.admission is not None:
+        # An explicit ablation must not silently inherit the previous arm's switches.
+        config.affinity_legacy_equal_cache = False
+        config.affinity_conditional_reload = False
+        config.affinity_throughput_mode = "off"
+        if config.affinity_ttft_priority and config.hbm_load_mode == "observe":
+            config.hbm_load_mode, config.hbm_load_model = "off", None
     overrides = (args.workers, args.served_model, args.namespace)
     retargeting = any(value is not None for value in overrides)
     if retargeting:
@@ -250,6 +282,16 @@ if __name__ == "__main__":
         config.affinity_kv_pressure_threshold = args.kv_pressure_threshold
     if args.min_net_saving_ms is not None:
         config.affinity_min_net_saving_ms = args.min_net_saving_ms
+    if args.legacy_equal_cache:
+        config.affinity_legacy_equal_cache = True
+    if args.conditional_reload:
+        config.affinity_conditional_reload = True
+    if args.throughput_mode is not None:
+        config.affinity_throughput_mode = args.throughput_mode
+    if args.observe_engine_progress:
+        if not (config.affinity_ttft_priority and config.engine_state_offload_tiers):
+            parser.error("--observe-engine-progress requires native_ttft on tiered offload")
+        config.hbm_load_mode = "observe"
     config.validate()
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     with Path(args.output).open("x" if retargeting else "w", encoding="utf-8") as stream:

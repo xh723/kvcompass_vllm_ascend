@@ -59,7 +59,9 @@ def _prices(cfg, row):
             or not _close(used, match * belief)
             or ed > d
             or es > s
-            or not -1e-6 <= used - ed - es <= h + 1e-6
+            or not -1e-6
+            <= used - ed - es
+            <= (h or (floor_hbm if cfg.affinity_conditional_reload else 0)) + 1e-6
         ):
             raise ValueError("inconsistent expected tokens")
         dram = cfg.gamma_ms_per_token * ed

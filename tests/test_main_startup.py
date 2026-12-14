@@ -15,7 +15,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_inspection_scheduler_starts_without_external_compression_modules(monkeypatch):
+@pytest.mark.parametrize(
+    "offload,ssd", [(False, None), (False, "1"), (True, None), (True, "0"), (True, "1"), (True, "false")]
+)
+def test_inspection_scheduler_starts_without_external_compression_modules(monkeypatch, offload, ssd):
     class NoCompressionImports:
         def find_spec(self, fullname, path=None, target=None):
             if "oscar" in fullname.lower():
@@ -31,7 +34,17 @@ def test_inspection_scheduler_starts_without_external_compression_modules(monkey
     monkeypatch.setenv("KVCOMPASS_GLOBAL_DP_SIZE", "2")
     monkeypatch.setenv("KVCOMPASS_HYBRID_RETENTION", "observe")
     monkeypatch.setenv("KVCOMPASS_CACHE_REPLACEMENT", "native")
-    monkeypatch.setenv("KVCOMPASS_ENGINE_STATE_ENABLED", "0")
+    for flag in ("ENABLED", "OFFLOAD", "OFFLOAD_TIERS"):
+        monkeypatch.setenv(f"KVCOMPASS_ENGINE_STATE_{flag}", "1" if offload else "0")
+    monkeypatch.setenv("KVCOMPASS_ENGINE_STATE_DRAM", "0")
+    if ssd is None:
+        monkeypatch.delenv("KVCOMPASS_ENGINE_STATE_SSD", raising=False)
+    else:
+        monkeypatch.setenv("KVCOMPASS_ENGINE_STATE_SSD", ssd)
+    installed = []
+    monkeypatch.setattr(
+        "kvcompass_ascend.engine_observer.install_engine_state", lambda _, record: installed.append(record)
+    )
     emitted = []
 
     class Pool:
@@ -95,6 +108,11 @@ def test_inspection_scheduler_starts_without_external_compression_modules(monkey
     monkeypatch.setitem(sys.modules, "kvcompass_ascend.diagnostics", None)
     monkeypatch.delitem(sys.modules, "kvcompass_ascend.diagnostics")
     module = importlib.import_module("kvcompass_ascend.diagnostics")
+    if ssd == "false":
+        with pytest.raises(ValueError, match="KVCOMPASS_ENGINE_STATE_SSD"):
+            module.InspectAsyncScheduler()
+        assert not installed
+        return
     scheduler = module.InspectAsyncScheduler()
     assert scheduler.kv_cache_manager.block_pool._kvcompass_event_adapter_installed
     fmt, payload = emitted[-1]
@@ -104,6 +122,12 @@ def test_inspection_scheduler_starts_without_external_compression_modules(monkey
     assert "oscar" not in layout
     assert layout["dp_size"] == 1 and layout["dp_size_scope"] == "engine_process"
     assert layout["global_dp_size"] == 2 and layout["global_dp_size_source"] == "launcher_environment"
+    if offload:
+        assert layout["engine_state_offload_tiers"] is True
+        assert layout["engine_state_ssd"] is (ssd != "0")
+        assert installed[0]["engine_state_ssd"] is layout["engine_state_ssd"]
+    else:
+        assert "engine_state_ssd" not in layout and not installed
 
 
 @pytest.fixture

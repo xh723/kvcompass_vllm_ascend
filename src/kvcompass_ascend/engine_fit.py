@@ -7,7 +7,7 @@ from collections import Counter, defaultdict
 from .config import strict_json
 from .engine_load import RELOAD_ACCOUNTING, external_reload_ms, scope_reason
 from .engine_state import contract_digest
-from .journal_fit import error_summary, fit_rank
+from .journal_fit import error_summary, fit_rank, vector
 
 
 def _validate_accounting(cfg, features):
@@ -121,6 +121,27 @@ def read_trial(entry, cfg, base):
             for row in features["per_rank"]
         ):
             raise ValueError("invalid source cost features")
+        residual = cfg.beta_ms_per_token[rank] * (length - cached) + reload_ms
+        observation = {}
+        if cfg.affinity_ttft_priority:
+            # Compare the two queues using identical *dispatch* evidence. A
+            # realized external hit cannot identify its medium, and using it
+            # as the residual leaks post-dispatch information into validation.
+            forecast = dispatch.get("engine_load_forecast")
+            if not forecast or forecast.get("available") is not True:
+                excluded["shadow_unavailable"] += 1
+                continue
+            if forecast.get("mode") != "observe" or forecast.get("calibrated") is not False:
+                raise ValueError("need uncalibrated admission observations")
+            residual = vector(forecast, "request_ms", cfg.workers)[rank]
+            old = vector(forecast, "legacy_first_token_estimates_ms", cfg.workers)[rank]
+            queue = vector(dispatch["decision"], "queue_ms", cfg.workers)[rank]
+            if not math.isclose(old, queue + residual, abs_tol=1e-6):
+                raise ValueError("shadow legacy estimate differs from dispatch")
+            observation = dict(
+                legacy_ms=old,
+                decode_elapsed_ms=(finish["monotonic_ns"] - first["monotonic_ns"]) / 1e6,
+            )
         samples.append(
             dict(
                 rank=rank,
@@ -130,7 +151,8 @@ def read_trial(entry, cfg, base):
                 work=[r["prefill_work_ms"] for r in features["per_rank"]],
                 decode=[r["decode_count"] for r in features["per_rank"]],
                 y=(first["monotonic_ns"] - dispatch["monotonic_ns"]) / 1e6,
-                residual_ms=cfg.beta_ms_per_token[rank] * (length - cached) + reload_ms,
+                residual_ms=residual,
+                **observation,
             )
         )
     return dict(
@@ -162,6 +184,7 @@ def fit(train, validation, cfg, *, min_train=24, min_validation=12):
     output_tokens = next(iter(output_lengths))
     model = dict(
         schema="engine-load-v1",
+        **({"shadow_only": True} if cfg.affinity_ttft_priority else {}),
         reload_accounting=RELOAD_ACCOUNTING,
         namespace=cfg.namespace,
         served_model=cfg.served_model,
@@ -203,9 +226,11 @@ def fit(train, validation, cfg, *, min_train=24, min_validation=12):
     candidate = copy.deepcopy(cfg)
     candidate.hbm_load_model = model
     errors, reference, per_rank, excluded = [], [], [], Counter()
+    legacy_errors = []
     val_samples = [row for trial in validation for row in trial["samples"]]
     for rank in range(cfg.workers):
         current, constant = [], []
+        observed = []
         for row in val_samples:
             if row["rank"] != rank:
                 continue
@@ -223,6 +248,8 @@ def fit(train, validation, cfg, *, min_train=24, min_validation=12):
             )
             current.append(abs(estimate - row["y"]))
             constant.append(abs(baseline[rank] + row["residual_ms"] - row["y"]))
+            if cfg.affinity_ttft_priority:
+                observed.append(row)
         if len(current) < min_validation:
             raise ValueError("insufficient in-scope independent validation observations")
         a, b = error_summary(current), error_summary(constant)
@@ -235,6 +262,21 @@ def fit(train, validation, cfg, *, min_train=24, min_validation=12):
                 accepted=a["mae_ms"] <= b["mae_ms"] * 1.1 + 5,
             )
         )
+        if observed:
+            legacy = [abs(row["legacy_ms"] - row["y"]) for row in observed]
+            legacy_errors.extend(legacy)
+            rank_report = per_rank[-1]
+            rank_report["legacy"] = error_summary(legacy)
+            rank_report["accepted"] &= a["mae_ms"] <= rank_report["legacy"]["mae_ms"] * 1.1 + 5
+            rank_report["mean_decode_occupancy"] = math.fsum(r["decode"][rank] for r in observed) / len(
+                observed
+            )
+            rank_report["mean_first_to_finish_ms"] = math.fsum(
+                r["decode_elapsed_ms"] for r in observed
+            ) / len(observed)
+            rank_report["waiting_remote_at_arrival"] = sum(
+                r["features"]["per_rank"][rank]["waiting_remote_kv_requests"] > 0 for r in observed
+            )
         errors.extend(current)
         reference.extend(constant)
     total = sum(t["total"] for t in validation)
@@ -246,12 +288,18 @@ def fit(train, validation, cfg, *, min_train=24, min_validation=12):
         and all(r["accepted"] for r in per_rank)
         and a["mae_ms"] <= b["mae_ms"] * 0.9
     )
+    comparison = {}
+    if legacy_errors:
+        legacy = error_summary(legacy_errors)
+        accepted &= legacy["mae_ms"] > 1e-9 and a["mae_ms"] <= legacy["mae_ms"] * 0.9
+        comparison = dict(legacy=legacy, shadow_only=True, residual_source="dispatch_quote")
     model["accepted"] = accepted
     return model, dict(
         accepted=accepted,
         coverage=coverage,
         candidate=a,
         constant=b,
+        **comparison,
         per_rank=per_rank,
         excluded=dict(excluded),
         scope="Independent prediction validation on executed ranks only; "

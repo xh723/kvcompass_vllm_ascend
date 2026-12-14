@@ -35,7 +35,7 @@ from .inflight_coalesce import (
     resolve_coalesce_block_size,
 )
 from .native_build import save_progress
-from .native_gain import check_coalesced_rank
+from .native_gain import check_coalesced_rank, throughput_projection
 from .policy import RouterPolicy
 from .prefix_learning import PrefixLearning
 from .prefix_opportunity import sketch
@@ -213,6 +213,7 @@ class InProcessRuntime:
             prefix_learning_alignment=prefix_learning_alignment,
             coalesce_guard_revision=1,
             coalesce_target_revision=1,
+            pairwise_balance_revision=1,
         )
 
     def emit(self, kind, **fields):
@@ -363,7 +364,12 @@ class InProcessRuntime:
             ]
         decision = None
         self.policy.current_output_tokens = getattr(request.sampling_params, "max_tokens", None)
-        engine_features = self.policy.collect_engine_features() if self.cfg.hbm_load_mode != "off" else None
+        observe_q = self.cfg.hbm_load_mode == "observe" and self.cfg.affinity_ttft_priority
+        engine_features = (
+            self.policy.collect_engine_features()
+            if self.cfg.hbm_load_mode != "off" and not observe_q
+            else None
+        )
         self.policy.engine_forecast = None
         admission = None
         native_view = None
@@ -400,12 +406,24 @@ class InProcessRuntime:
                         if learning["reason"] == "eligible" and self.prefix_learning_mode == "active":
                             learning_override, gate = learning["candidate_rank"], None
                     elif self.inflight_coalescer is not None and coalesce_checkpoints:
-                        no_rank_cache_diff = (
-                            len(set(decision.matches)) == 1
-                            and len(set(decision.tiers)) == 1
-                            and decision.tiers[0] in (NONE, DRAM, SSD)
-                            and (not decision.tier_quotes or len(set(decision.tier_quotes)) == 1)
-                        )
+                        allowed_peers = None
+                        if self.cfg.pairwise_balance:
+                            peers = (admission or {}).get("queue_peers", [])
+                            no_rank_cache_diff = bool(
+                                peers
+                                and native_view
+                                and decision.tiers[native_view["rank"]] in (NONE, DRAM, SSD)
+                                and (gate is not None or admission["candidate_basis"] == "queue_only")
+                            )
+                            if no_rank_cache_diff:
+                                allowed_peers = {native_view["rank"], *peers}
+                        else:
+                            no_rank_cache_diff = (
+                                len(set(decision.matches)) == 1
+                                and len(set(decision.tiers)) == 1
+                                and decision.tiers[0] in (NONE, DRAM, SSD)
+                                and (not decision.tier_quotes or len(set(decision.tier_quotes)) == 1)
+                            )
                         if no_rank_cache_diff and (
                             gate
                             in (
@@ -427,10 +445,14 @@ class InProcessRuntime:
                                 def avoided_cost_fn(depth):
                                     return decision.avoided_prefix_ms(self.cfg, native_rank, depth)
 
+                            throughput = (admission or {}).get("throughput")
+                            priority_costs = (throughput or {}).get("cost_ms")
                             coalesce = self.inflight_coalescer.recommend(
                                 coalesce_checkpoints,
                                 native_view,
                                 unhealthy_ranks=unhealthy,
+                                allowed_peers=allowed_peers,
+                                priority_costs=priority_costs,
                                 prefill_work_ms=self.policy.phase_load.get("prefill_work_ms"),
                                 avoided_cost_fn=avoided_cost_fn,
                                 local_target_fn=lambda depth: coalesce_local_target(
@@ -441,6 +463,7 @@ class InProcessRuntime:
                                     native_view,
                                     rank,
                                     (admission or {}).get("unpriced_estimates_ms"),
+                                    throughput,
                                 ),
                                 now=now,
                             )
@@ -454,8 +477,13 @@ class InProcessRuntime:
                                     and (admission or {}).get("candidate_basis") == "queue_only"
                                     and (
                                         peer_gate
-                                        or coalesce["unpriced_net_saving_ms"]
-                                        < admission["estimated_net_saving_ms"]
+                                        or (
+                                            priority_costs[coalesce["candidate_rank"]]
+                                            > priority_costs[admission["candidate_rank"]]
+                                            if priority_costs is not None
+                                            else coalesce["unpriced_net_saving_ms"]
+                                            < admission["estimated_net_saving_ms"]
+                                        )
                                     )
                                 ):
                                     coalesce.update(peer_reason="eligible", reason="queue_preferred")
@@ -486,6 +514,41 @@ class InProcessRuntime:
         candidate_override = override
         if self.passthrough and override is not None:
             override, gate = None, "passthrough"
+        # Both observers run after the dispatch decision and its time budget.
+        # The incoming request is not in the phase ledger until dispatched().
+        if (
+            decision is not None
+            and self.cfg.affinity_throughput_mode == "observe"
+            and (admission or {}).get("rank_gates")
+        ):
+            try:
+                admission["throughput"] = throughput_projection(
+                    self.cfg,
+                    decision.to_dict(),
+                    native_view,
+                    len(request.prompt_token_ids),
+                    self.policy.phase_load.get("decode_counts"),
+                    admission,
+                )
+            except Exception as exc:
+                admission["throughput"] = dict(available=False, reason=type(exc).__name__)
+                self.counters["throughput_shadow_errors"] += 1
+        if observe_q and decision is not None:
+            from .engine_load import shadow_forecast
+
+            try:
+                engine_features = self.policy.collect_engine_features()
+                self.policy.engine_forecast = shadow_forecast(
+                    self.cfg,
+                    engine_features,
+                    decision,
+                    len(request.prompt_token_ids),
+                    self.policy.current_output_tokens,
+                )
+            except Exception as exc:
+                engine_features = None
+                self.policy.engine_forecast = dict(available=False, reason=type(exc).__name__)
+                self.counters["progress_shadow_errors"] += 1
         return {
             "request_id": request.request_id,
             "external_request_id": getattr(request, "external_req_id", None),
@@ -565,6 +628,16 @@ class InProcessRuntime:
                 self.counters["active_without_native_preview"] += 1
             if record["admission"] is not None:
                 self.counters["admission_" + (record["admission"]["gate"] or "accepted")] += 1
+                projection = record["admission"].get("throughput")
+                if projection:
+                    if projection["available"]:
+                        self.counters["throughput_evaluated"] += 1
+                        if projection["q_override"] != projection["proposed_override"]:
+                            self.counters["throughput_ordinary_changes"] += 1
+                        if projection["vetoed"]:
+                            self.counters["throughput_requests_with_veto"] += 1
+                    else:
+                        self.counters["throughput_missing_load"] += 1
                 if (
                     self.cfg.affinity_ttft_priority
                     and routing_mode == "active"
@@ -573,6 +646,8 @@ class InProcessRuntime:
                     self.counters["ttft_reranked" if rank != decision.rank else "ttft_kept_price_rank"] += 1
                     if record["admission"].get("candidate_basis") == "queue_only":
                         self.counters["ttft_queue_only_redirects"] += 1
+                        if record["admission"].get("all_ranks_equal") is False:
+                            self.counters["pairwise_queue_redirects"] += 1
             if coalesce and coalesce["reason"] == "eligible":
                 self.counters["inflight_coalesce_eligible"] += 1
                 applied = changed is True and record["override_rank"] == rank == coalesce["candidate_rank"]
@@ -884,6 +959,15 @@ class InProcessRuntime:
             "prefill_reservation_release": self.cfg.prefill_reservation_release,
             "affinity_admission": {
                 "mode": admission_mode(self.cfg),
+                **(
+                    dict(
+                        pairwise_balance=self.cfg.pairwise_balance,
+                        conditional_reload=self.cfg.affinity_conditional_reload,
+                        throughput_mode=self.cfg.affinity_throughput_mode,
+                    )
+                    if self.cfg.shared_offload
+                    else {}
+                ),
                 **(
                     {"balance_equal_cache": self.cfg.affinity_balance_equal_cache}
                     if self.cfg.affinity_ttft_priority

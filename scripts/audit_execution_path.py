@@ -3,12 +3,13 @@
 import argparse
 import json
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
+from dataclasses import replace
 from pathlib import Path
 
 from kvcompass_ascend.config import Config
 from kvcompass_ascend.events import coalesce_local_target
-from kvcompass_ascend.native_gain import check_coalesced_rank, native_gain_evidence
+from kvcompass_ascend.native_gain import check_coalesced_rank, native_gain_evidence, throughput_projection
 
 
 def assess(cfg, rows, status, require_passthrough=False):
@@ -28,6 +29,13 @@ def assess(cfg, rows, status, require_passthrough=False):
         r.get("config_sha256") != cfg.fingerprint() for r in (start, status)
     ):
         raise ValueError("config/status/journal identity differs")
+    revision = start.get("pairwise_balance_revision", 0)
+    if type(revision) is not int or revision not in (0, 1):
+        raise ValueError("unknown pairwise balance revision")
+    if not revision and cfg.pairwise_balance:
+        if cfg.affinity_throughput_mode != "off" or cfg.affinity_conditional_reload:
+            raise ValueError("unversioned journal cannot use throughput or conditional reload")
+        cfg = replace(cfg, affinity_legacy_equal_cache=True)
     dispatches, finishes = defaultdict(list), defaultdict(list)
     for row in rows:
         if row.get("type") == "dispatch":
@@ -36,6 +44,7 @@ def assess(cfg, rows, status, require_passthrough=False):
             finishes[row["request_id"]].append(row)
     overrides, mismatches, gains, missing_preview = [], [], [], 0
     coalesced = []
+    projections, projection_errors = Counter(), []
     local_targets = defaultdict(int)
     for events in dispatches.values():
         row = events[0]
@@ -55,6 +64,39 @@ def assess(cfg, rows, status, require_passthrough=False):
         )
         unavailable = (row.get("admission") or {}).get("unavailable_ranks", ())
         work = row.get("load_snapshot", {}).get("prefill_work_ms")
+        decode = row.get("load_snapshot", {}).get("decode_counts")
+        logged = row.get("admission") or {}
+        if cfg.affinity_throughput_mode != "off" and (logged.get("rank_gates") or logged.get("throughput")):
+            try:
+                evidence = native_gain_evidence(
+                    cfg,
+                    row["decision"],
+                    native,
+                    row["prompt_tokens"],
+                    unavailable=unavailable,
+                    prefill_work_ms=work,
+                    decode_counts=decode,
+                )
+                projection = evidence.get("throughput") or throughput_projection(
+                    cfg, row["decision"], native, row["prompt_tokens"], decode, evidence
+                )
+                if (
+                    projection != logged.get("throughput")
+                    or evidence["rank_gates"] != logged["rank_gates"]
+                    or evidence["candidate_rank"] != logged["candidate_rank"]
+                    or evidence["gate"] != logged["gate"]
+                ):
+                    raise ValueError("throughput evidence drift")
+                if not projection["available"]:
+                    projections["missing_load"] += 1
+                else:
+                    projections["evaluated"] += 1
+                    projections["changed_ordinary_override"] += (
+                        projection["q_override"] != projection["proposed_override"]
+                    )
+                    projections["requests_with_veto"] += bool(projection["vetoed"])
+            except (ValueError, TypeError, KeyError, IndexError):
+                projection_errors.append(row["request_id"])
         if row.get("override_rank") is not None and hint.get("reason") == "eligible":
             try:
                 valid = row["dispatch_rank"] not in unavailable
@@ -80,16 +122,27 @@ def assess(cfg, rows, status, require_passthrough=False):
                             local_targets["text_short_but_target_met"] += target <= local < depth
                 if guard_revision:
                     estimates = None
+                    throughput = None
                     if strict:
-                        estimates = native_gain_evidence(
+                        evidence = native_gain_evidence(
                             cfg,
                             row["decision"],
                             native,
                             row["prompt_tokens"],
                             unavailable=unavailable,
                             prefill_work_ms=work,
-                        )["unpriced_estimates_ms"]
-                    gate, saving = check_coalesced_rank(cfg, native, row["dispatch_rank"], estimates)
+                            decode_counts=decode,
+                        )
+                        estimates = evidence["unpriced_estimates_ms"]
+                        throughput = evidence.get("throughput")
+                        if cfg.pairwise_balance:
+                            valid &= row["dispatch_rank"] in evidence["queue_peers"]
+                        if evidence["gate"] is None and evidence.get("candidate_basis") == "queue_only":
+                            costs = throughput["cost_ms"] if throughput else estimates
+                            valid &= costs[row["dispatch_rank"]] <= costs[evidence["candidate_rank"]]
+                    gate, saving = check_coalesced_rank(
+                        cfg, native, row["dispatch_rank"], estimates, throughput
+                    )
                     valid &= gate is None and hint["final_gate"] is None
                     if strict:
                         valid &= math.isclose(hint["unpriced_net_saving_ms"], saving, abs_tol=1e-6)
@@ -118,6 +171,7 @@ def assess(cfg, rows, status, require_passthrough=False):
                     row["prompt_tokens"],
                     unavailable=unavailable,
                     prefill_work_ms=work,
+                    decode_counts=decode,
                 )
                 reported = row["admission"]["estimated_net_saving_ms"]
                 valid = evidence["gate"] is None and math.isclose(
@@ -186,8 +240,24 @@ def assess(cfg, rows, status, require_passthrough=False):
         and all(status.get("counters", {}).get(k, 0) == 0 for k in ("journal_dropped", "observer_errors")),
         native_fallback_matches_preview=not mismatches,
         active_gain_contract=all(r["valid"] for r in gains),
+        throughput_contract=not projection_errors,
         coalescing_contract=all(r["valid"] for r in coalesced),
     )
+    if cfg.affinity_throughput_mode != "off":
+        counters = status.get("counters", {})
+        checks["throughput_observed"] = (
+            projections["evaluated"] > 0
+            and counters.get("throughput_shadow_errors", 0) == 0
+            and all(
+                counters.get("throughput_" + counter, 0) == projections[metric]
+                for counter, metric in (
+                    ("evaluated", "evaluated"),
+                    ("ordinary_changes", "changed_ordinary_override"),
+                    ("requests_with_veto", "requests_with_veto"),
+                    ("missing_load", "missing_load"),
+                )
+            )
+        )
     if require_passthrough:
         checks["verified_passthrough"] = bool(
             start.get("passthrough") is True
@@ -205,6 +275,9 @@ def assess(cfg, rows, status, require_passthrough=False):
         fallback_preview_missing=missing_preview,
         fallback_preview_mismatches=mismatches,
         gain_contract=gains,
+        throughput=dict(projections),
+        throughput_errors=projection_errors,
+        pairwise_balance_revision=revision,
         coalesce_guard_revision=guard_revision,
         coalesce_target_revision=target_revision,
         coalesced_local_targets=dict(local_targets),

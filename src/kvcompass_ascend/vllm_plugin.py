@@ -166,6 +166,22 @@ def install(cls, factory, *, eager=False):
     return True
 
 
+def _validate_state_env(cfg):
+    fields = (
+        "engine_state_enabled",
+        "engine_state_offload",
+        "engine_state_dram",
+        "engine_state_offload_tiers",
+    )
+    if cfg.engine_state_offload_tiers:
+        fields += ("engine_state_ssd",)
+    for field in fields:
+        env_name = f"KVCOMPASS_{field.upper()}"
+        value = os.environ.get(env_name)
+        if value is not None and value != str(int(getattr(cfg, field))):
+            raise ValueError(f"{env_name} must match {field} in KVCOMPASS_INPROCESS_CONFIG")
+
+
 def register():
     mode = os.environ.get("KVCOMPASS_INPROCESS_MODE", "off")
     if mode == "off":
@@ -186,11 +202,7 @@ def register():
 
             try:
                 cfg = Config.load(os.environ["KVCOMPASS_INPROCESS_CONFIG"])
-                for field in ("engine_state_enabled", "engine_state_offload", "engine_state_dram"):
-                    env_name = f"KVCOMPASS_{field.upper()}"
-                    value = os.environ.get(env_name)
-                    if value is not None and value != str(int(getattr(cfg, field))):
-                        raise ValueError(f"{env_name} must match {field} in KVCOMPASS_INPROCESS_CONFIG")
+                _validate_state_env(cfg)
                 state = InProcessRuntime(
                     cfg,
                     os.environ.get("KVCOMPASS_INPROCESS_LOG", f"logs/inprocess_{mode}.jsonl"),
@@ -207,10 +219,18 @@ def register():
                     prefix_learning_alignment=int(os.environ.get("KVCOMPASS_PREFIX_LEARNING_ALIGNMENT", "0")),
                     inflight_coalesce=os.environ.get("KVCOMPASS_INFLIGHT_COALESCE", "0") == "1",
                     inflight_coalesce_block=int(os.environ.get("KVCOMPASS_INFLIGHT_COALESCE_BLOCK", "0")),
-                    inflight_coalesce_min_blocks=int(os.environ.get("KVCOMPASS_INFLIGHT_COALESCE_MIN_BLOCKS", "4")),
-                    inflight_coalesce_max_skew=int(os.environ.get("KVCOMPASS_INFLIGHT_COALESCE_MAX_SKEW", "2")),
-                    inflight_coalesce_ttl_s=float(os.environ.get("KVCOMPASS_INFLIGHT_COALESCE_TTL_S", "30.0")),
-                    inflight_coalesce_grace_s=float(os.environ.get("KVCOMPASS_INFLIGHT_COALESCE_GRACE_S", "2.0")),
+                    inflight_coalesce_min_blocks=int(
+                        os.environ.get("KVCOMPASS_INFLIGHT_COALESCE_MIN_BLOCKS", "4")
+                    ),
+                    inflight_coalesce_max_skew=int(
+                        os.environ.get("KVCOMPASS_INFLIGHT_COALESCE_MAX_SKEW", "2")
+                    ),
+                    inflight_coalesce_ttl_s=float(
+                        os.environ.get("KVCOMPASS_INFLIGHT_COALESCE_TTL_S", "30.0")
+                    ),
+                    inflight_coalesce_grace_s=float(
+                        os.environ.get("KVCOMPASS_INFLIGHT_COALESCE_GRACE_S", "2.0")
+                    ),
                     inflight_coalesce_prefill_tolerance=float(
                         os.environ.get("KVCOMPASS_INFLIGHT_COALESCE_PREFILL_TOLERANCE", "1.5")
                     ),

@@ -33,6 +33,9 @@ def test_existing_controls_keep_their_default_semantics_and_canonical_fingerprin
     original.pop("affinity_min_net_saving_ms")
     original.pop("affinity_ttft_priority")
     original.pop("affinity_balance_equal_cache")
+    original.pop("affinity_legacy_equal_cache")
+    original.pop("affinity_conditional_reload")
+    original.pop("affinity_throughput_mode")
     for name in (
         "engine_state_offload",
         "engine_state_host",

@@ -43,6 +43,9 @@ log() { echo "[$(date '+%F %T')] $*"; }
 die() { echo "[$(date '+%F %T')] ERROR: $*" >&2; exit 1; }
 
 # ---------------------------- 前置检查 ---------------------------------------
+# 仅控制 EngineState 观测范围。DRAM-only 还需在 MemCache 关闭 storage.enabled。
+export KVCOMPASS_ENGINE_STATE_SSD="${KVCOMPASS_ENGINE_STATE_SSD:-1}"
+[[ "${KVCOMPASS_ENGINE_STATE_SSD}" =~ ^[01]$ ]] || die "KVCOMPASS_ENGINE_STATE_SSD 必须为 0 或 1"
 [ -f "${MMC_META_CONFIG_PATH}" ]  || die "找不到 ${MMC_META_CONFIG_PATH}，请先安装 memcache_hybrid"
 [ -f "${MMC_LOCAL_CONFIG_PATH}" ] || die "找不到 ${MMC_LOCAL_CONFIG_PATH}，请先安装 memcache_hybrid"
 [ -f /usr/local/memfabric_hybrid/set_env.sh ] || die "找不到 memfabric set_env.sh"
@@ -175,7 +178,7 @@ if [ -n "${VLLM_PLUGINS:-}" ]; then
 fi
 
 # ---------------------------- 启动 vLLM 0.30.0+ ------------------------------
-log "启动 vLLM：${SERVED_NAME} @ :${VLLM_PORT}（DP${DP_SIZE} x TP${TP_SIZE}，mode=${KVCOMPASS_INPROCESS_MODE}，offload_tiers=${KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS}）"
+log "启动 vLLM：${SERVED_NAME} @ :${VLLM_PORT}（DP${DP_SIZE} x TP${TP_SIZE}，mode=${KVCOMPASS_INPROCESS_MODE}，offload_tiers=${KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS}，state_ssd=${KVCOMPASS_ENGINE_STATE_SSD}）"
 exec vllm serve "${MODEL_PATH}" \
     --served-model-name "${SERVED_NAME}" \
     --host 0.0.0.0 \

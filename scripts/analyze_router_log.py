@@ -388,6 +388,22 @@ def tier_routing_profile(rows):
             totals["quoted_requests"] += 1
             totals["shared_floor_selected"] += bool(quote.get("shared_floor_hbm"))
             totals["shared_floor_candidates"] += sum(bool(q.get("shared_floor_hbm")) for q in quotes if q)
+            conditional = [
+                i
+                for i, q in enumerate(quotes)
+                if q
+                and q.get("shared_floor_hbm")
+                and q["expected_tokens"] - q["expected_dram"] - q["expected_ssd"] > 1e-6
+            ]
+            totals["conditional_candidates"] += len(conditional)
+            totals["conditional_selected"] += rank in conditional
+            if rank in conditional:
+                totals["conditional_expected_local_tokens"] += (
+                    quote["expected_tokens"] - quote["expected_dram"] - quote["expected_ssd"]
+                )
+                totals["conditional_expected_external_tokens"] += (
+                    quote["expected_dram"] + quote["expected_ssd"]
+                )
             for name in ("hbm", "dram", "ssd"):
                 totals["predicted_" + name + "_tokens"] += quote[name]
             totals["mixed_predictions"] += bool(quote["hbm"] and (quote["dram"] or quote["ssd"]))
@@ -419,6 +435,7 @@ def tier_routing_profile(rows):
         if active and changed and row.get("explicit_rank") is None and type(rank) is int:
             if not applied and (admission or {}).get("candidate_basis") == "queue_only":
                 totals["queue_only_redirects"] += 1
+                totals["pairwise_queue_redirects"] += admission.get("all_ranks_equal") is False
             decision = row.get("decision") or {}
             relation = _cache_relation(decision, rank, native)
             queues = decision.get("queue_ms") or []
@@ -464,7 +481,10 @@ def tier_routing_profile(rows):
             coal["external_positive"] += external > 0
         if quote:
             h, d, s = quote["hbm"], quote["dram"], quote["ssd"]
-            predicted_mix, actual_mix = bool(h and (d or s)), bool(local and external)
+            predicted_mix, actual_mix = (
+                bool((h or rank in conditional) and (d or s)),
+                bool(local and external),
+            )
             if predicted_mix:
                 mixed["tp" if actual_mix else "fp"] += 1
             else:

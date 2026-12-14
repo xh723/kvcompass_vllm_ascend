@@ -130,6 +130,8 @@ class OffloadTierObserver:
         self.pool_scheduler = pool_scheduler
         self.store_scheduler = store_scheduler
         self.registry = registry
+        self.ssd_enabled = "SSD" in registry.media
+        self.ssd_filtered_blocks = 0
         self.keys = OffloadKeys(pool_scheduler, registry.layout)
         self.clock = clock
         self.ttl_s = float(ttl_s)
@@ -214,6 +216,8 @@ class OffloadTierObserver:
                 consecutive_failures=self.consecutive_failures,
                 last_error=self.last_error,
                 normalized_model_name=self.keys.normalized_name,
+                ssd_enabled=self.ssd_enabled,
+                ssd_filtered_blocks=self.ssd_filtered_blocks,
                 key_info_flag=MEMCACHE_ALL_MEDIA_FLAG,
                 per_group={
                     str(g): dict(
@@ -258,7 +262,7 @@ class OffloadTierObserver:
         self._non_gpu.pop(key, None)
 
     def reset_for_capacity(self):
-        """Called under registry.lock. The registry issues the two tier clears."""
+        """Called under registry.lock. The registry clears the contracted external tiers."""
         self._generation += 1
         self.capacity_resets += 1
         self._last_success = None
@@ -590,6 +594,12 @@ class OffloadTierObserver:
             live = self.tracked.get(key)
             if live is None or live["identity"] is not identity:
                 continue
+            # A stale or misconfigured backing store can still report an SSD
+            # shard. Revoke a previous CPU claim rather than retaining it or
+            # publishing a tier outside the engine contract.
+            if observed == "SSD" and not self.ssd_enabled:
+                observed = None
+                self.ssd_filtered_blocks += 1
             self._group_checked[key[0]] += 1
             self._group_results[key[0]][observed or "unconfirmed"] += 1
             if ssd_only:
@@ -642,9 +652,10 @@ class OffloadTierObserver:
         self._thread = threading.Thread(target=self._run, name="kvcompass-offload-tiers", daemon=True)
         self._thread.start()
         logger.info(
-            "KVCompass offload tiers: MemCache DRAM/SSD observer "
-            "(poll=%.2fs, batch=%d, ssd_media_type=%d, ttl=%.2fs, max_tracked=%d, "
+            "KVCompass offload tiers: MemCache observer (ssd_enabled=%s, "
+            "poll=%.2fs, batch=%d, ssd_media_type=%d, ttl=%.2fs, max_tracked=%d, "
             "shards=%s, key_info_flag=%d)",
+            self.ssd_enabled,
             self.poll_interval_s,
             self.batch_size,
             self.ssd_media_type,

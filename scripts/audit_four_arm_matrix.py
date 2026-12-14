@@ -22,6 +22,7 @@ from statistics import fmean
 
 REQUESTS = {"hit80": 228, "hit50": 233, "hit30": 190}
 ARMS = ("B1", "A1", "B2", "A3")
+ROUTING_PAIR = ("control", "candidate")
 PAIRS = (("B1", "A1"), ("B1", "B2"), ("B1", "A3"), ("A1", "A3"), ("B2", "A3"))
 LATENCIES = ("ttft", "tpot", "e2el")
 MEASURED = ["duration_s", "output_tok_s"] + [
@@ -34,10 +35,15 @@ COLUMNS = (
 ).split() + MEASURED
 
 
-def schedule(datasets, reps):
+def schedule(datasets, reps, *, routing_pair=False):
     """Rotate first arm and neighbours across repetitions and workloads."""
     for rep in range(1, reps + 1):
         for offset, dataset in enumerate(datasets):
+            if routing_pair:
+                order = ROUTING_PAIR if (rep + offset) % 2 else reversed(ROUTING_PAIR)
+                for arm in order:
+                    yield dataset, rep, arm
+                continue
             for step in (0, 1, 3, 2):
                 yield dataset, rep, ARMS[(step + rep - 1 + offset) % 4]
 
@@ -74,8 +80,13 @@ def measurements(row, prompt_tokens):
     return values
 
 
-def paired(arms):
-    changes = {f"{b}_vs_{a}": {m: 100 * (arms[b][m] / arms[a][m] - 1) for m in METRICS} for a, b in PAIRS}
+def paired(arms, *, routing_pair=False):
+    comparisons = (ROUTING_PAIR,) if routing_pair else PAIRS
+    changes = {
+        f"{b}_vs_{a}": {m: 100 * (arms[b][m] / arms[a][m] - 1) for m in METRICS} for a, b in comparisons
+    }
+    if routing_pair:
+        return dict(change_pct=changes)
     interaction = {m: (arms["A3"][m] - arms["A1"][m]) - (arms["B2"][m] - arms["B1"][m]) for m in METRICS}
     return dict(change_pct=changes, interaction=interaction)
 
@@ -100,12 +111,13 @@ def paired_spread(rows):
     return result
 
 
-def audit(stream, datasets=tuple(REQUESTS), reps=3):
+def audit(stream, datasets=tuple(REQUESTS), reps=3, *, routing_pair=False):
     reader = csv.DictReader(stream, strict=True)
     header = reader.fieldnames or []
     if len(header) != len(set(header)) or set(COLUMNS) - set(header):
         raise ValueError("duplicate or missing CSV columns, see --template")
-    expected = set(schedule(datasets, reps))
+    expected = set(schedule(datasets, reps, routing_pair=routing_pair))
+    arms = ROUTING_PAIR if routing_pair else ARMS
     epochs, records, fingerprints, inputs = set(), {}, {}, {}
     for raw in reader:
         try:
@@ -139,28 +151,38 @@ def audit(stream, datasets=tuple(REQUESTS), reps=3):
         raise ValueError("distinct datasets cannot share dataset_sha256")
     results = {}
     for ds in datasets:
-        runs = [{a: records[ds, i, a] for a in ARMS} for i in range(1, reps + 1)]
-        pairs = [paired(arms) for arms in runs]
+        runs = [{a: records[ds, i, a] for a in arms} for i in range(1, reps + 1)]
+        pairs = [paired(run, routing_pair=routing_pair) for run in runs]
+        aggregate = {
+            a: REQUESTS[ds] * 512 * reps / math.fsum(run[a]["duration_s"] for run in runs) for a in arms
+        }
         results[ds] = dict(
             dataset_sha256=fingerprints[ds],
             requests_per_trial=REQUESTS[ds],
             prompt_tokens_per_trial=inputs[ds],
             output_tokens_per_trial=REQUESTS[ds] * 512,
-            arm_means={a: means([run[a] for run in runs]) for a in ARMS},
+            arm_means={a: means([run[a] for run in runs]) for a in arms},
+            aggregate_output_tok_s=aggregate,
+            aggregate_output_change_pct={
+                f"{b}_vs_{a}": 100 * (aggregate[b] / aggregate[a] - 1)
+                for a, b in ((ROUTING_PAIR,) if routing_pair else PAIRS)
+            },
             paired_mean_change_pct={
                 k: means([p["change_pct"][k] for p in pairs]) for k in pairs[0]["change_pct"]
             },
             paired_spread={
                 k: paired_spread([p["change_pct"][k] for p in pairs]) for k in pairs[0]["change_pct"]
             },
-            mean_interaction=means([p["interaction"] for p in pairs]),
             per_rep={i: p for i, p in enumerate(pairs, 1)},
         )
+        if not routing_pair:
+            results[ds]["mean_interaction"] = means([p["interaction"] for p in pairs])
     return dict(
         passed=True,
         scope="CSV consistency using supplied epochs and hashes. No independent restart or accuracy check.",
-        interpretation="Positive throughput and negative time changes improve. "
-        "Interaction is (A3-A1)-(B2-B1) in original units. Means use trial summaries.",
+        interpretation="Higher output throughput is primary. Aggregate uses total output / total duration. "
+        "Report latency and paired direction separately. Passing certifies consistency only.",
+        routing_pair=routing_pair,
         screen_only=reps == 1,
         trials=len(records),
         cc=64,
@@ -180,6 +202,11 @@ def main():
     mode.add_argument("--input", type=Path, help="read the filled UTF-8 CSV")
     parser.add_argument("--output", type=Path, help="write JSON results to a new file instead of stdout")
     parser.add_argument("--datasets", nargs="+", choices=REQUESTS, default=list(REQUESTS))
+    parser.add_argument(
+        "--routing-pair",
+        action="store_true",
+        help="compare control vs candidate on one stack instead of a four-arm matrix",
+    )
     parser.add_argument("--reps", type=int, choices=(1, 3), default=3, help="use 1 for screening only")
     args = parser.parse_args()
     if len(set(args.datasets)) != len(args.datasets) or (args.template and args.output):
@@ -192,11 +219,11 @@ def main():
             with target.open("x", encoding="utf-8", newline="") as stream:
                 writer = csv.DictWriter(stream, fieldnames=COLUMNS)
                 writer.writeheader()
-                for dataset, rep, arm in schedule(args.datasets, args.reps):
+                for dataset, rep, arm in schedule(args.datasets, args.reps, routing_pair=args.routing_pair):
                     writer.writerow(dict(dataset=dataset, rep=rep, arm=arm))
             return
         with args.input.open(encoding="utf-8-sig", newline="") as stream:
-            report = audit(stream, args.datasets, args.reps)
+            report = audit(stream, args.datasets, args.reps, routing_pair=args.routing_pair)
         payload = json.dumps(report, indent=2, allow_nan=False)
         if target:
             with target.open("x", encoding="utf-8") as stream:

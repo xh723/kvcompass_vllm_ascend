@@ -72,6 +72,32 @@ def test_complete_paired_matrix_is_order_independent():
         matrix.audit(csv_text(rows))
 
 
+def test_routing_pair_uses_actual_fixed_work_and_keeps_reversals_visible():
+    rows = [r for r in fixtures(reps=3) if r["arm"] in ("A1", "A3")]
+    for r in rows:
+        r["arm"] = "control" if r["arm"] == "A1" else "candidate"
+        if r["rep"] == 3 and r["arm"] == "candidate":
+            r.update(duration_s=r["output_tokens"] / 900, output_tok_s=900)
+    results = matrix.audit(csv_text(rows), ["hit80"], routing_pair=True)
+    assert results["trials"] == 6
+    ds = results["datasets"]["hit80"]
+    assert ds["paired_spread"]["candidate_vs_control"]["output_tok_s"]["improved"] == 2
+    assert ds["aggregate_output_change_pct"]["candidate_vs_control"] < 0
+    assert "mean_interaction" not in ds
+    assert [arm for _, _, arm in matrix.schedule(["hit80"], 3, routing_pair=True)] == [
+        "control",
+        "candidate",
+        "candidate",
+        "control",
+        "control",
+        "candidate",
+    ]
+    rows[0]["succeeded"] -= 1
+    rows[0]["output_tokens"] -= 512
+    with pytest.raises(ValueError, match="succeeded"):
+        matrix.audit(csv_text(rows), ["hit80"], routing_pair=True)
+
+
 @pytest.mark.parametrize(
     "field,bad",
     [

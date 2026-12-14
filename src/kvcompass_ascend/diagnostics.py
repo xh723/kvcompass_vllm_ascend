@@ -143,10 +143,16 @@ class InspectAsyncScheduler(AsyncScheduler):
         if state_offload_tiers == "1":
             if state_offload != "1" or state_dram == "1":
                 raise ValueError(
-                    "KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS requires KVCOMPASS_ENGINE_STATE_OFFLOAD=1 and DRAM=0"
+                    "KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS requires "
+                    "KVCOMPASS_ENGINE_STATE_OFFLOAD=1 and DRAM=0"
                 )
+            # AscendStore may expose shared MemCache DRAM with DirStore disabled.
+            # This switch scopes observation only. MemCache owns storage.enabled.
+            state_ssd = os.environ.get("KVCOMPASS_ENGINE_STATE_SSD", "1")
+            if state_ssd not in ("0", "1"):
+                raise ValueError("KVCOMPASS_ENGINE_STATE_SSD must be 0/1")
             record["engine_state_offload_tiers"] = True
-            record["engine_state_ssd"] = True
+            record["engine_state_ssd"] = state_ssd == "1"
         if state_dram == "1":
             if not record["engine_state_enabled"] or state_offload == "1":
                 raise ValueError("KVCOMPASS_ENGINE_STATE_DRAM requires EngineState and offload HBM scope off")

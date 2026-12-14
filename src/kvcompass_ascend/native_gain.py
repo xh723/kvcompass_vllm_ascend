@@ -19,6 +19,21 @@ def _quoted_reload(cfg, decision, rank, reused):
         raise ValueError("tier quote shape differs from workers")
     quote = quotes[rank]
     counts = [quote[k] for k in ("hbm", "dram", "ssd")]
+    floor = quote.get("shared_floor_hbm", 0)
+    if (
+        type(floor) is not int
+        or not 0 <= floor <= decision["matches"][rank]
+        or (
+            floor
+            and (
+                counts[0]
+                or (counts[1] and cfg.cpu_scope != "shared")
+                or (counts[2] and cfg.ssd_scope != "shared")
+            )
+        )
+    ):
+        raise ValueError("invalid shared coverage")
+    local_limit = counts[0] or (floor if cfg.affinity_conditional_reload else 0)
     d, s = quote["expected_dram"], quote["expected_ssd"]
     cost = reload_cost_ms(cfg, DRAM, d) + reload_cost_ms(cfg, SSD, s)
     if (
@@ -26,7 +41,7 @@ def _quoted_reload(cfg, decision, rank, reused):
         or sum(counts) != decision["matches"][rank]
         or not math.isclose(quote["expected_tokens"], reused, abs_tol=1e-8)
         or not (0 <= d <= counts[1] and 0 <= s <= counts[2])
-        or not -1e-8 <= reused - d - s <= counts[0] + 1e-8
+        or not -1e-8 <= reused - d - s <= local_limit + 1e-8
         or not math.isclose(quote["reload_ms"], cost, abs_tol=1e-8)
         or not math.isfinite(cost)
         or cost < 0
@@ -43,7 +58,7 @@ def pressure_veto(cfg, native_view, rank):
     )
 
 
-def check_coalesced_rank(cfg, native_view, rank, estimates):
+def check_coalesced_rank(cfg, native_view, rank, estimates, throughput=None):
     """Recheck the final rank. A matching request digest proves no future local hit."""
     if cfg.affinity_native_pressure_guard and pressure_veto(cfg, native_view, rank):
         return "coalesce_kv_pressure", None
@@ -61,6 +76,12 @@ def check_coalesced_rank(cfg, native_view, rank, estimates):
     floor = cfg.affinity_min_net_saving_ms or 0
     if saving <= floor or (cfg.affinity_balance_equal_cache and not _lower_cost(floor, saving)):
         return "coalesce_no_latency_advantage", saving
+    if cfg.affinity_throughput_mode == "active":
+        if not throughput or not throughput.get("available"):
+            return "coalesce_missing_load", saving
+        costs = throughput["cost_ms"]
+        if not _lower_cost(costs[rank], costs[native_view["rank"]]):
+            return "coalesce_decode_pressure", saving
     return None, saving
 
 
@@ -74,7 +95,76 @@ def _equal_cache(decision):
     return quotes is None or all(q == quotes[0] for q in quotes)
 
 
-def native_gain_evidence(cfg, decision, native_view, prompt_tokens, *, unavailable=(), prefill_work_ms=None):
+def _same_price(decision, rank, native):
+    """Directional equality. Never trade away unpriced local evidence to balance a queue."""
+    if any(decision[k][rank] != decision[k][native] for k in ("matches", "tiers")):
+        return False
+    if not decision["matches"][rank]:
+        return True
+    if decision["effective_belief"][rank] != decision["effective_belief"][native]:
+        return False
+    quotes = decision.get("tier_quotes")
+    if not quotes:
+        return False
+    a, b = quotes[rank], quotes[native]
+    return a.get("shared_floor_hbm", 0) >= b.get("shared_floor_hbm", 0) and all(
+        a[k] == b[k]
+        for k in ("hbm", "dram", "ssd", "expected_tokens", "expected_dram", "expected_ssd", "reload_ms")
+    )
+
+
+def throughput_projection(cfg, decision, view, prompt_tokens, decode_counts, admission):
+    """Ordinary Q overrides only. Score lost decode opportunity, not measured TTFT.
+
+    A full rank of decoding streams exposes one extra prefill-equivalent
+    of concurrent work. Normalize by the mean number of in-flight requests
+    per replica at dispatch. Async external reads aren't compute interruptions.
+    """
+    native = view["rank"]
+    inflight = view.get("inflight")
+    if any(
+        not isinstance(v, (tuple, list))
+        or len(v) != cfg.workers
+        or any(type(n) is not int or n < 0 for n in v)
+        for v in (inflight, decode_counts)
+    ):
+        return dict(available=False, reason="missing_load")
+    if any(d > n for d, n in zip(decode_counts, inflight)):
+        return dict(available=False, reason="inconsistent_load")
+    scale = max(1.0, sum(inflight) / cfg.workers)
+    penalties = [
+        cfg.beta_ms_per_token[r]
+        * max(0, prompt_tokens - decision["matches"][r] * decision["effective_belief"][r])
+        * n
+        / scale
+        for r, n in enumerate(decode_counts)
+    ]
+    estimates = admission["unpriced_estimates_ms"]
+    costs = [t + p for t, p in zip(estimates, penalties)]
+    if not all(math.isfinite(t) for t in costs):
+        return dict(available=False, reason="invalid_cost")
+    eligible = [r for r, g in enumerate(admission["rank_gates"]) if g is None]
+    safe = [r for r in eligible if _lower_cost(costs[r], costs[native])]
+    proposed = min(
+        safe,
+        key=lambda r: (costs[r], estimates[r], decision["scores_ms"][r], r != decision["rank"], r),
+        default=None,
+    )
+    return dict(
+        available=True,
+        decode_counts=list(decode_counts),
+        normalizer=scale,
+        penalty_ms=penalties,
+        cost_ms=costs,
+        q_override=admission["candidate_rank"] if eligible else None,
+        proposed_override=proposed,
+        vetoed=[r for r in eligible if r not in safe],
+    )
+
+
+def native_gain_evidence(
+    cfg, decision, native_view, prompt_tokens, *, unavailable=(), prefill_work_ms=None, decode_counts=None
+):
     if native_view is None or type(prompt_tokens) is not int or prompt_tokens <= 0:
         raise ValueError("native gain needs a native preview and actual prompt length")
     candidate, native = decision["rank"], native_view["rank"]
@@ -106,12 +196,21 @@ def native_gain_evidence(cfg, decision, native_view, prompt_tokens, *, unavailab
     if any(not math.isfinite(value) for value in (*estimates, *cache_savings)):
         raise ValueError("unpriced latency estimate is not finite")
 
-    balance = (
+    can_balance = (
         cfg.affinity_balance_equal_cache
-        and _equal_cache(decision)
         and isinstance(prefill_work_ms, (list, tuple))
         and len(prefill_work_ms) == cfg.workers
         and all(type(t) in (int, float) and math.isfinite(t) and t >= 0 for t in prefill_work_ms)
+    )
+    equal = _equal_cache(decision) if cfg.affinity_balance_equal_cache else False
+    queue_peers = (
+        [
+            r
+            for r in range(cfg.workers)
+            if r != native and (equal or (cfg.pairwise_balance and _same_price(decision, r, native)))
+        ]
+        if cfg.affinity_balance_equal_cache
+        else []
     )
 
     def gate_for(rank):
@@ -119,6 +218,7 @@ def native_gain_evidence(cfg, decision, native_view, prompt_tokens, *, unavailab
             return "native_already_best"
         if rank in unavailable:
             return "rank_unavailable"
+        balance = can_balance and rank in queue_peers
         if balance:
             # An inflight-count difference, rotation or stale metrics alone
             # must not cause an override. Require lower outstanding work too.
@@ -147,8 +247,29 @@ def native_gain_evidence(cfg, decision, native_view, prompt_tokens, *, unavailab
             candidate = min(
                 eligible, key=lambda r: (estimates[r], decision["scores_ms"][r], r != candidate, r)
             )
+        if cfg.pairwise_balance:
+            selection.update(queue_peers=queue_peers, all_ranks_equal=equal)
+        if cfg.affinity_throughput_mode == "active":
+            projection = throughput_projection(
+                cfg,
+                decision,
+                native_view,
+                prompt_tokens,
+                decode_counts,
+                dict(rank_gates=gates, candidate_rank=candidate, unpriced_estimates_ms=estimates),
+            )
+            selection["throughput"] = projection
+            if projection["available"]:
+                for r in projection["vetoed"]:
+                    gates[r] = "decode_pressure"
+                if projection["proposed_override"] is not None:
+                    candidate = projection["proposed_override"]
+            else:
+                for r in eligible:
+                    gates[r] = "throughput_missing_load"
         gate = gates[candidate]
         if cfg.affinity_balance_equal_cache:
+            balance = can_balance and (candidate in queue_peers or (equal and candidate == native))
             selection["candidate_basis"] = "queue_only" if balance else "cache"
             if balance:
                 selection["prefill_work_advantage_ms"] = prefill_work_ms[native] - prefill_work_ms[candidate]

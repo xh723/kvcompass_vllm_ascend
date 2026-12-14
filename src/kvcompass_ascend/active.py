@@ -87,6 +87,7 @@ def affinity_admission(policy, decision, native_view=None, prompt_tokens=None):
                     prompt_tokens,
                     unavailable=unavailable,
                     prefill_work_ms=policy.phase_load.get("prefill_work_ms"),
+                    decode_counts=policy.phase_load.get("decode_counts"),
                 )
             except (ValueError, TypeError, KeyError):
                 return "native_gain_unavailable", detail

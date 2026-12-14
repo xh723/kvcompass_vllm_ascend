@@ -204,6 +204,8 @@ class InFlightPrefixCoalescer:
         avoided_cost_fn=None,
         local_target_fn=None,
         final_check=None,
+        priority_costs=None,
+        allowed_peers=None,
         now: float,
     ) -> dict:
         self.expire(now)
@@ -245,7 +247,11 @@ class InFlightPrefixCoalescer:
                 continue
             for rid, (rank, entry_depth) in bucket.items():
                 entry = self.requests.get(rid)
-                if entry is None or rank in unhealthy:
+                if (
+                    entry is None
+                    or rank in unhealthy
+                    or (allowed_peers is not None and rank not in allowed_peers)
+                ):
                     continue
                 if entry_depth > best_depth:
                     best_depth = entry_depth
@@ -328,6 +334,7 @@ class InFlightPrefixCoalescer:
             safe,
             key=lambda p: (
                 checks[p[1]][0] is not None,
+                priority_costs[p[1]] if priority_costs is not None else 0.0,
                 -(checks[p[1]][1] or 0.0),
                 p[4] if p[4] is not None else 0.0,
                 native_view["inflight"][p[1]],

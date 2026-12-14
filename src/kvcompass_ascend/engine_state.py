@@ -222,8 +222,11 @@ class EngineRegistry:
         self.media = {"GPU"}
         if self.contract.get("engine_state_dram") or self.contract.get("engine_state_offload_tiers"):
             self.media.add("CPU")
-        if self.contract.get("engine_state_ssd") or self.contract.get("engine_state_offload_tiers"):
+        if self.contract.get("engine_state_ssd"):
             self.media.add("SSD")
+        self._dram_only_offload = self.contract.get("engine_state_offload_tiers", False) and (
+            "SSD" not in self.media
+        )
         self.epoch = layout["engine_epoch"]
         self.rank = layout["rank"]
         self.max_nodes, self.log_bytes, self.log_entries = max_nodes, log_bytes, log_entries
@@ -326,6 +329,10 @@ class EngineRegistry:
             if self.error:
                 return
             try:
+                # Native event batches can contain connector events too. Do not
+                # leak disabled SSD hints or clears through the replay log.
+                if self._dram_only_offload:
+                    events = [event for event in events if event.get("medium") != "SSD"]
                 for event in events:
                     self._apply(event)
                 self.removals_since_compact += sum(
@@ -345,7 +352,7 @@ class EngineRegistry:
                     # Invalidate the observer generation before logging the reset,
                     # including any outstanding query for an older set of keys.
                     self.offload_tier_observer.reset_for_capacity()
-                    clears = [dict(type="AllBlocksCleared", medium=m) for m in ("CPU", "SSD")]
+                    clears = [dict(type="AllBlocksCleared", medium=m) for m in sorted(self.media - {"GPU"})]
                     for event in clears:
                         self._apply(event)
                     events = [*events, *clears]

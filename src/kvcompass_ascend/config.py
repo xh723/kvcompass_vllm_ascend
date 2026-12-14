@@ -95,6 +95,10 @@ class Config:
     affinity_ttft_priority: bool = False
     # Optional queue-only redirects restricted to identical cache opportunities.
     affinity_balance_equal_cache: bool = False
+    # Shared offload only. Keep a reproducible pre-fix Q control.
+    affinity_legacy_equal_cache: bool = False
+    affinity_conditional_reload: bool = False
+    affinity_throughput_mode: str = "off"
     lambda_max: float = 8.0
     tau_ms: float = 100.0
     belief_alpha: float = 0.2
@@ -119,6 +123,20 @@ class Config:
     @property
     def engine_state_ssd(self) -> bool:
         return self.engine_state_enabled and self.ssd_enabled
+
+    @property
+    def shared_offload(self) -> bool:
+        return (
+            self.engine_state_offload_tiers
+            and self.cpu_scope == "shared"
+            and (not self.ssd_enabled or self.ssd_scope == "shared")
+        )
+
+    @property
+    def pairwise_balance(self) -> bool:
+        return (
+            self.affinity_balance_equal_cache and not self.affinity_legacy_equal_cache and self.shared_offload
+        )
 
     @classmethod
     def load(cls, path: str | Path) -> "Config":
@@ -146,6 +164,8 @@ class Config:
             "migration_enabled",
             "engine_state_enabled",
             "engine_state_offload",
+            "affinity_legacy_equal_cache",
+            "affinity_conditional_reload",
         ):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be boolean")
@@ -185,7 +205,15 @@ class Config:
             not self.engine_state_enabled
             or self.load_model != "legacy"
             or self.prefill_reservation_release != "first_token"
-            or self.affinity_admission_enabled
+            or (
+                self.affinity_admission_enabled
+                and not (
+                    self.hbm_load_mode == "observe"
+                    and self.engine_state_offload_tiers
+                    and self.affinity_ttft_priority
+                    and self.engine_contract is not None
+                )
+            )
             or self.policy != "kvcompass"
             or not self.affinity_enabled
             or self.migration_enabled
@@ -218,6 +246,20 @@ class Config:
             self.affinity_balance_equal_cache and not self.affinity_ttft_priority
         ):
             raise ValueError("affinity_balance_equal_cache must be boolean and requires native_ttft")
+        if self.affinity_throughput_mode not in ("off", "observe", "active"):
+            raise ValueError("affinity_throughput_mode must be off/observe/active")
+        if self.affinity_conditional_reload and not (
+            self.shared_offload
+            and self.affinity_enabled
+            and self.policy == "kvcompass"
+            and self.load_model == "legacy"
+            and self.hbm_load_mode != "active"
+        ):
+            raise ValueError("conditional reload requires shared offload with legacy KVCompass")
+        if self.affinity_legacy_equal_cache and not (
+            self.shared_offload and self.affinity_balance_equal_cache
+        ):
+            raise ValueError("legacy equal-cache control requires shared offload Q")
         finite_number(self.affinity_kv_pressure_threshold, "affinity_kv_pressure_threshold")
         if self.affinity_kv_pressure_threshold > 1 or (
             self.affinity_kv_pressure_threshold != 0.5 and not self.affinity_native_pressure_guard
@@ -284,6 +326,12 @@ class Config:
                 finite_number(value, name)
         if min(self.beta_ms_per_token) <= 0:
             raise ValueError("beta and tau must be positive")
+        if self.affinity_throughput_mode != "off" and not (
+            self.pairwise_balance and self.affinity_enabled and len(set(self.beta_ms_per_token)) == 1
+        ):
+            raise ValueError(
+                "throughput mode requires shared offload Q with pooled beta and pairwise balance"
+            )
         if self.hbm_load_mode != "off" and len(set(self.beta_ms_per_token)) != 1:
             raise ValueError("HBM progress costs require the existing shared beta control")
         for name in (
@@ -347,6 +395,9 @@ class Config:
         defaults = dict(
             affinity_ttft_priority=False,
             affinity_balance_equal_cache=False,
+            affinity_legacy_equal_cache=False,
+            affinity_conditional_reload=False,
+            affinity_throughput_mode="off",
             affinity_kv_pressure_threshold=0.5,
             affinity_min_net_saving_ms=None,
             engine_state_enabled=True,

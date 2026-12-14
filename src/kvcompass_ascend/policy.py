@@ -22,9 +22,43 @@ class TierQuote:
     expected_dram: float
     expected_ssd: float
     reload_ms: float
-    # Local evidence eclipsed by a better independent all-shared quote at
-    # this cut. Keep it for feedback, never add it to the priced token count.
+    # An independent full shared path is quoted, with this much local evidence.
+    # Under conditional pricing expected_tokens - expected_dram - expected_ssd
+    # is the expected local contribution. Never add the raw evidence to coverage.
     shared_floor_hbm: int = 0
+
+
+def _conditional_quote(cfg, local_path, shared_path, beliefs):
+    """Price uncovered tokens only when a complete shared chain backs the same cut."""
+    h, d, s = local_path
+    _, fd, fs = shared_path
+    bh, bd, bs = beliefs
+    # The suffix after a joint HBM hit is still needed. Only shared tokens
+    # *under* the local prefix are available to repair a local shortfall.
+    overlap_d, overlap_s = fd - d, fs - s
+    if overlap_d < 0 or overlap_s < 0 or overlap_d + overlap_s != h:
+        return None
+    local = h * bh
+    missing = h - local
+    if overlap_d and overlap_s:
+        # Media order inside the prefix isn't available in the histogram.
+        # Assume the more expensive medium survives into the uncovered tail,
+        # and don't count on better than the lower of the two coverage ratios.
+        if cfg.gamma_ms_per_token > cfg.gamma_ssd_ms_per_token:
+            # A cheaper SSD slope plus a setup fee gives no clear worst ordering.
+            return None
+        missing_s = min(missing, overlap_s)
+        confidence = min(bd, bs)
+        ed = d * bd + (missing - missing_s) * confidence
+        es = s * bs + missing_s * confidence
+    else:
+        ed = (d + (missing if overlap_d else 0)) * bd
+        es = (s + (missing if overlap_s else 0)) * bs
+    # One setup for the entire estimated SSD read, even if its tokens span
+    # both the original suffix and the local shortfall.
+    reload = reload_cost_ms(cfg, DRAM, ed) + reload_cost_ms(cfg, SSD, es)
+    expected = min(fd + fs, local + ed + es)
+    return TierQuote(0, fd, fs, expected, ed, es, reload, h)
 
 
 @dataclass
@@ -57,7 +91,12 @@ class Decision:
             return cost + quote.reload_ms
         # The histogram does not encode external block order. Price a partial overlap
         # at the cheaper rate first. A remaining SSD suffix can still incur its setup.
-        overlap = max(0, depth - quote.hbm)
+        local = quote.hbm
+        if quote.shared_floor_hbm and cfg.affinity_conditional_reload:
+            # A shorter coalesced prefix overlapping local evidence may avoid
+            # no external traffic. Don't credit the potential fallback copy.
+            local = quote.shared_floor_hbm
+        overlap = max(0, depth - local)
         prices = sorted(((cfg.gamma_ms_per_token, quote.dram), (cfg.gamma_ssd_ms_per_token, quote.ssd)))
         (cheap, count), (expensive, _) = prices
         return min(quote.reload_ms, cheap * min(count, overlap) + expensive * max(0, overlap - count))
@@ -211,20 +250,31 @@ class RouterPolicy:
                     expected = h * bh + d * bd + s * bs
                     reload = reload_cost_ms(cfg, DRAM, d * bd) + reload_cost_ms(cfg, SSD, s * bs)
                     saving = cfg.beta_ms_per_token[r] * expected - reload
-                    floor_hbm = 0
+                    quote = None
                     if h and bh < 1.0 and whole:
                         _, fd, fs = whole
                         fallback_expected = fd * bd + fs * bs
                         fallback_cost = reload_cost_ms(cfg, DRAM, fd * bd) + reload_cost_ms(cfg, SSD, fs * bs)
                         fallback_saving = cfg.beta_ms_per_token[r] * fallback_expected - fallback_cost
                         if fallback_saving > saving:
-                            floor_hbm = h
-                            h, d, s = whole
-                            expected, reload, saving = fallback_expected, fallback_cost, fallback_saving
+                            saving = fallback_saving
+                            quote = TierQuote(
+                                0, fd, fs, fallback_expected, fd * bd, fs * bs, fallback_cost, h
+                            )
+                        if cfg.affinity_conditional_reload and bh > 0:
+                            conditional = _conditional_quote(cfg, (h, d, s), whole, weights[r])
+                            if conditional is not None:
+                                value = (
+                                    cfg.beta_ms_per_token[r] * conditional.expected_tokens
+                                    - conditional.reload_ms
+                                )
+                                if value > saving:
+                                    quote, saving = conditional, value
                     if saving > best[r]:
                         best[r] = saving
-                        matches[r], tiers[r] = cut, SSD if s else DRAM if d else HBM
-                        quotes[r] = TierQuote(h, d, s, expected, d * bd, s * bs, reload, floor_hbm)
+                        quote = quote or TierQuote(h, d, s, expected, d * bd, s * bs, reload)
+                        matches[r], tiers[r] = cut, SSD if quote.ssd else DRAM if quote.dram else HBM
+                        quotes[r] = quote
             self.lookup_quotes = quotes
         else:
             for cut, key in keys.items():
@@ -322,7 +372,9 @@ class RouterPolicy:
             quotes,
         )
         self.engine_forecast = None
-        if self.cfg.hbm_load_mode != "off":
+        # Q observes progress only after admission, coalescing and the selection
+        # time limit. No speculative queue estimate can alter its dispatch.
+        if self.cfg.hbm_load_mode != "off" and not self.cfg.affinity_admission_enabled:
             from .engine_load import queues, scope_reason
 
             reason = scope_reason(
