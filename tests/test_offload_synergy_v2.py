@@ -24,7 +24,12 @@ from kvcompass_ascend.active import affinity_admission
 from kvcompass_ascend.config import Config
 from kvcompass_ascend.engine_state import EngineRegistry, layout_contract
 from kvcompass_ascend.engine_subscriber import EngineStateSubscriber
-from kvcompass_ascend.hbm_capacity import blocks_for_sequence, estimate_hbm_capacity, hbm_capacity_veto
+from kvcompass_ascend.hbm_capacity import (
+    ActivePrefixTracker,
+    blocks_for_sequence,
+    estimate_hbm_capacity,
+    hbm_capacity_veto,
+)
 from kvcompass_ascend.index import DRAM, HBM, NONE
 from kvcompass_ascend.inflight_coalesce import prefix_checkpoints
 from kvcompass_ascend.inprocess import InProcessRuntime
@@ -1026,4 +1031,299 @@ async def test_end_to_end_engine_state_hbm_stickiness_beats_shared_dram_noise(tm
     await client.process_engine_outputs(client, batch("bg-2", 2, tokens=(1,), cached=0, done=True))
     report = audit(cfg, list(state.rows), state.snapshot())
     assert report["passed"], report
+
+
+# ---------------------------------------------------------------------------
+# 8. General vLLM BlockPool Active Shared-Prefix Accounting
+# ---------------------------------------------------------------------------
+
+
+def test_blocks_for_sequence_deducts_only_full_attention_shared_blocks():
+    groups_hybrid = [
+        {"group_idx": 0, "kind": "full_attention", "block_size": 896},
+        {"group_idx": 1, "kind": "mamba", "block_size": 896},
+        {"group_idx": 2, "kind": "mamba", "block_size": 896},
+        {"group_idx": 3, "kind": "mamba", "block_size": 896},
+    ]
+    # Cold: ceil((65536 + 512) / 896) = 74 full + 3*2 mamba = 80 blocks.
+    assert blocks_for_sequence(groups_hybrid, 65536, 512) == 80
+    # Active-pinned 43,008 tokens (= 48 * 896): 74 - 48 = 26 full + 6 private mamba = 32 blocks.
+    assert blocks_for_sequence(groups_hybrid, 65536, 512, shared_full_tokens=43008) == 32
+    # Mamba state pages are never deducted even when shared_full_tokens exceeds prompt_tokens.
+    assert blocks_for_sequence(groups_hybrid, 1000, 0, shared_full_tokens=99999) == 1 + 6
+    # Model-agnostic multi-full-attention groups with distinct block sizes deduct independently.
+    groups_multi_full = [
+        {"group_idx": 0, "kind": "full_attention", "block_size": 128},
+        {"group_idx": 1, "kind": "full_attention", "block_size": 256},
+    ]
+    # Prompt 1024 + 0: full0=8, full1=4 -> cold=12. Shared 512 -> full0 saves 4, full1 saves 2 -> 6.
+    assert blocks_for_sequence(groups_multi_full, 1024, 0) == 12
+    assert blocks_for_sequence(groups_multi_full, 1024, 0, shared_full_tokens=512) == 6
+
+
+def test_active_prefix_tracker_lifecycle_dedup_and_abort_safety():
+    tracker = ActivePrefixTracker(workers=2, max_entries=64)
+    fam_a_1 = list(range(1, 20000)) + [900001 + i for i in range(4000)]
+    fam_a_2 = list(range(1, 20000)) + [910001 + i for i in range(4000)]
+    fam_a_3 = list(range(1, 20000)) + [920001 + i for i in range(4000)]
+    fam_b = [700000 + i for i in range(24000)]
+
+    cp1 = prefix_checkpoints(fam_a_1, "ns", 512, min_blocks=4)
+    cp2 = prefix_checkpoints(fam_a_2, "ns", 512, min_blocks=4)
+    cp3 = prefix_checkpoints(fam_a_3, "ns", 512, min_blocks=4)
+    cpb = prefix_checkpoints(fam_b, "ns", 512, min_blocks=4)
+
+    # Dispatch 3 co-located requests of family A on rank 0, 1 unrelated request on rank 1.
+    tracker.on_dispatch("r1", 0, cp1)
+    shared_for_r2 = tracker.active_shared_tokens(cp2)
+    assert shared_for_r2[0] >= 16384 and shared_for_r2[1] == 0
+    depth = shared_for_r2[0]
+
+    tracker.on_dispatch("r2", 0, cp2)
+    tracker.on_dispatch("r3", 0, cp3)
+    tracker.on_dispatch("rb", 1, cpb)
+
+    # All 3 still in prefill: r1 pays full, r2 & r3 share depth with r1 -> 2 * depth deduplicated.
+    assert tracker.prefill_shared_tokens([["r1", "r2", "r3"], ["rb"]]) == [2 * depth, 0]
+
+    # Once r1 moves to decode (no longer in prefill list), r2 & r3 still deduplicate against r1.
+    assert tracker.prefill_shared_tokens([["r2", "r3"], []]) == [2 * depth, 0]
+
+    # If r1 aborts while r2 & r3 are still in prefill, r2 immediately becomes full-cost leader!
+    tracker.on_remove("r1")
+    assert tracker.prefill_shared_tokens([["r2", "r3"], []]) == [depth, 0]
+
+    # Once all family-A requests finish/remove, unpinned blocks are never treated as zero-cost.
+    tracker.on_remove("r2")
+    tracker.on_remove("r3")
+    assert tracker.active_shared_tokens(cp1) == [0, 0]
+    assert tracker.prefill_shared_tokens([[], ["rb"]]) == [0, 0]
+
+
+def test_hbm_capacity_active_shared_blocks_fixes_false_veto_and_keeps_cold_guard():
+    # Tight 2-DP pool (846 blocks, block_size=896): cold 64K+512 requires 80 blocks/request.
+    cfg = _shared_offload_cfg(
+        workers=2,
+        pool_blocks=846,
+        block_size=896,
+        beta=0.15,
+        stickiness=0.15,
+        throughput_mode="pd_balanced",
+        capacity_guard=True,
+        capacity_headroom=0.05,
+        conditional_reload=True,
+    )
+    prompt = 65536
+    output = 512
+    shared = 43008  # 48 * 896 active-pinned prefix -> incremental cost 32 blocks instead of 80.
+
+    # Case 1: waiting=0, 2 freshly dispatched co-located requests on rank 0 (inflight - running = 2).
+    nv_burst = dict(
+        rank=1,
+        scores=[14.0, 12.0],
+        waiting=[0, 0],
+        running=[12, 12],
+        kv_usage=[0.70, 0.68],
+        inflight=[14, 12],
+    )
+    # Without active shared accounting: pending=160 + growth=12 + new=80 = 252 vs free=254 -> spare=2 < 43 -> VETO.
+    plan_cold = estimate_hbm_capacity(
+        cfg,
+        nv_burst,
+        prompt,
+        output_tokens=output,
+        prefill_counts=[2, 0],
+        prefill_prompt_tokens=[2 * prompt, 0],
+    )
+    assert hbm_capacity_veto(plan_cold, 0, 1) is True
+
+    # With active shared accounting (both pending peers share 43,008 with running decode on rank 0):
+    # pending = 2 * 32 = 64, growth = 12, new_by_rank[0] = 32 -> spare[0] = 254 - 64 - 12 - 32 = 146 >> 43 -> ADMIT!
+    plan_shared = estimate_hbm_capacity(
+        cfg,
+        nv_burst,
+        prompt,
+        output_tokens=output,
+        prefill_counts=[2, 0],
+        prefill_prompt_tokens=[2 * prompt, 0],
+        active_shared_tokens=[shared, 0],
+        prefill_shared_tokens=[2 * shared, 0],
+    )
+    assert plan_shared["new_blocks"] == 80
+    assert plan_shared["new_blocks_by_rank"] == [32, 80]
+    assert plan_shared["pending_blocks"][0] == 64
+    assert plan_shared["spare_blocks"][0] == 146
+    assert hbm_capacity_veto(plan_shared, 0, 1) is False
+
+    # Case 2: Both ranks have waiting > 0 (steady-state oversubscription). Rank 0 has 1 more waiting
+    # request than rank 1, yet rank 0's active-pinned prefix leaves strictly MORE spare blocks than cold rank 1.
+    nv_both_wait = dict(
+        rank=1,
+        scores=[22.0, 18.0],
+        waiting=[3, 2],
+        running=[11, 11],
+        kv_usage=[0.82, 0.82],
+        inflight=[14, 13],
+    )
+    plan_steady = estimate_hbm_capacity(
+        cfg,
+        nv_both_wait,
+        prompt,
+        output_tokens=output,
+        prefill_counts=[3, 2],
+        prefill_prompt_tokens=[3 * prompt, 2 * prompt],
+        active_shared_tokens=[shared, 0],
+        prefill_shared_tokens=[2 * shared, 0],
+    )
+    assert plan_steady["spare_blocks"][0] > plan_steady["spare_blocks"][1]
+    assert hbm_capacity_veto(plan_steady, 0, 1) is False
+
+    # Case 3: Truly cold/unpinned request on cramped rank 0 (active_shared_tokens=[0, 0]) is STILL vetoed.
+    nv_cramped = dict(
+        rank=1,
+        scores=[18.0, 10.0],
+        waiting=[2, 0],
+        running=[10, 8],
+        kv_usage=[0.85, 0.45],
+        inflight=[12, 8],
+    )
+    plan_still_vetoed = estimate_hbm_capacity(
+        cfg,
+        nv_cramped,
+        prompt,
+        output_tokens=output,
+        prefill_counts=[2, 0],
+        prefill_prompt_tokens=[2 * prompt, 0],
+        active_shared_tokens=[0, 0],
+        prefill_shared_tokens=[0, 0],
+    )
+    assert hbm_capacity_veto(plan_still_vetoed, 0, 1) is True
+
+    # Malformed active_shared_tokens / prefill_shared_tokens rejected explicitly.
+    with pytest.raises(ValueError, match="active_shared_tokens"):
+        estimate_hbm_capacity(cfg, nv_burst, prompt, active_shared_tokens=[-1, 0])
+    with pytest.raises(ValueError, match="prefill_shared_tokens"):
+        estimate_hbm_capacity(cfg, nv_burst, prompt, prefill_shared_tokens=[0])
+
+
+@pytest.mark.parametrize("coalesce", [False, True])
+async def test_inprocess_active_prefix_capacity_end_to_end_and_audit_replay(tmp_path, coalesce):
+    """Runtime tracks active in-flight prefixes with or without coalescer and audits deterministically."""
+    block_size = 896
+    pool_blocks = 846
+    cfg = _shared_offload_cfg(
+        workers=2,
+        pool_blocks=pool_blocks,
+        block_size=block_size,
+        beta=0.15,
+        stickiness=0.0,
+        throughput_mode="pd_balanced",
+        capacity_guard=True,
+        capacity_headroom=0.05,
+        soft_prefix_home=True,
+        conditional_reload=True,
+    )
+    cfg = replace(cfg, affinity_auto_adapt=True)
+    cfg.validate()
+
+    state = InProcessRuntime(
+        cfg,
+        tmp_path / f"j_{coalesce}.jsonl",
+        tmp_path / f"s_{coalesce}.json",
+        {},
+        mode="active",
+        budget_ms=1000,
+        inflight_coalesce=coalesce,
+        inflight_coalesce_block=block_size,
+        inflight_coalesce_min_blocks=4,
+    )
+    state.policy.update_metrics(metrics(2))
+    cls = source_type()
+    install(cls, lambda *args: state)
+    client = cls()
+    client.core_engines = [bytes([r, 0]) for r in range(2)]
+    client.engine_ranks_managed = [0, 1]
+    client.lb_engines = [[0, 0, 0.2], [0, 0, 0.2]]
+    for e in client.core_engines:
+        client.engine_inflight.setdefault(e, 0)
+    for r in range(2):
+        rec = _hybrid_layout(
+            r, f"epoch-{r}", workers=2, pool_blocks=pool_blocks, block_size=block_size, ssd=True
+        )
+        registry = EngineRegistry(rec)
+        await EngineStateSubscriber(cfg, state.discovery, r, client=DirectClient(registry)).restore()
+
+    assert state.active_prefixes is not None
+    # 1. Dispatch Req 1 (24K prompt) onto rank 0 and an unrelated bg decode onto rank 1.
+    hit = 20 * block_size  # 17,920 tokens aligned to block_size=896
+    shared_prefix = list(range(hit))
+    p1 = shared_prefix + [800000 + i for i in range(6080)]  # 24,000 tokens -> 34 cold blocks
+    r1 = request("r1", prompt_token_ids=p1, data_parallel_rank=0)
+    r1.sampling_params = SimpleNamespace(max_tokens=512, extra_args=None)
+    assert client.core_engines.index(client.get_core_engine_for_request(r1)) == 0
+    r_bg = request("r_bg", prompt_token_ids=[700000 + i for i in range(4000)], data_parallel_rank=1)
+    r_bg.sampling_params = SimpleNamespace(max_tokens=512, extra_args=None)
+    assert client.core_engines.index(client.get_core_engine_for_request(r_bg)) == 1
+    assert len(state.active_prefixes.requests) == 2
+
+    # Publish rank 0's local HBM prefix and shared DRAM.
+    for g in cfg.group_modes:
+        put(state.discovery, 0, "GPU", 0, hit, group=g, size=block_size)
+        put(state.discovery, 1, "CPU", 0, hit, group=g, size=block_size)
+
+    # Move both active requests into decode so r1's prefix blocks are pinned in kv_usage[0].
+    await client.process_engine_outputs(client, batch("r1", 0, tokens=(1,), cached=0, done=False))
+    await client.process_engine_outputs(client, batch("r_bg", 1, tokens=(1,), cached=0, done=False))
+
+    # 2. Rank 0 has kv_usage=0.96 -> free=34 blocks (safety_margin=9).
+    # Cold allocation would take 34 blocks -> spare=-1 < 9 (veto),
+    # whereas active-pinned shared prefix (14,336 = 16 blocks) needs only 18 blocks -> spare=15 >= 9 -> ADMIT!
+    client.lb_engines = [[0, 1, 0.96], [0, 1, 0.50]]
+    client.eng_start_index = 1
+    p2 = shared_prefix + [810000 + i for i in range(6080)]
+    r2 = request("r2", prompt_token_ids=p2)
+    r2.sampling_params = SimpleNamespace(max_tokens=512, extra_args=None)
+    chosen2 = client.core_engines.index(client.get_core_engine_for_request(r2))
+    assert chosen2 == 0
+    row2 = dispatch_rows(state)[-1]
+    assert row2["load_snapshot"]["active_shared_tokens"][0] >= 14336
+    assert row2["load_snapshot"]["active_shared_tokens"][1] == 0
+    cap2 = row2["admission"]["hbm_capacity"]
+    assert cap2["new_blocks"] == 34
+    assert cap2["new_blocks_by_rank"][0] < cap2["new_blocks_by_rank"][1]
+    assert cap2["spare_blocks"][0] >= cap2["safety_margin"]
+    assert len(state.active_prefixes.requests) == 3
+
+    # 3. Finish r1 & r2 -> r1's prefix is now unpinned in free_block_queue (not active-pinned).
+    await client.process_engine_outputs(client, batch("r1", 0, tokens=(2,), cached=0, done=True))
+    await client.process_engine_outputs(client, batch("r2", 0, tokens=(1,), cached=hit, done=True))
+    assert len(state.active_prefixes.requests) == 1  # only r_bg remains
+
+    # At the exact same kv_usage=0.96, r3 now sees active_shared_tokens=[0, 0] and IS properly vetoed!
+    client.lb_engines = [[0, 1, 0.96], [0, 1, 0.50]]
+    client.eng_start_index = 1
+    r3 = request("r3", prompt_token_ids=shared_prefix + [820000 + i for i in range(6080)])
+    r3.sampling_params = SimpleNamespace(max_tokens=512, extra_args=None)
+    chosen3 = client.core_engines.index(client.get_core_engine_for_request(r3))
+    assert chosen3 == 1
+    row3 = dispatch_rows(state)[-1]
+    assert row3["load_snapshot"]["active_shared_tokens"] == [0, 0]
+    assert row3["admission"]["rank_gates"][0] == "hbm_capacity"
+
+    await client.process_engine_outputs(client, batch("r3", chosen3, tokens=(1,), cached=hit, done=True))
+    await client.process_engine_outputs(client, batch("r_bg", 1, tokens=(2,), cached=0, done=True))
+    assert len(state.active_prefixes.requests) == 0
+
+    # 4. Deterministic audit replay passes, and tampering load_snapshot["active_shared_tokens"] fails audit.
+    rows = list(state.rows)
+    report = audit(cfg, rows, state.snapshot())
+    assert report["passed"], report
+
+    tampered = copy.deepcopy(rows)
+    for row in tampered:
+        if row.get("type") == "dispatch" and row.get("request_id") == "r2":
+            row["load_snapshot"]["active_shared_tokens"] = [-5, 0]
+    bad = audit(cfg, tampered, state.snapshot())
+    assert not bad["passed"]
+
 

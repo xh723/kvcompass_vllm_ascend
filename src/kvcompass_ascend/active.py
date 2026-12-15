@@ -49,7 +49,15 @@ def native_lb_view(client):
 
 
 def affinity_admission(
-    policy, decision, native_view=None, prompt_tokens=None, *, output_tokens=None, auto_adapt=None
+    policy,
+    decision,
+    native_view=None,
+    prompt_tokens=None,
+    *,
+    output_tokens=None,
+    auto_adapt=None,
+    active_shared_tokens=None,
+    prefill_shared_tokens=None,
 ):
     """Require relative cache gain; optionally bound the override's request occupancy."""
     cfg = policy.cfg
@@ -99,6 +107,8 @@ def affinity_admission(
                     total_remaining_output_tokens=policy.phase_load.get("total_remaining_output_tokens"),
                     remaining_output_complete=policy.phase_load.get("remaining_output_complete"),
                     auto_adapt=auto_adapt,
+                    active_shared_tokens=active_shared_tokens,
+                    prefill_shared_tokens=prefill_shared_tokens,
                 )
             except (ValueError, TypeError, KeyError):
                 return "native_gain_unavailable", detail
@@ -118,14 +128,19 @@ def affinity_admission(
         if effective[rank] <= 0 or candidate_saving <= native_saving:
             return "no_native_cache_advantage", detail
         if cfg.affinity_hbm_capacity_guard:
-            plan = estimate_hbm_capacity(
-                cfg,
-                native_view,
-                prompt_tokens,
-                output_tokens=output_tokens,
-                prefill_counts=policy.phase_load.get("prefill_counts"),
-                prefill_prompt_tokens=policy.phase_load.get("prefill_prompt_tokens"),
-            )
+            try:
+                plan = estimate_hbm_capacity(
+                    cfg,
+                    native_view,
+                    prompt_tokens,
+                    output_tokens=output_tokens,
+                    prefill_counts=policy.phase_load.get("prefill_counts"),
+                    prefill_prompt_tokens=policy.phase_load.get("prefill_prompt_tokens"),
+                    active_shared_tokens=active_shared_tokens,
+                    prefill_shared_tokens=prefill_shared_tokens,
+                )
+            except (ValueError, TypeError):
+                plan = None
             if plan is not None:
                 detail["hbm_capacity"] = plan
                 if hbm_capacity_veto(plan, rank, native_rank):

@@ -385,6 +385,8 @@ def native_gain_evidence(
     total_remaining_output_tokens=None,
     remaining_output_complete=None,
     auto_adapt=None,
+    active_shared_tokens=None,
+    prefill_shared_tokens=None,
 ):
     if native_view is None or type(prompt_tokens) is not int or prompt_tokens <= 0:
         raise ValueError("native gain needs a native preview and actual prompt length")
@@ -458,6 +460,8 @@ def native_gain_evidence(
             prefill_counts=prefill_counts,
             prefill_prompt_tokens=prefill_prompt_tokens,
             headroom_override=auto_snap["capacity_headroom"] if auto_snap is not None else None,
+            active_shared_tokens=active_shared_tokens,
+            prefill_shared_tokens=prefill_shared_tokens,
         )
         if cfg.affinity_hbm_capacity_guard
         else None

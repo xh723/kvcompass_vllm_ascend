@@ -24,6 +24,7 @@ from .active import (
 )
 from .auto_adapt import AutoAdaptController, extract_ladder_digests
 from .events import Discovery, EventSubscriber, coalesce_local_target
+from .hbm_capacity import ActivePrefixTracker
 from .index import DRAM, HBM, NONE, SSD, make_index
 from .inflight_coalesce import (
     DEFAULT_COMPLETED_GRACE_S,
@@ -184,6 +185,14 @@ class InProcessRuntime:
         self.auto_adapt = (
             AutoAdaptController(cfg) if cfg.affinity_auto_adapt and mode == "active" and not passthrough else None
         )
+        if cfg.affinity_hbm_capacity_guard and mode == "active" and cfg.workers >= 2 and not passthrough:
+            self.active_prefix_block_size = resolve_coalesce_block_size(cfg, inflight_coalesce_block)
+            self.active_prefix_min_blocks = inflight_coalesce_min_blocks
+            self.active_prefixes = ActivePrefixTracker(cfg.workers, max_entries=max_pending)
+        else:
+            self.active_prefix_block_size = 0
+            self.active_prefix_min_blocks = inflight_coalesce_min_blocks
+            self.active_prefixes = None
         self._last_engine_preemption_at = 0.0
         self.budget_ms, self.max_prompt_tokens, self.max_query_cuts = (
             budget_ms,
@@ -381,19 +390,33 @@ class InProcessRuntime:
                 min_blocks=self.inflight_coalescer.min_blocks,
             )
             self.timings.record("inflight_coalesce_hash", (time.perf_counter_ns() - coalesce_started) / 1000)
+        active_checkpoints = coalesce_checkpoints
+        if text_eligible and active_checkpoints is None and self.active_prefixes is not None:
+            active_started = time.perf_counter_ns()
+            active_checkpoints = prefix_checkpoints(
+                request.prompt_token_ids,
+                self.cfg.namespace,
+                self.active_prefix_block_size,
+                min_blocks=self.active_prefix_min_blocks,
+            )
+            self.timings.record("active_prefix_hash", (time.perf_counter_ns() - active_started) / 1000)
         prefix_home_key = None
         ladder_digests = None
         if text_eligible and self.prefix_homer is not None and self.auto_adapt is None:
             home_started = time.perf_counter_ns()
-            reusable_cps = (
+            reusable_cps = None
+            if (
                 coalesce_checkpoints
-                if (
-                    coalesce_checkpoints
-                    and self.inflight_coalescer is not None
-                    and self.inflight_coalescer.block_size == self.prefix_homer.block_size
-                )
-                else None
-            )
+                and self.inflight_coalescer is not None
+                and self.inflight_coalescer.block_size == self.prefix_homer.block_size
+            ):
+                reusable_cps = coalesce_checkpoints
+            elif (
+                active_checkpoints
+                and self.active_prefixes is not None
+                and self.active_prefix_block_size == self.prefix_homer.block_size
+            ):
+                reusable_cps = active_checkpoints
             prefix_home_key = prefix_home_anchor(
                 request.prompt_token_ids,
                 self.cfg.namespace,
@@ -428,6 +451,8 @@ class InProcessRuntime:
         prefix_home = None
         home_override = None
         auto_adapt_snap = None
+        active_shared_tokens = None
+        prefill_shared_tokens = None
         gate = active_guard(self, client, request, bypass) if self.mode == "active" else bypass
         if gate is None:
             if self.mode == "active":
@@ -439,15 +464,19 @@ class InProcessRuntime:
                 if self.auto_adapt is not None:
                     if text_eligible and self.prefix_homer is not None:
                         home_started = time.perf_counter_ns()
-                        reusable_cps = (
+                        reusable_cps = None
+                        if (
                             coalesce_checkpoints
-                            if (
-                                coalesce_checkpoints
-                                and self.inflight_coalescer is not None
-                                and self.inflight_coalescer.block_size == self.prefix_homer.block_size
-                            )
-                            else None
-                        )
+                            and self.inflight_coalescer is not None
+                            and self.inflight_coalescer.block_size == self.prefix_homer.block_size
+                        ):
+                            reusable_cps = coalesce_checkpoints
+                        elif (
+                            active_checkpoints
+                            and self.active_prefixes is not None
+                            and self.active_prefix_block_size == self.prefix_homer.block_size
+                        ):
+                            reusable_cps = active_checkpoints
                         ladder_digests = extract_ladder_digests(
                             request.prompt_token_ids,
                             self.cfg.namespace,
@@ -467,6 +496,17 @@ class InProcessRuntime:
                         prefix_home_key = next(
                             ((d, dig) for d, dig in ladder_digests if d == home_depth), None
                         )
+                if self.active_prefixes is not None:
+                    active_shared_tokens = (
+                        self.active_prefixes.active_shared_tokens(active_checkpoints)
+                        if active_checkpoints
+                        else [0] * self.cfg.workers
+                    )
+                    prefill_rids = [[] for _ in range(self.cfg.workers)]
+                    for rid, entry in self.phases.entries.items():
+                        if entry["phase"] == "prefill":
+                            prefill_rids[entry["rank"]].append(rid)
+                    prefill_shared_tokens = self.active_prefixes.prefill_shared_tokens(prefill_rids)
             decision = self.policy.decide(request.prompt_token_ids)
             if self.auto_adapt is not None:
                 self.auto_adapt.observe_quote_media(decision)
@@ -483,6 +523,8 @@ class InProcessRuntime:
                         len(request.prompt_token_ids),
                         output_tokens=self.policy.current_output_tokens,
                         auto_adapt=auto_adapt_snap,
+                        active_shared_tokens=active_shared_tokens,
+                        prefill_shared_tokens=prefill_shared_tokens,
                     )
                     if admission is not None:
                         # Preserve the original guard result even when a later stage supersedes it.
@@ -737,6 +779,7 @@ class InProcessRuntime:
             "prefix_sketch": prefix_sketch,
             "prefix_learning": learning,
             "coalesce_checkpoints": coalesce_checkpoints,
+            "active_checkpoints": active_checkpoints,
             "inflight_coalesce": coalesce,
             "soft_prefix_home": prefix_home,
             "decision": decision,
@@ -768,6 +811,14 @@ class InProcessRuntime:
                 "load_model": self.cfg.load_model,
                 "native_lb": native_view,
                 **({"auto_adapt": auto_adapt_snap} if auto_adapt_snap is not None else {}),
+                **(
+                    {
+                        "active_shared_tokens": active_shared_tokens,
+                        "prefill_shared_tokens": prefill_shared_tokens,
+                    }
+                    if active_shared_tokens is not None
+                    else {}
+                ),
             },
         }
 
@@ -899,6 +950,8 @@ class InProcessRuntime:
             self.inflight_coalescer.on_dispatch(
                 request.request_id, rank, record["coalesce_checkpoints"], time.monotonic()
             )
+        if self.active_prefixes is not None and record["text_eligible"] and record["active_checkpoints"]:
+            self.active_prefixes.on_dispatch(request.request_id, rank, record["active_checkpoints"])
         if self.mode == "active" and record["text_eligible"]:
             # Fallbacks use cold work when no safe decision exists; explicit text also counts.
             estimate = self.phases.reserve(
@@ -1281,6 +1334,8 @@ class InProcessRuntime:
         self.closed = True
         for rid in list(self.phases.entries):
             self.release(rid, "close")
+        if self.active_prefixes is not None:
+            self.active_prefixes.clear()
         for task in self.tasks:
             task.cancel()
         self.emit("close", pending_tracking=len(self.pending))
@@ -1294,6 +1349,8 @@ class InProcessRuntime:
                 self.inflight_coalescer.on_finish(request_id, time.monotonic())
             else:
                 self.inflight_coalescer.on_remove(request_id)
+        if self.active_prefixes is not None:
+            self.active_prefixes.on_remove(request_id)
         entry = self.phases.release(request_id)
         if entry is not None:
             self.counters["reservation_released"] += 1

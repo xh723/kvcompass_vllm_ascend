@@ -76,6 +76,8 @@ def assess(cfg, rows, status, require_passthrough=False):
         total_remaining = load.get("total_remaining_output_tokens")
         remaining_complete = load.get("remaining_output_complete")
         auto_adapt_snap = load.get("auto_adapt")
+        active_shared = load.get("active_shared_tokens")
+        prefill_shared = load.get("prefill_shared_tokens")
         output_tokens = row.get("requested_output_tokens")
         logged = row.get("admission") or {}
         evidence_kwargs = dict(
@@ -90,6 +92,8 @@ def assess(cfg, rows, status, require_passthrough=False):
             total_remaining_output_tokens=total_remaining,
             remaining_output_complete=remaining_complete,
             auto_adapt=auto_adapt_snap,
+            active_shared_tokens=active_shared,
+            prefill_shared_tokens=prefill_shared,
         )
         if cfg.affinity_throughput_mode != "off" and (logged.get("rank_gates") or logged.get("throughput")):
             try:
