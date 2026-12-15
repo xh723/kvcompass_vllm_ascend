@@ -1261,7 +1261,7 @@ async def test_inprocess_active_prefix_capacity_end_to_end_and_audit_replay(tmp_
     r1 = request("r1", prompt_token_ids=p1, data_parallel_rank=0)
     r1.sampling_params = SimpleNamespace(max_tokens=512, extra_args=None)
     assert client.core_engines.index(client.get_core_engine_for_request(r1)) == 0
-    r_bg = request("r_bg", prompt_token_ids=[700000 + i for i in range(4000)], data_parallel_rank=1)
+    r_bg = request("r_bg", prompt_token_ids=[700000 + i for i in range(len(p1))], data_parallel_rank=1)
     r_bg.sampling_params = SimpleNamespace(max_tokens=512, extra_args=None)
     assert client.core_engines.index(client.get_core_engine_for_request(r_bg)) == 1
     assert len(state.active_prefixes.requests) == 2

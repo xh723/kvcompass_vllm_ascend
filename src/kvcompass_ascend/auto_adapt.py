@@ -22,9 +22,9 @@ from collections import Counter, defaultdict, deque
 from .index import DRAM
 from .inflight_coalesce import DEFAULT_MIN_BLOCKS, _slice_bytes
 
-STICKINESS_FLOOR = 0.03
-STICKINESS_FULL_DELTA = 0.12
-STICKINESS_SPILL_DELTA = 0.20
+STICKINESS_FLOOR = 0.01
+STICKINESS_FULL_DELTA = 0.02
+STICKINESS_SPILL_DELTA = 0.32
 STICKINESS_MAX = 0.35
 
 MIN_TPOT_STEP_MS = 1.0

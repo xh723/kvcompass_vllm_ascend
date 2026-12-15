@@ -119,6 +119,39 @@ def test_ties_and_coalescing_are_not_ordinary_redirects():
     assert report["redirect"]["count"] == 0
 
 
+def test_soft_prefix_home_placement_is_modeled_and_validated():
+    cfg, rows = sample(network=0.2)
+    dispatch = rows[1]
+    dispatch.update(
+        dispatch_rank=1,
+        override_rank=1,
+        coalesce_applied=False,
+        inflight_coalesce={"reason": "no_inflight_peer", "candidate_rank": None},
+        soft_prefix_home_applied=True,
+        soft_prefix_home={"reason": "eligible", "candidate_rank": 1, "anchor_depth": 1536},
+    )
+    report = audit.assess(cfg, rows)
+    assert report["passed"]
+    assert report["verified_requests"] == 1
+    assert report["soft_prefix_home"]["count"] == 1
+    assert report["redirect"]["count"] == 0
+    assert report["coalesced"]["count"] == 0
+
+    # Tampering soft_prefix_home_applied flag or homing to native must fail verification.
+    bad_flag = [rows[0], dict(dispatch, soft_prefix_home_applied=False)]
+    assert not audit.assess(cfg, bad_flag)["passed"]
+    bad_native = [
+        rows[0],
+        dict(
+            dispatch,
+            dispatch_rank=0,
+            override_rank=0,
+            soft_prefix_home={"reason": "eligible", "candidate_rank": 0, "anchor_depth": 1536},
+        ),
+    ]
+    assert not audit.assess(cfg, bad_native)["passed"]
+
+
 def test_ttft_uses_actual_destination_and_ignores_capacity_multiplier_in_gain():
     _, rows = sample()
     d = directory(ssd_scope="per_rank")

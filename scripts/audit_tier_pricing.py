@@ -94,7 +94,11 @@ def _placement(cfg, row):
     if any(type(r) is not int or not 0 <= r < cfg.workers for r in ranks):
         raise ValueError("invalid rank")
     if row["routing_mode"] == "native":
-        if row["override_rank"] is not None or row["coalesce_applied"] is not False:
+        if (
+            row["override_rank"] is not None
+            or row["coalesce_applied"] is not False
+            or row.get("soft_prefix_home_applied", False) is not False
+        ):
             raise ValueError("unexpected native override")
         if native is not None and selected != native:
             raise ValueError("native dispatch mismatch")
@@ -109,19 +113,30 @@ def _placement(cfg, row):
         raise ValueError("active without native preview")
     hint = row.get("inflight_coalesce") or {}
     applied = hint.get("reason") == "eligible"
+    home = row.get("soft_prefix_home") or {}
+    home_applied = home.get("reason") == "eligible"
+    if applied and home_applied:
+        raise ValueError("conflicting coalesce and soft prefix home")
     admitted = row.get("admission") or {}
     if (admitted.get("mode") == "native_ttft") != cfg.affinity_ttft_priority:
         raise ValueError("inconsistent TTFT admission mode")
     if cfg.affinity_ttft_priority:
         choice = admitted["candidate_rank"]
-    target = hint["candidate_rank"] if applied else choice
-    if row["coalesce_applied"] is not applied or type(target) is not int or selected != target:
+    target = hint["candidate_rank"] if applied else (home["candidate_rank"] if home_applied else choice)
+    if (
+        row["coalesce_applied"] is not applied
+        or row.get("soft_prefix_home_applied", False) is not home_applied
+        or type(target) is not int
+        or selected != target
+    ):
         raise ValueError("recommendation mismatch")
     if applied and selected == native:
         raise ValueError("coalesced to native")
+    if home_applied and selected == native:
+        raise ValueError("soft prefix homed to native")
     if selected == native:
         return None, native
-    return ("coalesced" if applied else "redirect"), native
+    return ("coalesced" if applied else "soft_prefix_home" if home_applied else "redirect"), native
 
 
 def assess(cfg, rows, *, require_media="ssd"):
@@ -163,7 +178,7 @@ def assess(cfg, rows, *, require_media="ssd"):
     )
     groups = {
         name: Counter(count=0, nonpositive_unpriced_gain=0, strict_flips_vs_native=0, gain_sign_flips=0)
-        for name in ("redirect", "coalesced")
+        for name in ("redirect", "coalesced", "soft_prefix_home")
     }
     verified = flips = ties = missing_preview = 0
     redirects = []

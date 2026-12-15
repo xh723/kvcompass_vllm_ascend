@@ -140,23 +140,24 @@ def test_loop1_hbm_shadow_price_adapts_across_cold_full_ssd_spill_and_dram_loss(
     assert all(r == pytest.approx(STICKINESS_FLOOR) for r in snap_cold["hbm_stickiness_ratios"])
     assert snap_cold["spill_pressure"] == 0.0
 
-    # B. Full HBM cache (even when active ref_cnt>0 kv_usage is only 0.33, like 9B @ C32!), healthy 40G DRAM:
-    # Discovery reports 1950/2039 GPU resident blocks (~95.6% fill) -> automatically ramps to ~0.145!
+    # B. Full HBM cache (even when active ref_cnt>0 kv_usage is only 0.33) with ZERO external spill:
+    # must stay low (<= 0.03) so phantom HBM stickiness never bulldozes Decode balance on healthy DRAM!
     for state in disc.ranks:
         state.gpu_resident_blocks = 1950
     nv_c32 = _view(0, kv_usage=[0.33] * 4)
     snap_full = ctrl.snapshot_for_dispatch(disc, policy, nv_c32)
     assert snap_full["hbm_fill"][0] > 0.95
-    assert 0.13 < snap_full["hbm_stickiness_ratios"][0] < 0.16
+    assert snap_full["spill_pressure"] == 0.0
+    assert 0.02 < snap_full["hbm_stickiness_ratios"][0] <= 0.03
 
-    # C. 4G 3-tier spilling to SSD (50% of external blocks on SSD): automatically ramps to ~0.24!
+    # C. 3-tier spilling to SSD (50% of external blocks on SSD): automatically ramps strongly!
     for key in range(10):
         disc.shared_dram_holders[key].add(0)
     for key in range(10, 20):
         disc.shared_ssd_holders[key].add(0)
     snap_ssd = ctrl.snapshot_for_dispatch(disc, policy, nv_c32)
     assert snap_ssd["spill_pressure"] == pytest.approx(0.5)
-    assert snap_ssd["hbm_stickiness_ratios"][0] > snap_full["hbm_stickiness_ratios"][0] + 0.08
+    assert snap_ssd["hbm_stickiness_ratios"][0] > snap_full["hbm_stickiness_ratios"][0] + 0.14
 
     # D. DRAM-only eviction loss (shared_belief[DRAM] drops to 0.55): automatically raises shadow price,
     # strictly capped at STICKINESS_MAX (0.35 < 0.50).
@@ -164,7 +165,7 @@ def test_loop1_hbm_shadow_price_adapts_across_cold_full_ssd_spill_and_dram_loss(
     policy.shared_belief[DRAM] = 0.55
     snap_dram_loss = ctrl.snapshot_for_dispatch(disc, policy, nv_c32)
     assert snap_dram_loss["spill_pressure"] == pytest.approx(0.45)
-    assert snap_dram_loss["hbm_stickiness_ratios"][0] > snap_full["hbm_stickiness_ratios"][0] + 0.07
+    assert snap_dram_loss["hbm_stickiness_ratios"][0] > snap_full["hbm_stickiness_ratios"][0] + 0.12
 
     # Extreme saturation stays strictly below 0.50 (so shared DRAM/SSD always beats cold recompute).
     policy.shared_belief[DRAM] = 0.0
@@ -272,6 +273,95 @@ def test_loop2_clean_decode_tpot_ignores_prefill_stalls_and_scales_makespan():
         auto_adapt=auto_snap,
     )
     assert ev_hit["gate"] is None and ev_hit["candidate_rank"] == 0
+
+
+def test_zero_spill_hbm_hit_respects_decode_balance_while_ssd_spill_protects_hbm():
+    """Zero-spill shared DRAM yields to Decode skew; real SSD spill raises shadow price to protect HBM."""
+    cfg = _auto_cfg(workers=4, pool_blocks=2040, block_size=384, ssd=True)
+    cfg = replace(cfg, beta_ms_per_token=[0.097] * 4, gamma_ms_per_token=0.00168)
+    prompt = 33219
+    hit = 26496
+    q_hbm = _quote(cfg, hbm=hit)
+    q_dram = _quote(cfg, dram=hit)
+    dec = dict(
+        rank=0,
+        matches=[hit] * 4,
+        tiers=[HBM, DRAM, DRAM, DRAM],
+        effective_belief=[1.0] * 4,
+        queue_ms=[0.0] * 4,
+        scores_ms=[652.0, 696.5, 696.5, 696.5],
+        tier_quotes=[q_hbm, q_dram, q_dram, q_dram],
+    )
+    # 1. Zero spill (healthy DRAM) + skewed Decode load (rank 0 has 10 decodes vs native rank 3 with 6):
+    # Low stickiness (~0.023) lets Loop 2 veto piling onto busy rank 0 for a mere 44ms DRAM reload!
+    snap_zero_spill = dict(
+        hbm_fill=[0.78] * 4,
+        spill_pressure=0.0,
+        hbm_stickiness_ratios=[0.023] * 4,
+        cluster_tpot_ms=34.0,
+        capacity_headroom=0.01,
+        home_depth=1536,
+    )
+    nv_skewed = _view(3, inflight=[10, 8, 8, 6], running=[10, 8, 8, 6], kv_usage=[0.42, 0.34, 0.34, 0.25])
+    ev_skew = native_gain_evidence(
+        cfg,
+        dec,
+        nv_skewed,
+        prompt,
+        prefill_work_ms=[0.0] * 4,
+        decode_counts=[10, 8, 8, 6],
+        output_tokens=512,
+        decode_context_tokens=[10 * prompt, 8 * prompt, 8 * prompt, 6 * prompt],
+        decode_remaining_tokens=[10 * 256, 8 * 256, 8 * 256, 6 * 256],
+        total_remaining_output_tokens=[10 * 256, 8 * 256, 8 * 256, 6 * 256],
+        remaining_output_complete=[True] * 4,
+        auto_adapt=snap_zero_spill,
+    )
+    assert ev_skew["rank_gates"][0] == "decode_pressure"
+    assert ev_skew["gate"] is not None
+
+    # 2. Zero spill + balanced Decode load ([8, 8, 8, 8]): STILL cleanly chooses local HBM!
+    nv_bal = _view(3, inflight=[8] * 4, running=[8] * 4, kv_usage=[0.34] * 4)
+    ev_bal = native_gain_evidence(
+        cfg,
+        dec,
+        nv_bal,
+        prompt,
+        prefill_work_ms=[0.0] * 4,
+        decode_counts=[8] * 4,
+        output_tokens=512,
+        decode_context_tokens=[8 * prompt] * 4,
+        decode_remaining_tokens=[8 * 256] * 4,
+        total_remaining_output_tokens=[8 * 256] * 4,
+        remaining_output_complete=[True] * 4,
+        auto_adapt=snap_zero_spill,
+    )
+    assert ev_bal["gate"] is None and ev_bal["candidate_rank"] == 0
+
+    # 3. Real external spill (spill_pressure=0.66 -> ratio ~0.22): protects HBM even under moderate skew!
+    snap_spill = dict(
+        hbm_fill=[0.91] * 4,
+        spill_pressure=0.66,
+        hbm_stickiness_ratios=[0.22] * 4,
+        cluster_tpot_ms=27.0,
+        capacity_headroom=0.01,
+        home_depth=1536,
+    )
+    ev_spill = native_gain_evidence(
+        cfg,
+        dec,
+        nv_skewed,
+        prompt,
+        prefill_work_ms=[0.0] * 4,
+        decode_counts=[10, 8, 8, 6],
+        output_tokens=512,
+        decode_context_tokens=[10 * prompt, 8 * prompt, 8 * prompt, 6 * prompt],
+        decode_remaining_tokens=[10 * 256, 8 * 256, 8 * 256, 6 * 256],
+        total_remaining_output_tokens=[10 * 256, 8 * 256, 8 * 256, 6 * 256],
+        remaining_output_complete=[True] * 4,
+        auto_adapt=snap_spill,
+    )
+    assert ev_spill["gate"] is None and ev_spill["candidate_rank"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -463,7 +553,8 @@ async def test_end_to_end_auto_adapt_runtime_and_audit(tmp_path, monkeypatch):
     assert client.core_engines.index(chosen_mk) == 2
     row_mk = dispatch_rows(state)[-1]
     assert row_mk["admission"]["throughput"]["cluster_tpot_ms"] == pytest.approx(50.0, rel=1e-2)
-    assert row_mk["load_snapshot"]["auto_adapt"]["hbm_stickiness_ratios"][0] > 0.13
+    # With zero external spill, stickiness stays low (~0.028) instead of inflating to 0.15!
+    assert 0.02 < row_mk["load_snapshot"]["auto_adapt"]["hbm_stickiness_ratios"][0] <= 0.03
 
     # Drain all requests and verify full deterministic offline audit!
     await client.process_engine_outputs(client, batch("mk-req", 2, tokens=(1,), cached=0, done=True))

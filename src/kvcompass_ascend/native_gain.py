@@ -283,7 +283,7 @@ def throughput_projection(
 
     makespan_ms = None
     if use_tpot_makespan:
-        marginal_tpot = cluster_tpot * min(0.10, 0.5 / max(2.0, scale))
+        marginal_tpot = cluster_tpot * min(0.15, 1.0 / max(2.0, scale))
         makespan_ms = []
         for r in range(cfg.workers):
             if inflight[r] <= 0 or makespan_rem[r] <= 0.0:
