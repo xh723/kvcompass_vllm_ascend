@@ -26,6 +26,7 @@ STICKINESS_FLOOR = 0.01
 STICKINESS_FULL_DELTA = 0.02
 STICKINESS_SPILL_DELTA = 0.32
 STICKINESS_MAX = 0.35
+SSD_QUOTE_EWMA_ALPHA = 0.20
 
 MIN_TPOT_STEP_MS = 1.0
 MAX_TPOT_STEP_MS = 2000.0
@@ -261,7 +262,7 @@ class AutoAdaptController:
         )
 
     def observe_quote_media(self, decision) -> None:
-        """Track external SSD share seen in live routing quotes (zero latency noise)."""
+        """Track external SSD share seen in live routing quotes (O(1), zero dead-key noise)."""
         quotes = getattr(decision, "tier_quotes", None)
         if not quotes:
             return
@@ -269,7 +270,9 @@ class AutoAdaptController:
         if total_ext <= 0.0:
             return
         ssd_frac = sum(q.expected_ssd for q in quotes) / total_ext
-        self.ssd_quote_ewma = 0.9 * self.ssd_quote_ewma + 0.1 * ssd_frac
+        self.ssd_quote_ewma = (
+            (1.0 - SSD_QUOTE_EWMA_ALPHA) * self.ssd_quote_ewma + SSD_QUOTE_EWMA_ALPHA * ssd_frac
+        )
 
     def observe_engine_step(
         self,
@@ -352,18 +355,12 @@ class AutoAdaptController:
         ]
 
     def _spill_pressure(self, discovery, policy) -> float:
-        # Discovery._publish adds every shared DRAM key to shared_ssd_holders as well
-        # (because DRAM can precede SSD along a mixed chain). Count only keys that have
-        # actually spilled out of DRAM (ssd_holders - dram_holders) when SSD is enabled.
-        if self.cfg.ssd_enabled:
-            dram_holders = getattr(discovery, "shared_dram_holders", {})
-            ssd_holders = getattr(discovery, "shared_ssd_holders", {})
-            ssd_only = sum(1 for k in ssd_holders if k not in dram_holders)
-            total_ext = len(dram_holders) + ssd_only
-            disc_ssd_share = ssd_only / total_ext if total_ext > 0 else 0.0
-            ssd_share = max(disc_ssd_share, self.ssd_quote_ewma)
-        else:
-            ssd_share = 0.0
+        # Use strictly O(1) live-traffic signals rather than scanning discovery.shared_ssd_holders:
+        # one-shot cold suffixes evicted to SSD accumulate as dead unqueried directory keys
+        # (inflating spill pressure even when ssd_hits == 0) and O(|ssd_holders|) scans stall
+        # before_select() under low-reuse workloads.
+        del discovery
+        ssd_share = self.ssd_quote_ewma if self.cfg.ssd_enabled else 0.0
         dram_belief = float(getattr(policy, "shared_belief", {}).get(DRAM, 1.0))
         dram_loss = max(0.0, min(1.0, 1.0 - dram_belief))
         return min(1.0, max(0.0, ssd_share + dram_loss))

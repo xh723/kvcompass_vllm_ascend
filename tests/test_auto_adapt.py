@@ -150,17 +150,28 @@ def test_loop1_hbm_shadow_price_adapts_across_cold_full_ssd_spill_and_dram_loss(
     assert snap_full["spill_pressure"] == 0.0
     assert 0.02 < snap_full["hbm_stickiness_ratios"][0] <= 0.03
 
-    # C. 3-tier spilling to SSD (50% of external blocks on SSD): automatically ramps strongly!
+    # C. Dead unqueried cold SSD directory keys MUST NOT falsely inflate spill_pressure (hit30 fix!).
     for key in range(10):
         disc.shared_dram_holders[key].add(0)
-    for key in range(10, 20):
+    for key in range(10, 100):
         disc.shared_ssd_holders[key].add(0)
+    snap_dead_ssd = ctrl.snapshot_for_dispatch(disc, policy, nv_c32)
+    assert snap_dead_ssd["spill_pressure"] == 0.0
+    assert snap_dead_ssd["hbm_stickiness_ratios"][0] == pytest.approx(snap_full["hbm_stickiness_ratios"][0])
+
+    # D. Live routing quotes actually hitting SSD (50% SSD token share): automatically ramps strongly!
+    ssd_quote_dec = SimpleNamespace(
+        tier_quotes=[SimpleNamespace(expected_dram=5000.0, expected_ssd=5000.0) for _ in range(4)]
+    )
+    for _ in range(25):
+        ctrl.observe_quote_media(ssd_quote_dec)
     snap_ssd = ctrl.snapshot_for_dispatch(disc, policy, nv_c32)
-    assert snap_ssd["spill_pressure"] == pytest.approx(0.5)
+    assert snap_ssd["spill_pressure"] == pytest.approx(0.5, abs=0.01)
     assert snap_ssd["hbm_stickiness_ratios"][0] > snap_full["hbm_stickiness_ratios"][0] + 0.14
 
-    # D. DRAM-only eviction loss (shared_belief[DRAM] drops to 0.55): automatically raises shadow price,
+    # E. DRAM-only eviction loss (shared_belief[DRAM] drops to 0.55): automatically raises shadow price,
     # strictly capped at STICKINESS_MAX (0.35 < 0.50).
+    ctrl.ssd_quote_ewma = 0.0
     disc.shared_ssd_holders.clear()
     policy.shared_belief[DRAM] = 0.55
     snap_dram_loss = ctrl.snapshot_for_dispatch(disc, policy, nv_c32)
@@ -668,8 +679,8 @@ def test_configure_from_log_single_auto_adapt_flag(tmp_path):
 
 
 def test_bugfix_regressions_spill_pressure_makespan_bounds_and_untracked_inflight():
-    # Regression A: Discovery._publish puts shared DRAM keys in BOTH shared_dram_holders
-    # AND shared_ssd_holders. With 0 actual SSD blocks, spill_pressure MUST be 0.0 (not 0.5!).
+    # Regression A: Neither DRAM keys mirrored in shared_ssd_holders nor dead unqueried cold SSD keys
+    # may inflate spill_pressure (only O(1) live traffic SSD quotes and DRAM belief loss count!).
     cfg_t3 = _auto_cfg(workers=4, pool_blocks=2040, block_size=384, ssd=True)
     disc_t3 = Discovery(cfg_t3, ExactIndex(4), require_layout=False)
     for g in cfg_t3.group_modes:
@@ -680,20 +691,29 @@ def test_bugfix_regressions_spill_pressure_makespan_bounds_and_untracked_infligh
     ctrl_t3 = AutoAdaptController(cfg_t3)
     assert ctrl_t3._spill_pressure(disc_t3, policy_t3) == 0.0
 
-    # Adding one genuine SSD-only prefix (distinct tokens) raises spill_pressure to 0.50.
+    # Adding dead unqueried cold SSD-only keys keeps spill_pressure at 0.0 (no hit30 false inflation).
     for g in cfg_t3.group_modes:
         disc_t3.apply(
             0,
             store(hashes=[999], tokens=range(10000, 10384), parent=None, group=g, size=384, medium="SSD"),
         )
-    assert ctrl_t3._spill_pressure(disc_t3, policy_t3) == pytest.approx(0.5)
+    assert ctrl_t3._spill_pressure(disc_t3, policy_t3) == 0.0
 
-    # On shared DRAM-only (ssd=False), spill_pressure ignores shared_ssd_holders completely.
+    # Live routing quotes hitting SSD raise spill_pressure immediately via O(1) EWMA.
+    live_ssd_dec = SimpleNamespace(
+        tier_quotes=[SimpleNamespace(expected_dram=1000.0, expected_ssd=1000.0) for _ in range(4)]
+    )
+    ctrl_t3.observe_quote_media(live_ssd_dec)
+    assert ctrl_t3._spill_pressure(disc_t3, policy_t3) == pytest.approx(0.1)
+
+    # On shared DRAM-only (ssd=False), spill_pressure ignores SSD quotes completely.
     cfg_d = _auto_cfg(workers=4, pool_blocks=2040, block_size=384, ssd=False)
     disc_d = Discovery(cfg_d, ExactIndex(4), require_layout=False)
     for g in cfg_d.group_modes:
         put(disc_d, 0, "CPU", 0, 384, group=g, size=384)
-    assert AutoAdaptController(cfg_d)._spill_pressure(disc_d, RouterPolicy(cfg_d, disc_d)) == 0.0
+    ctrl_d = AutoAdaptController(cfg_d)
+    ctrl_d.observe_quote_media(live_ssd_dec)
+    assert ctrl_d._spill_pressure(disc_d, RouterPolicy(cfg_d, disc_d)) == 0.0
 
     # Regression B1: Unbounded max_tokens (e.g. 229,376 when omitted in OpenAI API) MUST NOT blow up makespan_ms.
     prompt = 32768
