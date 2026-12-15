@@ -304,6 +304,13 @@ class Config:
                 "affinity_auto_adapt requires shared offload Q with pooled beta, "
                 "pd_observe/pd_balanced throughput mode, hbm_capacity_guard and soft_prefix_home"
             )
+        if self.affinity_auto_adapt and (
+            self.affinity_hbm_stickiness_ratio > 0 or self.affinity_hbm_capacity_headroom != 0.05
+        ):
+            raise ValueError(
+                "affinity_auto_adapt dynamically controls HBM stickiness and capacity headroom; "
+                "leave static stickiness/headroom overrides unset"
+            )
         if self.affinity_conditional_reload and not (
             self.shared_offload
             and self.affinity_enabled

@@ -383,7 +383,7 @@ class InProcessRuntime:
             self.timings.record("inflight_coalesce_hash", (time.perf_counter_ns() - coalesce_started) / 1000)
         prefix_home_key = None
         ladder_digests = None
-        if text_eligible and self.prefix_homer is not None:
+        if text_eligible and self.prefix_homer is not None and self.auto_adapt is None:
             home_started = time.perf_counter_ns()
             reusable_cps = (
                 coalesce_checkpoints
@@ -394,24 +394,14 @@ class InProcessRuntime:
                 )
                 else None
             )
-            if self.auto_adapt is not None:
-                ladder_digests = extract_ladder_digests(
-                    request.prompt_token_ids,
-                    self.cfg.namespace,
-                    self.prefix_homer.block_size,
-                    min_blocks=self.prefix_homer.min_blocks,
-                    checkpoints=reusable_cps,
-                )
-                self.auto_adapt.observe_prefix_ladder(ladder_digests)
-            else:
-                prefix_home_key = prefix_home_anchor(
-                    request.prompt_token_ids,
-                    self.cfg.namespace,
-                    self.prefix_homer.block_size,
-                    min_blocks=self.prefix_homer.min_blocks,
-                    anchor_blocks=self.prefix_homer.anchor_blocks,
-                    checkpoints=reusable_cps,
-                )
+            prefix_home_key = prefix_home_anchor(
+                request.prompt_token_ids,
+                self.cfg.namespace,
+                self.prefix_homer.block_size,
+                min_blocks=self.prefix_homer.min_blocks,
+                anchor_blocks=self.prefix_homer.anchor_blocks,
+                checkpoints=reusable_cps,
+            )
             self.timings.record("soft_prefix_home_hash", (time.perf_counter_ns() - home_started) / 1000)
         if self.mode == "active":
             self.policy.native_inflight = [max(0, client.engine_inflight[e]) for e in client.core_engines]
@@ -447,6 +437,28 @@ class InProcessRuntime:
                     # Native-relative guards fall back without this context; never run a selector twice.
                     pass
                 if self.auto_adapt is not None:
+                    if text_eligible and self.prefix_homer is not None:
+                        home_started = time.perf_counter_ns()
+                        reusable_cps = (
+                            coalesce_checkpoints
+                            if (
+                                coalesce_checkpoints
+                                and self.inflight_coalescer is not None
+                                and self.inflight_coalescer.block_size == self.prefix_homer.block_size
+                            )
+                            else None
+                        )
+                        ladder_digests = extract_ladder_digests(
+                            request.prompt_token_ids,
+                            self.cfg.namespace,
+                            self.prefix_homer.block_size,
+                            min_blocks=self.prefix_homer.min_blocks,
+                            checkpoints=reusable_cps,
+                        )
+                        self.auto_adapt.observe_prefix_ladder(ladder_digests)
+                        self.timings.record(
+                            "soft_prefix_home_hash", (time.perf_counter_ns() - home_started) / 1000
+                        )
                     auto_adapt_snap = self.auto_adapt.snapshot_for_dispatch(
                         self.discovery, self.policy, native_view
                     )
@@ -601,6 +613,10 @@ class InProcessRuntime:
                                 "no_queue_advantage",
                                 "no_cache_advantage",
                                 "native_already_best",
+                                "no_native_latency_advantage",
+                                "decode_pressure",
+                                "kv_pressure",
+                                "hbm_capacity",
                             )
                         ):
                             if self.auto_adapt is not None and (
@@ -680,6 +696,7 @@ class InProcessRuntime:
                     self.policy.phase_load.get("decode_counts"),
                     admission,
                     prefill_work_ms=self.policy.phase_load.get("prefill_work_ms"),
+                    prefill_counts=self.policy.phase_load.get("prefill_counts"),
                     output_tokens=self.policy.current_output_tokens,
                     decode_context_tokens=self.policy.phase_load.get("decode_context_tokens"),
                     decode_remaining_tokens=self.policy.phase_load.get("decode_remaining_tokens"),

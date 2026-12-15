@@ -143,6 +143,7 @@ def throughput_projection(
     admission,
     *,
     prefill_work_ms=None,
+    prefill_counts=None,
     output_tokens=None,
     decode_context_tokens=None,
     decode_remaining_tokens=None,
@@ -221,10 +222,21 @@ def throughput_projection(
     ):
         mean_ctx = sum(decode_context_tokens) / total_decodes
         components.append([(float(c) / mean_ctx) / scale for c in decode_context_tokens])
-    rem_complete_ok = remaining_output_complete is None or (
-        isinstance(remaining_output_complete, (list, tuple))
-        and len(remaining_output_complete) == cfg.workers
-        and all(v is True for v in remaining_output_complete)
+    tracked_matches_inflight = True
+    if prefill_counts is not None:
+        tracked_matches_inflight = (
+            isinstance(prefill_counts, (list, tuple))
+            and len(prefill_counts) == cfg.workers
+            and all(type(c) is int and c >= 0 for c in prefill_counts)
+            and all(p + d == n for p, d, n in zip(prefill_counts, decode_counts, inflight))
+        )
+    rem_complete_ok = tracked_matches_inflight and (
+        remaining_output_complete is None
+        or (
+            isinstance(remaining_output_complete, (list, tuple))
+            and len(remaining_output_complete) == cfg.workers
+            and all(v is True for v in remaining_output_complete)
+        )
     )
     has_total_rem = (
         rem_complete_ok
@@ -283,7 +295,12 @@ def throughput_projection(
                     if type(output_tokens) is int and output_tokens > 0
                     else avg_rem
                 )
-                makespan_ms.append(marginal_tpot * overlap * (inflight[r] / scale))
+                raw_mk = marginal_tpot * overlap * (inflight[r] / scale)
+                # Smooth strictly-monotonic Michaelis-Menten bound M*x/(x+M):
+                # preserves exact ms scale for small x, preserves strict ordering across
+                # all remaining lengths, and bounds unbounded max_tokens (< 0.75 * beta * prompt).
+                max_mk = 0.75 * cfg.beta_ms_per_token[r] * prompt_tokens
+                makespan_ms.append(max_mk * raw_mk / (raw_mk + max_mk) if max_mk > 0.0 else 0.0)
 
     base = admission.get("effective_estimates_ms") or estimates
     costs = [
@@ -518,6 +535,7 @@ def native_gain_evidence(
                 prompt_tokens,
                 decode_counts,
                 proj_admission,
+                prefill_counts=prefill_counts,
                 output_tokens=output_tokens,
                 decode_context_tokens=decode_context_tokens,
                 decode_remaining_tokens=decode_remaining_tokens,

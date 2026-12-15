@@ -45,7 +45,7 @@ HOME_TOP_SHARE_ENTER = 0.60
 HOME_TOP_SHARE_EXIT = 0.75
 HOME_REPEAT_ENTER = 0.15
 HOME_REPEAT_EXIT = 0.08
-HOME_MAX_LEVELS = 12
+HOME_MAX_LEVELS = 8
 
 
 def canonical_ladder_depths(
@@ -352,10 +352,18 @@ class AutoAdaptController:
         ]
 
     def _spill_pressure(self, discovery, policy) -> float:
-        dram_keys = len(getattr(discovery, "shared_dram_holders", ()))
-        ssd_keys = len(getattr(discovery, "shared_ssd_holders", ()))
-        disc_ssd_share = ssd_keys / (dram_keys + ssd_keys) if (dram_keys + ssd_keys) > 0 else 0.0
-        ssd_share = max(disc_ssd_share, self.ssd_quote_ewma)
+        # Discovery._publish adds every shared DRAM key to shared_ssd_holders as well
+        # (because DRAM can precede SSD along a mixed chain). Count only keys that have
+        # actually spilled out of DRAM (ssd_holders - dram_holders) when SSD is enabled.
+        if self.cfg.ssd_enabled:
+            dram_holders = getattr(discovery, "shared_dram_holders", {})
+            ssd_holders = getattr(discovery, "shared_ssd_holders", {})
+            ssd_only = sum(1 for k in ssd_holders if k not in dram_holders)
+            total_ext = len(dram_holders) + ssd_only
+            disc_ssd_share = ssd_only / total_ext if total_ext > 0 else 0.0
+            ssd_share = max(disc_ssd_share, self.ssd_quote_ewma)
+        else:
+            ssd_share = 0.0
         dram_belief = float(getattr(policy, "shared_belief", {}).get(DRAM, 1.0))
         dram_loss = max(0.0, min(1.0, 1.0 - dram_belief))
         return min(1.0, max(0.0, ssd_share + dram_loss))

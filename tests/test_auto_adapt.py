@@ -9,11 +9,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conftest import store
 from test_active import dispatch_rows
 from test_completion_reservation import script
 from test_engine_state import DirectClient
 from test_inprocess import batch, request
 from test_offload_synergy_v2 import _bootstrap_4dp_runtime, _hybrid_layout, _quote, _shared_offload_cfg, _view
+from test_tier_chain import put
 
 from kvcompass_ascend import inprocess
 from kvcompass_ascend.auto_adapt import (
@@ -241,7 +243,7 @@ def test_loop2_clean_decode_tpot_ignores_prefill_stalls_and_scales_makespan():
     )
     assert ev_cold["gate"] is None and ev_cold["candidate_rank"] == 3
     assert ev_cold["throughput"]["cluster_tpot_ms"] == 55.0
-    assert ev_cold["throughput"]["makespan_ms"][0] > ev_cold["throughput"]["makespan_ms"][3] + 1000.0
+    assert ev_cold["throughput"]["makespan_ms"][0] > ev_cold["throughput"]["makespan_ms"][3] + 500.0
 
     # ...yet NEVER throws away a real 20K HBM cache hit (proving marginal scaling avoids 12x blow-up!).
     hit = 20000
@@ -566,3 +568,170 @@ def test_configure_from_log_single_auto_adapt_flag(tmp_path):
     )
     assert proc2.returncode == 0, proc2.stderr
     assert Config.load(out_reset).affinity_auto_adapt is False
+
+    # Static stickiness/headroom overrides must be rejected when affinity_auto_adapt is True.
+    with pytest.raises(ValueError, match="affinity_auto_adapt"):
+        replace(cfg_auto, affinity_hbm_stickiness_ratio=0.15).validate()
+    with pytest.raises(ValueError, match="affinity_auto_adapt"):
+        replace(cfg_auto, affinity_hbm_capacity_headroom=0.08).validate()
+
+
+def test_bugfix_regressions_spill_pressure_makespan_bounds_and_untracked_inflight():
+    # Regression A: Discovery._publish puts shared DRAM keys in BOTH shared_dram_holders
+    # AND shared_ssd_holders. With 0 actual SSD blocks, spill_pressure MUST be 0.0 (not 0.5!).
+    cfg_t3 = _auto_cfg(workers=4, pool_blocks=2040, block_size=384, ssd=True)
+    disc_t3 = Discovery(cfg_t3, ExactIndex(4), require_layout=False)
+    for g in cfg_t3.group_modes:
+        put(disc_t3, 0, "CPU", 0, 384, group=g, size=384)
+    assert len(disc_t3.shared_dram_holders) == 1
+    assert len(disc_t3.shared_ssd_holders) == 1  # DRAM key is also in shared_ssd_holders!
+    policy_t3 = RouterPolicy(cfg_t3, disc_t3)
+    ctrl_t3 = AutoAdaptController(cfg_t3)
+    assert ctrl_t3._spill_pressure(disc_t3, policy_t3) == 0.0
+
+    # Adding one genuine SSD-only prefix (distinct tokens) raises spill_pressure to 0.50.
+    for g in cfg_t3.group_modes:
+        disc_t3.apply(
+            0,
+            store(hashes=[999], tokens=range(10000, 10384), parent=None, group=g, size=384, medium="SSD"),
+        )
+    assert ctrl_t3._spill_pressure(disc_t3, policy_t3) == pytest.approx(0.5)
+
+    # On shared DRAM-only (ssd=False), spill_pressure ignores shared_ssd_holders completely.
+    cfg_d = _auto_cfg(workers=4, pool_blocks=2040, block_size=384, ssd=False)
+    disc_d = Discovery(cfg_d, ExactIndex(4), require_layout=False)
+    for g in cfg_d.group_modes:
+        put(disc_d, 0, "CPU", 0, 384, group=g, size=384)
+    assert AutoAdaptController(cfg_d)._spill_pressure(disc_d, RouterPolicy(cfg_d, disc_d)) == 0.0
+
+    # Regression B1: Unbounded max_tokens (e.g. 229,376 when omitted in OpenAI API) MUST NOT blow up makespan_ms.
+    prompt = 32768
+    q_cold = _quote(cfg_t3)
+    hit = 20000
+    dec_hit = dict(
+        rank=0,
+        matches=[hit, 0, 0, 0],
+        tiers=[HBM, NONE, NONE, NONE],
+        effective_belief=[1.0] * 4,
+        queue_ms=[0.0] * 4,
+        scores_ms=[1085.0, 2785.0, 2785.0, 2785.0],
+        tier_quotes=[_quote(cfg_t3, hbm=hit), q_cold, q_cold, q_cold],
+    )
+    nv = _view(3, inflight=[8] * 4, running=[8] * 4, kv_usage=[0.4] * 4)
+    snap_obs = dict(
+        hbm_fill=[0.9] * 4,
+        spill_pressure=0.0,
+        hbm_stickiness_ratios=[0.15] * 4,
+        cluster_tpot_ms=55.0,
+        capacity_headroom=0.02,
+        home_depth=None,
+    )
+    ev_huge = native_gain_evidence(
+        cfg_t3,
+        dec_hit,
+        nv,
+        prompt,
+        prefill_work_ms=[0.0] * 4,
+        prefill_counts=[0] * 4,
+        decode_counts=[8] * 4,
+        output_tokens=229376,
+        decode_context_tokens=[8 * 32768] * 4,
+        decode_remaining_tokens=[8 * 229376, 8 * 200, 8 * 200, 8 * 200],
+        total_remaining_output_tokens=[8 * 229376, 8 * 200, 8 * 200, 8 * 200],
+        remaining_output_complete=[True] * 4,
+        auto_adapt=snap_obs,
+    )
+    # Bounded by observed_output_tokens horizon (2*400) and <= beta*prompt -> 20K HBM hit still wins!
+    assert ev_huge["throughput"]["makespan_ms"][0] <= cfg_t3.beta_ms_per_token[0] * prompt
+    assert ev_huge["gate"] is None and ev_huge["candidate_rank"] == 0
+
+    # Regression B2: Untracked inflight request (prefill+decode != inflight) safely disables makespan_ms.
+    ev_untracked = native_gain_evidence(
+        cfg_t3,
+        dec_hit,
+        nv,
+        prompt,
+        prefill_work_ms=[0.0] * 4,
+        prefill_counts=[0, 0, 0, 0],
+        decode_counts=[7, 8, 8, 8],  # Rank 0 has 1 untracked request (7 < inflight=8)!
+        output_tokens=512,
+        decode_context_tokens=[8 * 32768] * 4,
+        decode_remaining_tokens=[3500, 3500, 3500, 400],
+        total_remaining_output_tokens=[3500, 3500, 3500, 400],
+        remaining_output_complete=[True] * 4,
+        auto_adapt=snap_obs,
+    )
+    assert "makespan_ms" not in ev_untracked["throughput"]
+
+
+async def test_bugfix_regressions_bypass_window_isolation_and_homer_gate_trigger(tmp_path):
+    cfg = _auto_cfg(workers=4, pool_blocks=2040, block_size=384, ssd=True)
+    client, state = await _bootstrap_4dp_runtime(tmp_path, cfg, coalesce=False)
+
+    # Regression D: Explicit-rank probes MUST NOT pollute AdaptivePrefixDepth's sliding window.
+    probe_toks = [123456 + i for i in range(4096)]
+    for i in range(12):
+        r = request(f"exp-{i}", prompt_token_ids=probe_toks, data_parallel_rank=0)
+        r.sampling_params = SimpleNamespace(max_tokens=512, extra_args=None)
+        client.get_core_engine_for_request(r)
+        await client.process_engine_outputs(client, batch(f"exp-{i}", 0, tokens=(1,), cached=0, done=True))
+    assert len(state.auto_adapt.prefix_depth.window) == 0
+    assert state.auto_adapt.prefix_depth.active_depth is None
+
+    # Regression C: SoftPrefixHomer still activates when decision.rank hits no_native_latency_advantage
+    # due to asymmetric hbm_fill on an equal-shared-DRAM request, while home_rank is clean!
+    fams = [[fam * 100000 + i for i in range(4096)] for fam in range(4)]
+    for i in range(12):
+        r = request(f"w-{i}", prompt_token_ids=fams[i % 4] + [900000 + i])
+        r.sampling_params = SimpleNamespace(max_tokens=512, extra_args=None)
+        chosen = client.get_core_engine_for_request(r)
+        rk = client.core_engines.index(chosen)
+        await client.process_engine_outputs(client, batch(f"w-{i}", rk, tokens=(1,), cached=0, done=True))
+    depth = state.auto_adapt.prefix_depth.active_depth
+    assert depth == 4 * 384
+
+    # Pick a family whose home_rank is NOT 0 and NOT 1 (say 2 or 3).
+    chosen_fam = None
+    for fam_toks in fams:
+        dig = dict(extract_ladder_digests(fam_toks + [1], cfg.namespace, 384))[depth]
+        h = state.prefix_homer.home_rank(dig)
+        if h in (2, 3):
+            chosen_fam = fam_toks
+            home_rank = h
+            break
+    assert chosen_fam is not None
+
+    # Seed shared DRAM on chosen_fam[:1536], make Rank 1 have high hbm_fill (higher stickiness penalty ->
+    # no_native_latency_advantage when decision.rank == 1 and prefill_work_ms[1] < prefill_work_ms[0]),
+    # while home_rank and native=0 are equal & clean!
+    for g in cfg.group_modes:
+        state.discovery.apply(
+            0,
+            store(
+                hashes=range(1, 5),
+                tokens=chosen_fam[:1536],
+                parent=None,
+                group=g,
+                size=384,
+                medium="CPU",
+            ),
+        )
+    state.discovery.ranks[0].gpu_resident_blocks = 100
+    state.discovery.ranks[1].gpu_resident_blocks = 2000  # High hbm_fill -> higher stickiness penalty!
+    state.discovery.ranks[2].gpu_resident_blocks = 100
+    state.discovery.ranks[3].gpu_resident_blocks = 100
+    # Ensure native_lb_view selects Rank 0 (not home_rank!) and decision.rank lands on Rank 1.
+    for e in client.core_engines:
+        client.engine_inflight[e] = 0
+    client.lb_engines = [[0, 0, 0.2] for _ in range(4)]
+    state.policy.rotation = 1
+    client.eng_start_index = 0
+    r_test = request("shared-home", prompt_token_ids=chosen_fam + [888888])
+    r_test.sampling_params = SimpleNamespace(max_tokens=512, extra_args=None)
+    chosen_c = client.get_core_engine_for_request(r_test)
+    assert client.core_engines.index(chosen_c) == home_rank
+    row = dispatch_rows(state)[-1]
+    assert row["soft_prefix_home_applied"] is True
+    await client.process_engine_outputs(client, batch("shared-home", home_rank, tokens=(1,), cached=0, done=True))
+    assert audit(cfg, list(state.rows), state.snapshot())["passed"]
+

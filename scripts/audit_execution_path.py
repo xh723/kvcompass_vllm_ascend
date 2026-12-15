@@ -108,6 +108,7 @@ def assess(cfg, rows, status, require_passthrough=False):
                     decode,
                     evidence,
                     prefill_work_ms=work,
+                    prefill_counts=prefill_counts,
                     output_tokens=output_tokens,
                     decode_context_tokens=decode_context,
                     decode_remaining_tokens=decode_remaining,
