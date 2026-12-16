@@ -178,3 +178,114 @@ def test_sparse_full_chain_runs_and_checkpoint_canonical_descriptor():
     checkpoint = msgspec.structs.replace(event, block_hashes=[40], block_size=8, extra_keys=[None])
     canonical = split_stored_event(checkpoint, {40: 8}, [10, 20, 30, 40], list(range(1, 9)), 2, True)[0]
     assert canonical.block_size == 2 and canonical.parent_block_hash == 30 and canonical.token_ids == [7, 8]
+
+
+def test_hybrid_multi_block_size_checkpoint_alignment_omits_subblock_orphans_and_anchors_parents():
+    """When full_attention.block_size = 3 * hash_block_size (e.g. 2304 vs 768), Mamba checkpoints
+    must align to full_attention boundaries and link to real full_attention parents, never creating
+    unresolvable sub-block orphans in EngineRegistry snapshots."""
+    import asyncio
+
+    from test_engine_state import DirectClient, layout
+
+    from kvcompass_ascend.config import Config
+    from kvcompass_ascend.engine_state import EngineRegistry, layout_contract
+    from kvcompass_ascend.engine_subscriber import EngineStateSubscriber
+    from kvcompass_ascend.events import Discovery
+    from kvcompass_ascend.index import ExactIndex
+    from kvcompass_ascend.policy import RouterPolicy
+
+    pool, api, original = source_pool()
+    pool.hash_block_size = 2  # Scaled 3:1 ratio mirroring 2304 vs 768 (full=6, hash=2)
+
+    # Add cache_partial_block mirroring upstream BlockPool behavior on sub-block Mamba checkpoints.
+    def cache_partial_block(
+        request, block, num_tokens, kv_cache_group_id, block_size, replace_existing_hashes=False
+    ):
+        idx = num_tokens // pool.hash_block_size - 1
+        h = request.block_hashes[idx]
+        if replace_existing_hashes and block.block_hash is not None:
+            pool.kv_event_queue.append(
+                original.BlockRemoved(block_hashes=[block.block_hash], medium="GPU", group_idx=kv_cache_group_id)
+            )
+        block.block_hash = h
+        pool.actual_hashes.add((h, kv_cache_group_id))
+        start = num_tokens - pool.hash_block_size
+        parent = request.block_hashes[start // pool.hash_block_size - 1] if start else None
+        pool.kv_event_queue.append(
+            original.BlockStored(
+                block_hashes=[h],
+                parent_block_hash=parent,
+                token_ids=request.all_token_ids[start:num_tokens],
+                block_size=pool.hash_block_size,
+                lora_id=None,
+                medium="GPU",
+                lora_name=None,
+                extra_keys=[None],
+                group_idx=kv_cache_group_id,
+            )
+        )
+        return (h, kv_cache_group_id)
+
+    pool.cache_partial_block = cache_partial_block
+    install_pool_event_adapter(pool, {1}, checkpoint_alignment=6, api=api)
+
+    # 12 tokens = 6 hash blocks (H0..H5), 2 full_attention blocks of size 6 (H2 @ 6, H5 @ 12).
+    req = SimpleNamespace(
+        all_token_ids=list(range(1, 13)),
+        block_hashes=[10, 20, 30, 40, 50, 60],
+        lora_request=None,
+        session_id=None,
+    )
+    # 1. Full attention caches H2 (30, tokens 1..6) and H5 (60, tokens 7..12).
+    full_blocks = [SimpleNamespace(is_null=False, block_hash=None) for _ in range(2)]
+    pool.cache_full_blocks(req, full_blocks, 0, 2, 6, 0)
+
+    # 2. Mamba partial checkpoints at non-aligned 8 (40) and 10 (50) must be dropped,
+    #    while preserving BlockRemoved when replace_existing_hashes=True!
+    mamba_blk = SimpleNamespace(is_null=False, block_hash=None)
+    pool.cache_partial_block(req, mamba_blk, 8, 1, 6, replace_existing_hashes=False)
+    pool.cache_partial_block(req, mamba_blk, 10, 1, 6, replace_existing_hashes=True)
+    # Aligned partial checkpoint at 12 (60) must be rewritten to block_size=6, parent=30 (H2)!
+    pool.cache_partial_block(req, mamba_blk, 12, 1, 6, replace_existing_hashes=True)
+
+    # 3. Also verify emit_cached_block_events skips non-aligned 8/10 and anchors 12 to parent 30!
+    q_before_reuse = len(pool.kv_event_queue)
+    pool.emit_cached_block_events(req, 2, 6, 1)
+    reuse_events = pool.kv_event_queue[q_before_reuse:]
+    assert len(reuse_events) == 1
+    assert reuse_events[0].block_hashes == [60]
+    assert reuse_events[0].parent_block_hash == 30
+    assert reuse_events[0].block_size == 6
+    assert reuse_events[0].token_ids == list(range(7, 13))
+
+    # 4. Feed all emitted events into EngineRegistry + EngineStateSubscriber.restore() -> zero orphan errors!
+    rec = layout(0, "epoch-0")
+    rec["groups"][0]["block_size"] = 6
+    rec["groups"][1]["block_size"] = 2
+    rec["cache_geometry"] = {"hash_block_size": 2, "scheduler_block_size": 6, "hit_alignment_tokens": 6}
+    registry = EngineRegistry(rec)
+    normalized = [wire_event(original, ev) for ev in pool.kv_event_queue]
+    registry.ingest(normalized)
+    # Neither 40 nor 50 should pollute registry.nodes as unreachable sub-block orphans.
+    assert (1, "i:40") not in registry.nodes
+    assert (1, "i:50") not in registry.nodes
+    assert registry.nodes[(1, "i:60")]["parent"] == 30
+
+    cfg = Config(
+        workers=2,
+        group_modes={0: "full", 1: "checkpoint"},
+        cuts=[6, 12],
+        cut_mode="observed",
+        affinity_enabled=True,
+        engine_state_enabled=True,
+        engine_contract=layout_contract(rec),
+        beta_ms_per_token=[0.1, 0.1],
+        network_ms=[0.0, 0.0],
+    )
+    disc = Discovery(cfg, ExactIndex(2), require_layout=True)
+    sub = EngineStateSubscriber(cfg, disc, 0, client=DirectClient(registry))
+    asyncio.run(sub.restore())
+    assert disc.fresh(0)
+    assert RouterPolicy(cfg, disc).lookup(list(range(1, 13)) + [999])[0] == [12, 0]
+

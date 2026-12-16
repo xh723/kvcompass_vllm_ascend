@@ -6,6 +6,7 @@ This module is imported only by the vLLM engine, never by the CPU router.
 
 import hashlib
 import json
+import math
 import multiprocessing
 import os
 import time
@@ -121,8 +122,14 @@ class InspectAsyncScheduler(AsyncScheduler):
         pools = {self.kv_cache_manager.block_pool}
         pools.update(manager.block_pool for manager in self.kv_cache_manager.coordinator.single_type_managers)
         checkpoint_groups = [group["group_idx"] for group in groups if group["kind"] == "mamba"]
+        full_sizes = [
+            group["block_size"]
+            for group in groups
+            if group["kind"] == "full_attention" and type(group.get("block_size")) is int and group["block_size"] > 0
+        ]
+        checkpoint_alignment = math.lcm(*full_sizes) if full_sizes else 0
         for pool in pools:
-            install_pool_event_adapter(pool, checkpoint_groups)
+            install_pool_event_adapter(pool, checkpoint_groups, checkpoint_alignment=checkpoint_alignment)
         state_enabled = os.environ.get("KVCOMPASS_ENGINE_STATE_ENABLED", "1")
         if state_enabled not in ("0", "1"):
             raise ValueError("KVCOMPASS_ENGINE_STATE_ENABLED must be 0/1")

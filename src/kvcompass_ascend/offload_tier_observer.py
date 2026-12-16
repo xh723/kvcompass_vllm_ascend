@@ -154,6 +154,7 @@ class OffloadTierObserver:
         self.lock = registry.lock
         self._poll_lock = threading.Lock()
         self.tracked: OrderedDict[tuple[int, str], dict] = OrderedDict()
+        self._by_hash: dict[str, set[tuple[int, str]]] = defaultdict(set)
         self.priority_queue: OrderedDict[tuple[int, str], None] = OrderedDict()
         self._non_gpu = OrderedDict()
         self._confirmed = OrderedDict()
@@ -179,6 +180,8 @@ class OffloadTierObserver:
         self.empty_responses = self.timeouts = self.consecutive_failures = 0
         self.expired = self.capacity_evictions = self.capacity_resets = 0
         self.unresolved_hash_skips = 0
+        self.deferred_orphans = 0
+        self.dropped_orphans = 0
         self.priority_polls = 0
         self.background_polls = 0
         self.polls_completed = 0
@@ -210,6 +213,8 @@ class OffloadTierObserver:
                 priority_polls=self.priority_polls,
                 background_polls=self.background_polls,
                 unresolved_hash_skips=self.unresolved_hash_skips,
+                deferred_orphans=self.deferred_orphans,
+                dropped_orphans=self.dropped_orphans,
                 empty_responses=self.empty_responses,
                 poll_errors=self.poll_errors,
                 timeouts=self.timeouts,
@@ -258,6 +263,11 @@ class OffloadTierObserver:
             self._group_recent[key[0]] -= 1
         self._group_sizes[key[0]] -= 1
         self.tracked.pop(key)
+        bucket = self._by_hash.get(key[1])
+        if bucket is not None:
+            bucket.discard(key)
+            if not bucket:
+                del self._by_hash[key[1]]
         self.priority_queue.pop(key, None)
         self._non_gpu.pop(key, None)
 
@@ -420,6 +430,7 @@ class OffloadTierObserver:
                             "external_medium": None,
                             "miss_polls": 0,
                         }
+                        self._by_hash[hid].add(key)
                         self._mark_priority_locked(key)
                     parent = raw
             while len(self.tracked) > self.max_tracked:
@@ -584,13 +595,79 @@ class OffloadTierObserver:
             for key, identity, start, end in spans
         ]
 
+    def _toposort_confirmed(self, result):
+        """Order confirmed items in one batch so parent hashes precede child hashes."""
+        confirmed = []
+        others = []
+        by_hash = defaultdict(list)
+        for idx, item in enumerate(result):
+            key, identity, observed, _, _ = item
+            if observed is None:
+                others.append(item)
+                continue
+            live = self.tracked.get(key)
+            if live is None or live["identity"] is not identity:
+                continue
+            confirmed.append((idx, item, live))
+            by_hash[key[1]].append(idx)
+        if len(confirmed) <= 1:
+            return [item for _, item, _ in confirmed] + others
+        by_idx = {idx: (item, live) for idx, item, live in confirmed}
+        visited: set[int] = set()
+        visiting: set[int] = set()
+        ordered = []
+
+        def visit(idx: int) -> None:
+            if idx in visited or idx in visiting:
+                return
+            visiting.add(idx)
+            item, live = by_idx[idx]
+            parent_hid = hash_id(live["parent"])
+            if parent_hid is not None:
+                for p_idx in by_hash.get(parent_hid, ()):
+                    visit(p_idx)
+            visiting.remove(idx)
+            visited.add(idx)
+            ordered.append(item)
+
+        for idx, _, _ in confirmed:
+            visit(idx)
+        return ordered + others
+
+    def _tracked_ancestor_chain(self, key: tuple[int, str], published_hashes: set[str]):
+        """Return missing tracked ancestor keys root-first if anchored, else None."""
+        chain: list[tuple[int, str]] = []
+        seen: set[str] = {key[1]}
+        curr = self.tracked.get(key)
+        while curr is not None:
+            parent_hid = hash_id(curr["parent"])
+            if (
+                parent_hid is None
+                or self.registry.has_hash(parent_hid)
+                or parent_hid in published_hashes
+            ):
+                chain.reverse()
+                return chain
+            if parent_hid in seen:
+                return None
+            seen.add(parent_hid)
+            candidates = self._by_hash.get(parent_hid)
+            if not candidates:
+                return None
+            same_group = (key[0], parent_hid)
+            chosen = same_group if same_group in candidates else next(iter(candidates))
+            chain.append(chosen)
+            curr = self.tracked.get(chosen)
+        return None
+
     def _publish(self, result, started):
         events = []
         self.polls_completed += 1
         self.consecutive_failures = 0
         self.last_error = None
         self._last_success = started
-        for key, identity, observed, ssd_only, ssd_with_gva in result:
+        published_hashes: set[str] = set()
+        for key, identity, observed, ssd_only, ssd_with_gva in self._toposort_confirmed(result):
             live = self.tracked.get(key)
             if live is None or live["identity"] is not identity:
                 continue
@@ -620,6 +697,28 @@ class OffloadTierObserver:
                 continue
             live["miss_polls"] = 0
             if observed != previous:
+                parent_hid = hash_id(live["parent"])
+                anchored = (
+                    parent_hid is None
+                    or self.registry.has_hash(parent_hid)
+                    or self.registry.has_hash(key[1])
+                    or parent_hid in published_hashes
+                )
+                if not anchored:
+                    ancestors = self._tracked_ancestor_chain(key, published_hashes)
+                    if ancestors:
+                        # Ancestors are still tracked locally; poll them first so the
+                        # prefix chain re-anchors cleanly without injecting an orphan.
+                        for anc in ancestors:
+                            self._mark_priority_locked(anc)
+                        self._mark_priority_locked(key)
+                        self.deferred_orphans += 1
+                    else:
+                        self._removed(key, events)
+                        self.dropped_orphans += 1
+                        if not live["in_gpu"]:
+                            self._forget(key, events)
+                    continue
                 # Store first so propagation never loses the parent on a tier transition.
                 events.append(
                     dict(
@@ -635,6 +734,7 @@ class OffloadTierObserver:
                 self._removed(key, events)
                 live["external_medium"] = observed
                 self._group_confirmed[key[0]] += 1
+            published_hashes.add(key[1])
             self._confirmed[key] = started
             self._confirmed.move_to_end(key)
         self.registry.ingest(events)

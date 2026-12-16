@@ -231,13 +231,44 @@ class EngineRegistry:
         self.rank = layout["rank"]
         self.max_nodes, self.log_bytes, self.log_entries = max_nodes, log_bytes, log_entries
         self.nodes, self.log, self.leases = {}, deque(), OrderedDict()
+        self._hash_counts: dict[str, int] = {}
         self.revision, self.log_size = 0, 0
         self.error = None
         self.removals_since_compact = 0
+        self.orphans_skipped = 0
+        self.orphans_pruned = 0
         self.token_ids, self.max_token_ids = 0, max_token_ids
         self.progress = {"available": False, "reason": "not yet sampled"}
         self.lock = threading.RLock()
         self.offload_tier_observer = None
+
+    def has_hash(self, hid: str) -> bool:
+        return bool(self._hash_counts.get(hid))
+
+    def _rebuild_hash_counts(self) -> None:
+        counts: dict[str, int] = {}
+        for _, hid in self.nodes:
+            counts[hid] = counts.get(hid, 0) + 1
+        self._hash_counts = counts
+
+    def _root_reachable_hashes(self) -> set[str]:
+        children: dict[str, set[str]] = {}
+        roots: set[str] = set()
+        for (_, hid), node in self.nodes.items():
+            parent = hash_id(node["parent"])
+            if parent is None:
+                roots.add(hid)
+            else:
+                children.setdefault(parent, set()).add(hid)
+        reachable = set(roots)
+        pending = deque(roots)
+        while pending:
+            curr = pending.popleft()
+            for child in children.get(curr, ()):
+                if child not in reachable:
+                    reachable.add(child)
+                    pending.append(child)
+        return reachable
 
     def fail(self, exc):
         with self.lock:
@@ -249,6 +280,7 @@ class EngineRegistry:
             medium = event.get("medium")
             if medium is None:
                 self.nodes.clear()
+                self._hash_counts.clear()
                 self.token_ids = 0
             else:
                 if medium not in self.media:
@@ -258,19 +290,19 @@ class EngineRegistry:
                         remaining = [tier for tier in node["media"] if tier != medium]
                         self.nodes[key] = {**node, "media": remaining}
                 self.compact()
-            return
+            return [event]
         group, medium = event.get("group_idx"), event.get("medium")
         if group not in {g["group_idx"] for g in self.contract["groups"]}:
             raise ValueError("event cache group outside actual layout")
         if medium not in self.media or event.get("locality") == "REMOTE" or event.get("ownership"):
-            return
+            return [event]
         if kind == "BlockRemoved":
             for raw in event["block_hashes"]:
                 key = (group, hash_id(raw))
                 node = self.nodes.get(key)
                 if node is not None and medium in node["media"]:
                     self.nodes[key] = {**node, "media": [tier for tier in node["media"] if tier != medium]}
-            return
+            return [event]
         if kind != "BlockStored":
             raise ValueError("unsupported engine cache event")
         if (
@@ -278,21 +310,35 @@ class EngineRegistry:
             or event.get("lora_name")
             or any(event.get("extra_keys") or [])
         ):
-            return
+            return [event]
         hashes, tokens, block = event["block_hashes"], event["token_ids"], event["block_size"]
         if type(block) is not int or block <= 0 or len(tokens) != block * len(hashes):
             raise ValueError("invalid normalized cache range")
         token_bytes(tokens)
         parent = event.get("parent_block_hash")
+        extra = event.get("extra_keys")
+        external = medium != "GPU"
+        accepted = []
+        skipped_any = False
         for index, raw in enumerate(hashes):
-            key = (group, hash_id(raw))
-            if key[1] is None or key[1] == hash_id(parent):
+            hid = hash_id(raw)
+            parent_hid = hash_id(parent)
+            key = (group, hid)
+            if hid is None or hid == parent_hid:
                 raise ValueError("invalid engine hash chain")
+            if external and parent_hid is not None and not self.has_hash(parent_hid) and not self.has_hash(hid):
+                # Never allow an unanchored external hint whose ancestor chain was already
+                # evicted/compacted away to poison self.nodes or trigger restore loops.
+                self.orphans_skipped += 1
+                skipped_any = True
+                parent = raw
+                continue
+            chunk = tuple(tokens[index * block : (index + 1) * block])
             node = dict(
                 group=group,
                 hash=raw,
                 parent=parent,
-                tokens=tuple(tokens[index * block : (index + 1) * block]),
+                tokens=chunk,
                 media=[medium],
             )
             old = self.nodes.get(key)
@@ -303,23 +349,42 @@ class EngineRegistry:
                 node["media"] = sorted({*old["media"], medium})
             else:
                 self.token_ids += len(node["tokens"])
+                self._hash_counts[hid] = self._hash_counts.get(hid, 0) + 1
             self.nodes[key] = node
+            if external:
+                accepted.append(
+                    {
+                        **event,
+                        "block_hashes": [raw],
+                        "parent_block_hash": parent,
+                        "token_ids": tokens[index * block : (index + 1) * block],
+                        "extra_keys": extra[index : index + 1] if extra else None,
+                    }
+                )
             parent = raw
+        if external and skipped_any:
+            return accepted
+        return [event]
 
     def compact(self):
-        """Keep nonresident ancestors; never reconstruct a token sequence from a hash."""
-        by_hash = {}
+        """Keep nonresident ancestors of root-reachable resident states; never ship unresolvable orphans."""
+        by_hash: dict[str, list[dict]] = {}
         for key, node in self.nodes.items():
             by_hash.setdefault(key[1], []).append(node)
-        needed = {key[1] for key, node in self.nodes.items() if node["media"]}
+        reachable = self._root_reachable_hashes()
+        pruned = sum(1 for key, node in self.nodes.items() if node["media"] and key[1] not in reachable)
+        if pruned:
+            self.orphans_pruned += pruned
+        needed = {key[1] for key, node in self.nodes.items() if node["media"] and key[1] in reachable}
         pending = list(needed)
         while pending:
             for node in by_hash.get(pending.pop(), ()):
                 parent = hash_id(node["parent"])
-                if parent is not None and parent not in needed:
+                if parent is not None and parent in reachable and parent not in needed:
                     needed.add(parent)
                     pending.append(parent)
         self.nodes = {key: node for key, node in self.nodes.items() if key[1] in needed}
+        self._rebuild_hash_counts()
         self.token_ids = sum(len(node["tokens"]) for node in self.nodes.values())
 
     def ingest(self, events):
@@ -333,8 +398,10 @@ class EngineRegistry:
                 # leak disabled SSD hints or clears through the replay log.
                 if self._dram_only_offload:
                     events = [event for event in events if event.get("medium") != "SSD"]
+                logged_events = []
                 for event in events:
-                    self._apply(event)
+                    logged_events.extend(self._apply(event))
+                events = logged_events
                 self.removals_since_compact += sum(
                     len(e["block_hashes"]) for e in events if e["type"] == "BlockRemoved"
                 )
@@ -421,6 +488,8 @@ class EngineRegistry:
                     revision_log_bytes=self.log_size,
                     revision_log_entries=len(self.log),
                     snapshot_leases=len(self.leases),
+                    orphans_skipped=self.orphans_skipped,
+                    orphans_pruned=self.orphans_pruned,
                 ),
             )
             if self.offload_tier_observer is not None:

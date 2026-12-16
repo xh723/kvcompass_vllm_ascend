@@ -680,3 +680,125 @@ def test_offload_tier_observer_resolves_64bit_int_event_hashes_to_full_32byte_me
     policy = RouterPolicy(cfg, discovery)
     assert policy.lookup([1, 2, 3, 4, 99]) == ([4, 4], [HBM, DRAM])
     assert policy.lookup([1, 2, 3, 4, 5, 6, 7, 8, 99]) == ([8, 8], [HBM, SSD])
+
+
+def test_offload_tier_observer_survives_gpu_eviction_compaction_and_out_of_order_confirm():
+    """Reproduce GPU eviction + EngineRegistry.compact() followed by out-of-order MemCache confirmation:
+    observer must defer/toposort or drop dead tails so EngineStateSubscriber.restore() never loops."""
+    store_state = {}
+    scheduler, pool = _make_offload_scheduler(store_state)
+    layout = _layout(rank=0, offload=True, offload_tiers=True, ssd=True)
+    registry = install_engine_state(scheduler, layout, start_server=False, converter=lambda e: dict(e))
+    observer = scheduler._kvcompass_offload_tier_observer
+
+    cfg = Config(
+        workers=2,
+        group_modes={0: "full"},
+        cuts=[4, 8, 12],
+        affinity_enabled=True,
+        cpu_enabled=True,
+        cpu_scope="shared",
+        gamma_ms_per_token=0.002,
+        ssd_enabled=True,
+        ssd_scope="shared",
+        gamma_ssd_ms_per_token=0.02,
+        engine_state_enabled=True,
+        engine_state_offload=True,
+        engine_contract=layout_contract(layout),
+        beta_ms_per_token=[0.1, 0.1],
+        network_ms=[0.0, 0.0],
+    )
+    discovery = Discovery(cfg, ExactIndex(2), require_layout=True)
+
+    class DirectClient:
+        async def call(self, body):
+            return registry.request(body)
+
+    sub = EngineStateSubscriber(cfg, discovery, 0, client=DirectClient())
+    asyncio.run(sub.restore())
+    discovery.ranks[1].layout_verified = True
+    discovery.ranks[1].coverage = "complete"
+    discovery.heartbeat(1)
+    policy = RouterPolicy(cfg, discovery)
+
+    # 1. Store 3-block chain b1 -> b2 -> b3 in GPU, then evict all 3 from GPU and compact registry.
+    pool.kv_event_queue.append(
+        {
+            "type": "BlockStored",
+            "medium": "GPU",
+            "group_idx": 0,
+            "block_hashes": [b"b1", b"b2", b"b3"],
+            "parent_block_hash": None,
+            "token_ids": list(range(1, 13)),
+            "block_size": 4,
+        }
+    )
+    scheduler.schedule()
+    pool.kv_event_queue.append(
+        {"type": "BlockRemoved", "medium": "GPU", "group_idx": 0, "block_hashes": [b"b1", b"b2", b"b3"]}
+    )
+    scheduler.schedule()
+    with registry.lock:
+        registry.compact()
+    assert len(registry.nodes) == 0
+
+    dram_info = FakeKeyInfo(1024, (1,), (0x1000,))
+    for h in (b"b1", b"b2", b"b3"):
+        for tp in ("tp0", "tp1"):
+            store_state[f"m@g0@{h.hex()}@{tp}"] = dram_info
+
+    # Sub-case A: Out-of-order single-block poll hits child b3 BEFORE b1/b2 are confirmed!
+    observer.batch_size = 1
+    observer.priority_queue.clear()
+    observer._non_gpu.clear()
+    observer.tracked.move_to_end((0, "b:6233"), last=False)  # b"b3" at front
+    observer.priority_queue[(0, "b:6233")] = None
+    observer.poll_once()
+    assert observer.deferred_orphans >= 1
+    assert (0, "b:6233") not in registry.nodes
+    # Snapshot restore must succeed cleanly without ValueError!
+    asyncio.run(sub.restore())
+    assert discovery.fresh(0)
+
+    # Subsequent polls confirm prioritized ancestors b1 -> b2 -> b3 in order and recover full depth-12 DRAM!
+    observer.batch_size = 4
+    observer.poll_once()
+    asyncio.run(sub.poll())
+    asyncio.run(sub.restore())
+    assert discovery.fresh(0)
+    assert policy.lookup(list(range(1, 13)) + [99]) == ([12, 12], [DRAM, DRAM])
+
+    # Sub-case B: Reverse-ordered single batch [b3, b2, b1] after AllBlocksCleared(CPU) + compact.
+    registry.ingest([{"type": "AllBlocksCleared", "medium": "CPU"}])
+    with observer.lock:
+        for entry in observer.tracked.values():
+            entry["external_medium"] = None
+        observer._confirmed.clear()
+        observer._group_confirmed.clear()
+        # Feed _publish directly in reverse order [b3, b2, b1]
+        rev_result = [
+            ((0, f"b:{h.hex()}"), observer.tracked[(0, f"b:{h.hex()}")]["identity"], "CPU", 0, 0)
+            for h in (b"b3", b"b2", b"b1")
+        ]
+        observer._publish(rev_result, observer.clock())
+    asyncio.run(sub.restore())
+    assert discovery.fresh(0)
+    assert policy.lookup(list(range(1, 13)) + [99]) == ([12, 12], [DRAM, DRAM])
+
+    # Sub-case C: Dead tail whose root b1 is evicted from MemCache & forgotten -> dropped without poisoning snapshot.
+    registry.ingest([{"type": "AllBlocksCleared", "medium": "CPU"}])
+    with observer.lock:
+        observer._forget((0, f"b:{b'b1'.hex()}"), [])
+        for entry in observer.tracked.values():
+            entry["external_medium"] = None
+        observer._confirmed.clear()
+        observer._group_confirmed.clear()
+        dead_result = [
+            ((0, f"b:{b'b3'.hex()}"), observer.tracked[(0, f"b:{b'b3'.hex()}")]["identity"], "CPU", 0, 0)
+        ]
+        observer._publish(dead_result, observer.clock())
+    assert observer.dropped_orphans >= 1
+    assert (0, f"b:{b'b3'.hex()}") not in registry.nodes
+    asyncio.run(sub.restore())
+    assert discovery.fresh(0)
+

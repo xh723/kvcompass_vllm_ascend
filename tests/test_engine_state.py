@@ -469,3 +469,44 @@ async def test_live_transport_error_invalidates_then_restores_without_backend_tr
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_prunes_unreachable_orphans_instead_of_poisoning_restore(cfg):
+    """Unreachable GPU or external orphans must never cause snapshot restore loops."""
+    rec = layout()
+    rec["engine_state_offload"] = True
+    rec["engine_state_offload_tiers"] = True
+    cfg.engine_state_enabled = True
+    cfg.engine_state_offload = True
+    cfg.cpu_enabled = True
+    cfg.cpu_scope = "shared"
+    cfg.gamma_ms_per_token = 0.002
+    cfg.engine_contract = layout_contract(rec)
+
+    registry = EngineRegistry(rec)
+    # Valid root-connected hybrid chain (10 -> 20) + unreachable GPU orphan (999 with missing parent 888).
+    registry.ingest(
+        [
+            store((10, 20), (1, 2, 3, 4), group=0),
+            store((20,), (3, 4), group=1, parent=10),
+            store((999,), (9, 9), group=1, parent=888),
+        ]
+    )
+    # Direct external CPU orphan with missing parent 499 must be skipped before entering nodes/log.
+    rev_before = registry.revision
+    registry.ingest([dict(store((500,), (5, 5), group=0, parent=499), medium="CPU")])
+    assert registry.orphans_skipped == 1
+    assert (0, "i:500") not in registry.nodes
+    assert registry.revision == rev_before
+
+    discovery = Discovery(cfg, ExactIndex(2), require_layout=True)
+    subscriber = EngineStateSubscriber(cfg, discovery, 0, client=DirectClient(registry))
+    # Snapshot compaction prunes unreachable GPU orphan (1, 999) cleanly instead of crashing commit_snapshot!
+    await subscriber.restore()
+    assert discovery.fresh(0)
+    assert discovery.ranks[0].error is None
+    assert registry.orphans_pruned == 1
+    assert (1, "i:999") not in registry.nodes
+    assert cached(discovery) == [4, 0]
+
