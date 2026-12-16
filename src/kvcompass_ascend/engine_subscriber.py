@@ -1,6 +1,7 @@
 """Restore an authoritative engine-epoch snapshot, then consume contiguous revisions to a watermark."""
 
 import asyncio
+import hashlib
 import logging
 import time
 
@@ -13,6 +14,12 @@ from .events import Discovery, Node, hash_id
 from .index import NONE, ExactIndex, token_bytes
 
 LOG = logging.getLogger(__name__)
+_RETRY_SECONDS = 0.5
+_MAX_SNAPSHOT_RETRY_SECONDS = 4.0
+
+
+class _MissingAncestors(ValueError):
+    """A fully replayed snapshot still has undecodable resident prefixes."""
 
 
 class StateClient:
@@ -94,8 +101,18 @@ def add_descriptor(discovery, rank, record):
 
 def commit_snapshot(discovery, staging, rank):
     target = staging.ranks[rank]
-    if any(node.media and name not in target.content for (_, name), node in target.nodes.items()):
-        raise ValueError("snapshot lacks a resident prefix's ancestor descriptors")
+    unresolved = 0
+    for (group, name), node in target.nodes.items():
+        if node.media and name not in target.content:
+            if not unresolved:
+                # Only expose a fingerprint of the sample edge, never tokens or raw hashes.
+                tag = hashlib.sha256((node.parent or "").encode()).hexdigest()[:12]
+                sample = f"group={group} media={','.join(sorted(node.media))} parent_tag={tag}"
+            unresolved += 1
+    if unresolved:
+        raise _MissingAncestors(
+            f"snapshot lacks a resident prefix's ancestor descriptors (unresolved={unresolved} {sample})"
+        )
     previous = discovery.ranks[rank]
     previous.recovering = True
     for key in previous.published:
@@ -239,6 +256,8 @@ class EngineStateSubscriber:
                 self.progress(response)
 
     async def run(self):
+        bad_snapshot = None
+        retry = _RETRY_SECONDS
         try:
             while True:
                 try:
@@ -246,12 +265,31 @@ class EngineStateSubscriber:
                         await self.restore()
                     else:
                         await self.poll()
-                    await asyncio.sleep(self.cfg.engine_state_period_s)
                 except (ValueError, KeyError, TypeError, RuntimeError, TimeoutError, zmq.ZMQError) as exc:
+                    # Older engines can serve the same broken snapshot indefinitely.
+                    # Only back off for the same epoch and final replay watermark.
+                    if isinstance(exc, _MissingAncestors):
+                        watermark = (self.epoch, self.revision)
+                        self.discovery.counters["snapshot_missing_ancestors"] += 1
+                        if bad_snapshot == watermark:
+                            retry = min(_MAX_SNAPSHOT_RETRY_SECONDS, retry * 2)
+                            self.discovery.counters["snapshot_ancestor_backoff"] += 1
+                        else:
+                            retry = _RETRY_SECONDS
+                        bad_snapshot = watermark
+                        error = f"ValueError: {exc} revision={self.revision} retry_s={retry}"
+                    else:
+                        bad_snapshot, retry = None, _RETRY_SECONDS
+                        error = type(exc).__name__ + ": " + str(exc)
                     self.discovery.clear_rank(self.rank, "engine_state_error")
-                    self.discovery.ranks[self.rank].error = type(exc).__name__ + ": " + str(exc)
+                    self.discovery.ranks[self.rank].error = error
                     self.revision = -1
-                    LOG.warning("KVCompass state rank %s: %s", self.rank, exc)
-                    await asyncio.sleep(0.5)
+                    LOG.warning("KVCompass state rank %s: %s", self.rank, error)
+                    delay = retry
+                else:
+                    bad_snapshot, retry = None, _RETRY_SECONDS
+                    delay = self.cfg.engine_state_period_s
+                # Release the exception traceback and its staging index before waiting.
+                await asyncio.sleep(delay)
         finally:
             self.client.close()

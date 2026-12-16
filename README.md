@@ -10,8 +10,8 @@
 | --- | --- | --- | --- | --- |
 | **模式 A：纯 HBM 调度** | HBM | `scripts/serve_backend.sh` + `scripts/serve_active.sh` | `KVCOMPASS_ENGINE_STATE_DRAM=0` | 无外部卸载，跨 DP 实例做本地 HBM 前缀亲和、容量防抢占与 Soft PD 均衡 |
 | **模式 B：独立 HBM + Host DRAM** | HBM + 每 DP 私有 pinned DRAM (`KVCompassCPUOffloadConnector`) | `scripts/serve_backend.sh` + `scripts/serve_active.sh` | `KVCOMPASS_ENGINE_STATE_DRAM=1` | 无需 MemCache/SSD，单机利用宿主内存扩大 KV 容量 |
-| **模式 C1：叠加共享 DRAM（关闭 SSD）** | HBM + 共享 MemCache DRAM (`AscendStoreConnector`) | `scripts/deploy_offload_kvcompass_030.sh` | `OFFLOAD=1`、`OFFLOAD_TIERS=1`、`SSD=0` + `mmc-local.conf` `storage.enabled = false` | 仅开启 MemCache 跨实例共享 DRAM，不落盘 SSD |
-| **模式 C2：完整三级卸载（HBM + DRAM + SSD）** | HBM + 共享 MemCache DRAM + 共享 DirStore SSD (`AscendStoreConnector`) | `scripts/deploy_offload_kvcompass_030.sh` | `OFFLOAD=1`、`OFFLOAD_TIERS=1`、`SSD=1` + `mmc-local.conf` `storage.enabled = true` | 完整叠加 MemFabric + MemCache + DirStore 三级卸载，统一对 HBM/DRAM/SSD 净收益与实时溢出压力在线选路 |
+| **模式 C1：叠加共享 DRAM（关闭 SSD）** | HBM + 共享 MemCache DRAM (`AscendStoreConnector`) | `scripts/deploy_offload_kvcompass_030.sh` | `OFFLOAD=1`、`OFFLOAD_TIERS=1`、`MMC_STORAGE_ENABLED=0`（联动 `SSD=0` 与 `storage.enabled=false`） | 仅开启 MemCache 跨实例共享 DRAM，不落盘 SSD |
+| **模式 C2：完整三级卸载（HBM + DRAM + SSD）** | HBM + 共享 MemCache DRAM + 共享 DirStore SSD (`AscendStoreConnector`) | `scripts/deploy_offload_kvcompass_030.sh` | `OFFLOAD=1`、`OFFLOAD_TIERS=1`、`MMC_STORAGE_ENABLED=1`（联动 `SSD=1` 与 `storage.enabled=true`） | 完整叠加 MemFabric + MemCache + DirStore 三级卸载，统一对 HBM/DRAM/SSD 净收益与实时溢出压力在线选路 |
 
 ---
 
@@ -156,7 +156,7 @@ PY
 
 #### 参考脚本启动示例（仓库内置脚本）
 
-若直接使用仓库参考脚本，[scripts/serve_backend.sh](scripts/serve_backend.sh) 支持通过环境变量透传常见模型参数（`MAX_MODEL_LEN`、`MAX_NUM_BATCHED_TOKENS`、`MAX_NUM_SEQS`、`GPU_MEMORY_UTILIZATION`、`QUANTIZATION`、`MAMBA_CACHE_DTYPE`、`MAMBA_SSM_CACHE_DTYPE`、`SPECULATIVE_CONFIG`、`HF_OVERRIDES`、`COMPILATION_CONFIG`、`ADDITIONAL_CONFIG`）；使用 [scripts/deploy_offload_kvcompass_030.sh](scripts/deploy_offload_kvcompass_030.sh) 时请先按目标模型调整其末尾的 `vllm serve` 模型参数。
+若直接使用仓库参考脚本，[scripts/serve_backend.sh](scripts/serve_backend.sh) 支持通过环境变量透传常见模型参数（`MAX_MODEL_LEN`、`MAX_NUM_BATCHED_TOKENS`、`MAX_NUM_SEQS`、`GPU_MEMORY_UTILIZATION`、`QUANTIZATION`、`MAMBA_CACHE_DTYPE`、`MAMBA_SSM_CACHE_DTYPE`、`SPECULATIVE_CONFIG`、`HF_OVERRIDES`、`COMPILATION_CONFIG`、`ADDITIONAL_CONFIG`）；[scripts/deploy_offload_kvcompass_030.sh](scripts/deploy_offload_kvcompass_030.sh) 支持通过 `HF_OVERRIDES`、`SPECULATIVE_CONFIG`、`COMPILATION_CONFIG`（显式设为空字符串 `""` 可关闭对应选项）与 `MMC_STORAGE_ENABLED=0|1`（通过 [scripts/configure_memcache_storage.py](scripts/configure_memcache_storage.py) 原子改写并回读校验 `mmc-local.conf`，默认与 `KVCOMPASS_ENGINE_STATE_SSD` 保持一致）适配不同模型与存储模式。
 
 - **模式 A（纯 HBM）**：
 
@@ -176,11 +176,11 @@ KVCOMPASS_INPROCESS_MODE=off KVCOMPASS_ENGINE_STATE_ENABLED=1 KVCOMPASS_ENGINE_S
 
 - **模式 C1（叠加 MemCache 共享 DRAM，关闭 SSD）**：
 
-> **关键前置**：`KVCOMPASS_ENGINE_STATE_SSD=0` 仅控制 KVCompass 观测范围，**不会修改 MemCache 配置文件**。关闭 SSD 时，必须同步将 `${MMC_LOCAL_CONF}` 中的 `ock.mmc.local_service.storage.enabled` 设为 `false`：
-
 ```bash
-sed -i 's#ock.mmc.local_service.storage.enabled.*#ock.mmc.local_service.storage.enabled = false#g' "${MMC_LOCAL_CONF}"
-
+# deploy_offload_kvcompass_030.sh 会通过 configure_memcache_storage.py 自动写入并校验 storage.enabled=false
+# 若使用自定义 vllm serve 命令，请先执行：
+# python scripts/configure_memcache_storage.py --config "${MMC_LOCAL_CONF}" --storage-enabled 0 --apply
+MMC_STORAGE_ENABLED=0 \
 KVCOMPASS_INPROCESS_MODE=off \
 KVCOMPASS_ENGINE_STATE_ENABLED=1 \
 KVCOMPASS_ENGINE_STATE_OFFLOAD=1 \
@@ -191,11 +191,9 @@ KVCOMPASS_ENGINE_STATE_SSD=0 \
 
 - **模式 C2（叠加完整三级卸载：HBM + 共享 DRAM + 共享 SSD）**：
 
-> **关键前置**：从 C1 切回 C2 或首次部署 C2 时，务必确认 `${MMC_LOCAL_CONF}` 中的 `ock.mmc.local_service.storage.enabled` 为 `true`：
-
 ```bash
-sed -i 's#ock.mmc.local_service.storage.enabled.*#ock.mmc.local_service.storage.enabled = true#g' "${MMC_LOCAL_CONF}"
-
+# deploy_offload_kvcompass_030.sh 会自动写入并校验 storage.enabled=true（默认 RESTART_META=1 重启 MetaService）
+MMC_STORAGE_ENABLED=1 \
 KVCOMPASS_INPROCESS_MODE=off \
 KVCOMPASS_ENGINE_STATE_ENABLED=1 \
 KVCOMPASS_ENGINE_STATE_OFFLOAD=1 \
@@ -350,9 +348,8 @@ KVCOMPASS_INPROCESS_STATUS="$(pwd)/logs/active_dram.status.json" \
 
 #### 模式 C1：共享 MemCache DRAM-only Active（关闭 SSD）
 
-确认 `${MMC_LOCAL_CONF}` 中 `ock.mmc.local_service.storage.enabled = false` 后启动：
-
 ```bash
+MMC_STORAGE_ENABLED=0 \
 KVCOMPASS_INPROCESS_MODE=active \
 KVCOMPASS_ENGINE_STATE_ENABLED=1 \
 KVCOMPASS_ENGINE_STATE_OFFLOAD=1 \
@@ -365,9 +362,8 @@ RUN="$(pwd)/logs/run_dramonly_active" \
 
 #### 模式 C2：完整三级卸载 Active（HBM + 共享 DRAM + 共享 SSD）
 
-确认 `${MMC_LOCAL_CONF}` 中 `ock.mmc.local_service.storage.enabled = true` 后启动：
-
 ```bash
+MMC_STORAGE_ENABLED=1 \
 KVCOMPASS_INPROCESS_MODE=active \
 KVCOMPASS_ENGINE_STATE_ENABLED=1 \
 KVCOMPASS_ENGINE_STATE_OFFLOAD=1 \
@@ -481,15 +477,15 @@ flowchart LR
 | `src/kvcompass_ascend/prefix_home.py`、`inflight_coalesce.py` | 一致性哈希软前缀归属 (`SoftPrefixHomer`) 与在途同前缀温和聚合 (`InFlightPrefixCoalescer`) |
 | `src/kvcompass_ascend/policy.py` | 联合评分、容量价格 `λ`、per-rank HBM `belief` 与共享层 `shared_belief` 隔离、实时进度融合 |
 | `src/kvcompass_ascend/index.py` | 2-bit 四态槽位编码 (`NONE=0, HBM=1, DRAM=2, SSD=3`)、`ExactIndex` 与可选 `NativeIndex` (Ludo + Bloom) |
-| `src/kvcompass_ascend/events.py`、`engine_state.py`、`engine_subscriber.py` | 组感知前缀链验证、共享 DRAM/SSD 传播、孤儿防环/压缩清理、epoch 快照恢复与按层清空 |
+| `src/kvcompass_ascend/events.py`、`engine_state.py`、`engine_subscriber.py` | 组感知前缀链验证、共享 DRAM/SSD 传播、孤儿防环/压缩清理、坏快照有界指数退避、epoch 快照恢复与按层清空 |
 | `src/kvcompass_ascend/engine_observer.py`、`dram_connector.py`、`dram_observer.py` | 0.30.0+ `KVCompassCPUOffloadConnector` v2（非连续混合视图合并）、`AscendHybridKVCacheCoordinator` 契约补齐、实时 `WAITING_FOR_REMOTE_KVS` 进度观测 |
 | `src/kvcompass_ascend/offload_tier_observer.py` | 非阻塞只读 MemCache DRAM/SSD 层级观测器（兼容 0.30.0 整数块哈希、父先于子拓扑发布，不触发 SSD→DRAM Rewarm） |
 | `src/kvcompass_ascend/diagnostics.py`、`engine_events.py` | `InspectAsyncScheduler` 布局采集与跨异构 `block_size` 的稀疏 Mamba checkpoint 对齐修正 |
 | `src/kvcompass_ascend/engine_load.py`、`engine_fit.py`、`readiness.py` | 实时引擎负载特征、离线非负拟合与无推理就绪门控 |
 | `scripts/reinstall_clean.py`、`preflight.py` | 干净安装/插件审计与 NPU 环境预检 |
 | `scripts/calibrate_prefill.py`、`calibrate_reload.py`、`fit_hbm_cost.py` | 全套系数标定（`β`、`γ_dram`、`γ_ssd`、`ssd_fixed_overhead_ms` 与实时负载模型） |
-| `scripts/configure_from_log.py`、`configure_hbm.py` | 布局契约绑定（含 `--pool-beta`、`--auto-adapt`）与多变体配置生成 |
-| `scripts/audit_execution_path.py`、`analyze_router_log.py`、`audit_tier_pricing.py` | 压测后离线执行路径审计、选路画像分析与分级计价核验 |
+| `scripts/configure_from_log.py`、`configure_hbm.py`、`configure_memcache_storage.py` | 布局契约绑定（含 `--pool-beta`、`--auto-adapt`）、多变体生成与 MemCache 存储开关原子校验 |
+| `scripts/audit_execution_path.py`、`analyze_router_log.py`、`audit_tier_pricing.py`、`audit_cache_counters.py` | 压测后离线执行路径审计、选路画像分析、分级计价核验与 Prometheus 缓存计数对账 |
 | `scripts/serve_backend.sh`、`serve_active.sh`、`deploy_offload_kvcompass_030.sh` | 纯 HBM、独立 DRAM、共享 DRAM-only 与完整三级卸载的参考启动脚本 |
 | `tests/` | 全量 CPU 回归测试（涵盖协议、三层编码、孤儿防护与异构块对齐、四路 `--auto-adapt`、HBM 块池守卫、准入审计与标定流程） |
 
@@ -510,7 +506,8 @@ flowchart LR
 | `KVCOMPASS_DRAM_CPU_BYTES` / `KVCOMPASS_DRAM_LAZY_OFFLOAD` | `0` / `0` | 模式 B 每 DP rank 分配的 CPU DRAM 字节数，以及是否开启 `lazy_offload` |
 | `KVCOMPASS_ENGINE_STATE_OFFLOAD` | `0` | 模式 C1/C2 置 `1`（与 `AscendStoreConnector` 叠加时的权威本地 HBM + 延迟入池守护） |
 | `KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS` | `0` | 模式 C1/C2 置 `1` 开启 MemCache 非阻塞实时外层观测（`0` 为仅 HBM 消融） |
-| `KVCOMPASS_ENGINE_STATE_SSD` | `1`（仅 `OFFLOAD_TIERS=1` 生效） | 模式 C2 置 `1`（含 SSD 观测）、模式 C1 置 `0`（仅共享 DRAM 观测）；必须与 `mmc-local.conf` 的 `storage.enabled` 保持一致 |
+| `MMC_STORAGE_ENABLED` | `1`（模式 C 脚本） | 物理 DirStore SSD 开关：`deploy_offload_kvcompass_030.sh` 自动同步改写/校验 `mmc-local.conf` 并强制与 `KVCOMPASS_ENGINE_STATE_SSD` 对齐 |
+| `KVCOMPASS_ENGINE_STATE_SSD` | 同 `MMC_STORAGE_ENABLED`（默认 `1`） | 模式 C2 置 `1`（含 SSD 观测）、模式 C1 置 `0`（仅共享 DRAM 观测）；开启分层观测时须与物理 `storage.enabled` 一致 |
 | `KVCOMPASS_OFFLOAD_TIER_POLL_S` / `KVCOMPASS_OFFLOAD_TIER_BATCH` | `0.1` / `1024` | 模式 C1/C2 双队列优先级观测器轮询周期（秒）与单批上限（驱逐块优先即时对账） |
 | `KVCOMPASS_OFFLOAD_TIER_TTL_S` / `KVCOMPASS_OFFLOAD_TIER_MAX_FAILURES` | `10` / `3` | 单块外层证据有效秒数与连续失败清理阈值，保留 HBM |
 | `KVCOMPASS_INFLIGHT_COALESCE` / `KVCOMPASS_INFLIGHT_COALESCE_MAX_SKEW` | `0`（模式 C1/C2 脚本默认 `1`） / `2` | 尝试把在途共享前缀聚拢到同一副本并限制相对原生在途请求数差 |
@@ -518,7 +515,7 @@ flowchart LR
 
 ### 常见排障清单
 
-1. **模式 C1 ↔ C2 切换时遗漏 `mmc-local.conf` 的 `storage.enabled`**：`deploy_offload_kvcompass_030.sh` 不会改写 `ock.mmc.local_service.storage.enabled`。切换共享 DRAM-only（C1）与完整三级卸载（C2）时，必须同步修改 `mmc-local.conf` 与 `KVCOMPASS_ENGINE_STATE_SSD`（`false`/`0` 或 `true`/`1`），并使用对应日志重新绑定配置。
+1. **模式 C1 ↔ C2 切换与 `mmc-local.conf` 同步**：使用 `deploy_offload_kvcompass_030.sh` 时通过 `MMC_STORAGE_ENABLED=0|1`（默认联动 `KVCOMPASS_ENGINE_STATE_SSD` 并要求 `RESTART_META=1`）自动原子更新并回读校验 `ock.mmc.local_service.storage.enabled`；若使用自定义 `vllm serve` 命令，可先运行 `python scripts/configure_memcache_storage.py --config "${MMC_LOCAL_CONF}" --storage-enabled <0|1> --apply` 保证一致，切换后须用对应日志重新绑定配置。
 2. **启动偶发 `zmq.error.ZMQError: Address already in use (ipc:///tmp/lookup_rpc_port_0_dp_rank0)`**：这是上游 `vllm-ascend 0.30.0` 在 dense-DP 场景下的已知缺陷（`pool_scheduler.py` 误用 `data_parallel_rank` 而非 `data_parallel_index` 拼接 IPC 路径；上游主干已通过 `vllm-project/vllm-ascend#19744` 修复，但 `0.30.0` 发布分支未合入），与 KVCompass 插件无关。遇到该启动竞态时，确认旧 `vllm` / `EngineCore` 进程全部退出，执行 `rm -f /tmp/lookup_rpc_port_*` 后重新拉起即可。
 3. **模式 C1/C2 `kv-transfer-config` 约束**：`load_async` 必须为 JSON 布尔值 `true`（不可写字符串 `"false"`，Python 中非空字符串会按真值解析），`use_layerwise` 必须为 `false`，`backend` 为 `"memcache"`，`kv_role` 为 `"kv_both"`。
 4. **契约指纹不匹配（`engine_state_error` / `engine_progress: not received`）**：只要修改了影响 KV 几何或观测范围的启动参数（如 `mamba-cache-dtype`、`speculative-config`、`gpu-memory-utilization`、`max-model-len`、`KVCOMPASS_ENGINE_STATE_SSD`），必须重新以 `MODE=off` 采集日志并执行 `scripts/configure_from_log.py` 重新绑定契约。
