@@ -181,6 +181,64 @@ def eagle_full_groups(coordinator, groups):
     )
 
 
+def _track_surviving_copies(pool):
+    """Remember physical removals that leave the same prefix in this BlockPool.
+
+    The native emitter sees the full (hash, group) key immediately after pop,
+    before truncation to a wire hash or a subsequent insertion. Never suppress
+    vLLM's own events, or infer reference counts from repeated reuse notices.
+    """
+    retained = {}
+    emit = getattr(pool, "_emit_block_removed_events", None)
+    if not callable(emit):
+        return retained
+
+    @wraps(emit)
+    def observed_emit(block_hashes):
+        queue = pool.kv_event_queue
+        start = len(queue)
+        result = emit(block_hashes)
+        try:
+            if not start:
+                retained.clear()
+            # v0.30 emits one object per packed key. An unknown mapping or
+            # event shape must never prevent a conservative invalidation.
+            if len(queue) - start != len(block_hashes):
+                return result
+            # reset_prefix_cache replaces the map, so never cache its method.
+            lookup = pool.cached_block_hash_to_block.get_one_block
+            for pos, packed in enumerate(block_hashes, start):
+                block = lookup(packed)
+                if block is not None and not getattr(block, "is_null", False):
+                    event = queue[pos]
+                    # Event normalization can reorder the queue before drain.
+                    retained[id(event)] = (event, packed)
+        except Exception:
+            # Host telemetry must not interrupt native cache eviction.
+            retained.clear()
+        return result
+
+    pool._emit_block_removed_events = observed_emit
+    return retained
+
+
+def _same_gpu_removal(event, packed):
+    if event.get("type") != "BlockRemoved" or event.get("medium") != "GPU":
+        return False
+    hashes = event.get("block_hashes")
+    if not hashes or len(hashes) != 1:
+        return False
+    if isinstance(packed, bytes) and len(packed) > 4:
+        raw, group = packed[:-4], int.from_bytes(packed[-4:], "big")
+        if type(hashes[0]) is int:
+            raw = int.from_bytes(raw[-8:], "big")
+    elif isinstance(packed, tuple) and len(packed) == 2:
+        raw, group = packed
+    else:
+        return False
+    return event.get("group_idx") == group and hashes[0] == raw
+
+
 def install_engine_state(
     scheduler, layout, *, start_server=True, port=None, converter=None, max_nodes=262144
 ):
@@ -228,6 +286,7 @@ def install_engine_state(
                 scheduler, registry, pools=pools, start_thread=start_server
             )
     cursors, retired = {}, {}
+    surviving = {id(pool): _track_surviving_copies(pool) for pool in pools}
 
     def observe_pending():
         try:
@@ -240,14 +299,32 @@ def install_engine_state(
                 if first > len(queue):
                     raise ValueError("native cache queue truncated outside the observed drain")
                 if first < len(queue):
-                    events = [converter(event) for event in queue[first:]]
+                    queued = queue[first:]
+                    events = [converter(event) for event in queued]
+                    retained = surviving[id(pool)]
+                    skip = None
+                    if retained:
+                        skip = {
+                            id(event)
+                            for raw, event in zip(queued, events)
+                            if (entry := retained.get(id(raw)))
+                            and entry[0] is raw
+                            and _same_gpu_removal(event, entry[1])
+                        }
+                        retained.clear()
                     if dram or offload_tiers:
                         for event in events:
                             if event["type"] == "AllBlocksCleared":
                                 event["medium"] = "GPU"
-                    if recovery is not None and recovery.quarantine:
+                    if (recovery is not None and recovery.quarantine) or skip:
                         with registry.lock:
-                            events = recovery.filter_events(events)
+                            # Release quarantined IDs on physical removals before
+                            # filtering the logical stream for both observers.
+                            if recovery is not None and recovery.quarantine:
+                                events = recovery.filter_events(events)
+                            if skip:
+                                registry.duplicate_gpu_removals += len(skip)
+                                events = [event for event in events if id(event) not in skip]
                             registry.ingest(events)
                     else:
                         registry.ingest(events)

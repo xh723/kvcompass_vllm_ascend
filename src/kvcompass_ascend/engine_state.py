@@ -239,6 +239,7 @@ class EngineRegistry:
         self._waiting = {}
         self._pending_tokens = 0
         self._deferred = self._promoted = self._discarded = 0
+        self.duplicate_gpu_removals = 0
         self.revision, self.log_size = 0, 0
         self.error = None
         self.removals_since_compact = 0
@@ -285,6 +286,10 @@ class EngineRegistry:
     def awaits_descriptor(self, name):
         """Called under the shared registry lock by the offload observer."""
         return name in self._waiting
+
+    def awaited_descriptors(self):
+        """Read-only dependency view. Iterate only under the shared registry lock."""
+        return self._waiting.keys()
 
     def _pop_pending(self, key):
         node = self._pending.pop(key)
@@ -553,6 +558,7 @@ class EngineRegistry:
                 coverage="complete" if not self.error else "unavailable",
                 registry=dict(
                     descriptors=len(self.nodes),
+                    duplicate_gpu_removals=self.duplicate_gpu_removals,
                     token_ids=self.token_ids,
                     token_budget=self.max_token_ids,
                     revision_log_bytes=self.log_size,

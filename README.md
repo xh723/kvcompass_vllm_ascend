@@ -340,6 +340,7 @@ PY
 - `passed=true` 要求至少两个不同的有效回载深度、正斜率和默认 R² ≥ 0.5。两种 γ 的单位均为 ms/token。SSD 固定开销为拟合截距与零的较大值，单位为 ms。
 - 查看 `lengths[].reload_samples[]` 的 `valid` 与 `reasons`。默认要求本地命中为零、外层命中至少约为 prompt 的 80%，且输出摘要与有效 HBM 参照一致。若仍命中本地，增加目标 rank 的填充量。输出不一致时先排查回载正确性。
 - DRAM 样本需核实已有缓存服务的 DRAM 读增量。启用 SSD 时，DRAM 有效样本的 `delta_ssd_hits` 必须为零，缺失值不能当零。SSD 有效样本要求该值为正，表示 SSD 参与回载，不能说明所有 token 都来自 SSD。若现场指标名称不同，给 `common` 增加 `--ssd-metric-regex` 匹配实际命中计数器。
+- 离线 `--fit-from` 须使用与目标 `--tier` 一致的完整 JSON 报告或带介质标签的 JSONL。旧 JSONL 缺少 `tier` 时请用原始完整报告。默认复核预热、有效 HBM 与回载样本的输出摘要。SSD 拟合继续传 `--require-ssd-hits`，每次有效回载都须有正增量。旧采集若可能误读 Prometheus 时间戳，应先核对原始指标。
 
 ### 4.3 启用共享缓存感知并验收
 
@@ -411,4 +412,5 @@ flowchart LR
 - [安装迁移与 DP 拓扑](docs/34_dp_topology_and_clean_install.md) · [单机 HBM、索引与负载模型](docs/33_single_host_hbm_fix_main.md)
 - [同构副本 β 标定](docs/22_shared_beta_ablation.md) · [EngineState 祖先缺失与恢复验收](docs/40_engine_state_ancestor_recovery.md)
 - [可选缓存层与连接器](docs/35_vllm_030_offload_and_dram.md) · [分段计价验证](docs/36_tier_routing_validation.md) · [可靠性验收与配对压测](docs/39_offload_reliability.md)
+- [D7～D11 回归与 27B DP2×TP4 共享 DRAM、SSD 验收](docs/41_27b_offload_release_validation.md)
 - [原论文和作者实现](docs/01_paper_and_source.md) · [设计与适配差异](docs/02_design_and_plan.md)

@@ -43,11 +43,12 @@ def offload(cfg, *, ssd, layout=None):
         scheduler.schedule()
         assert registry.error is None
 
-    def confirm(raw, tier):
+    def confirm(raw, tier, *, poll=True):
         info = FakeKeyInfo(1024, (1,), (4096,)) if tier == DRAM else FakeKeyInfo(1024, (2,), (0,))
         for tp in (0, 1):
             backing[f"m@g0@{raw.hex()}@tp{tp}"] = info
-        scheduler._kvcompass_offload_tier_observer.poll_once()
+        if poll:
+            scheduler._kvcompass_offload_tier_observer.poll_once()
 
     return registry, push, confirm
 
@@ -251,6 +252,78 @@ def test_repeated_polls_do_not_forget_a_needed_parent(cfg):
     confirm(PARENT, DRAM)
     assert registry.nodes[0, hash_id(CHILD)]["media"] == ["SSD"]
     assert recovery_counts(registry)["promoted"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ssd,child_tier", [(False, DRAM), (True, DRAM), (True, SSD)])
+@pytest.mark.parametrize("child_first", [False, True])
+async def test_parent_miss_and_child_confirmation_in_one_poll(cfg, ssd, child_tier, child_first):
+    registry, push, confirm = offload(cfg, ssd=ssd)
+    obs = registry.offload_tier_observer
+    discovery = Discovery(cfg, ExactIndex(2), require_layout=True)
+    sub = EngineStateSubscriber(cfg, discovery, 0, client=DirectClient(registry))
+    policy = RouterPolicy(cfg, discovery)
+    chain = [PARENT, CHILD]
+    push(store(chain, PROMPT[:8], size=4), remove(chain))
+    await sub.restore()  # Compact the removed GPU descriptors.
+    for _ in range(obs.max_miss_polls - 1):
+        obs.poll_once()
+    first = CHILD if child_first else PARENT
+    obs.priority_queue[0, hash_id(first)] = None
+    confirm(CHILD, child_tier)
+    assert recovery_counts(registry)["pending"] == 1
+    assert (0, hash_id(PARENT)) in obs.tracked
+    await sub.poll()
+    assert policy.lookup(PROMPT)[0][0] == 0
+    confirm(PARENT, DRAM)
+    assert recovery_counts(registry)["promoted"] == 1
+    for sync in (sub.poll, sub.restore):
+        await sync()
+        assert discovery.fresh(0)
+        depths, tiers = policy.lookup(PROMPT)
+        assert (depths[0], tiers[0]) == (8, child_tier)
+
+
+def test_threshold_keeps_missing_ancestor_chain_until_revoke(cfg):
+    registry, push, confirm = offload(cfg, ssd=True)
+    obs = registry.offload_tier_observer
+    chain = [PARENT, b"middle", CHILD]
+    push(store(chain, range(12), size=4), remove(chain))
+    check_snapshot(registry)
+    for _ in range(obs.max_miss_polls - 1):
+        obs.poll_once()
+    confirm(CHILD, SSD)
+    # The grandparent may next be polled independently of the parent.
+    obs.batch_size = 1
+    obs.priority_queue[0, hash_id(PARENT)] = None
+    obs.poll_once()
+    assert len(obs.tracked) == 3
+    assert not registry.nodes
+    obs.batch_size = 3
+    obs.store_scheduler.store.state.clear()
+    obs.poll_once()
+    assert recovery_counts(registry)["pending"] == 0
+    assert not obs.tracked and not obs.status()["confirmed"]
+
+
+def test_capacity_reset_during_ingest_can_already_have_removed_misses(cfg):
+    registry, push, confirm = offload(cfg, ssd=True)
+    obs = registry.offload_tier_observer
+    for raw in (PARENT, b"x", b"y"):
+        push(store([raw], PROMPT[:4], size=4), remove([raw]))
+    check_snapshot(registry)
+    for _ in range(obs.max_miss_polls - 1):
+        obs.poll_once()
+    registry.max_nodes = 1
+    # Confirm two roots in the same batch that retires PARENT. Re-entering
+    # reset_for_capacity under the registry lock forgets PARENT first.
+    confirm(b"x", DRAM, poll=False)
+    confirm(b"y", SSD)
+    assert registry.error is None and not registry.nodes
+    assert obs.status()["capacity_resets"] == 1
+    assert not obs.status()["confirmed"]
+    assert len(obs.tracked) == obs.max_tracked == 1
+    assert (0, hash_id(PARENT)) not in obs.tracked
 
 
 @pytest.mark.parametrize("reset", ["ttl", "receive", "all"])

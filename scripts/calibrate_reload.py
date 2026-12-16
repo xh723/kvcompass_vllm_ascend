@@ -20,7 +20,7 @@ Supports both single-session multi-length calibration and per-length restart wor
          --measurements results/ssd_8192.json
        # Repeat for remaining lengths, then fit & write back:
        python scripts/calibrate_reload.py --tier offload_ssd --config base.json \
-         --fit-from results/ssd_8192.json results/ssd_20480.json results/ssd_32768.json \
+         --fit-from results/ssd_8192.json results/ssd_20480.json results/ssd_32768.json --require-ssd-hits \
          --measurements results/gamma_ssd_fit.json --output bound.json
 """
 
@@ -161,10 +161,7 @@ def parse_vllm_cache_counters(metrics_text: str, rank: int) -> dict[str, float |
                     matched[field] = float(sample.value)
                 elif engine is None and fallback[field] is None:
                     fallback[field] = float(sample.value)
-    return {
-        field: matched[field] if matched[field] is not None else fallback[field]
-        for field in targets
-    }
+    return {field: matched[field] if matched[field] is not None else fallback[field] for field in targets}
 
 
 def parse_metric_value(text: str, metric_regex: str) -> float | None:
@@ -201,13 +198,21 @@ def parse_metric_value(text: str, metric_regex: str) -> float | None:
             continue
         if not pattern.search(line):
             continue
-        # Match trailing numeric value in Prometheus ("metric{...} 123") or "key: 123" / "key=123".
-        m = re.search(r"([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*$", line)
-        if m:
-            val = float(m.group(1))
-            if math.isfinite(val):
-                total += val
-                found = True
+        # Prometheus permits a timestamp after the value. A trailing-number
+        # regex would turn every scrape interval into apparent SSD reads.
+        pair = re.fullmatch(r"[^\s{}=]+\s*[:=]\s*(\S+)", line)
+        try:
+            if pair:
+                value = float(pair.group(1))
+            else:
+                families = text_string_to_metric_families(line)
+                value = next(sample.value for family in families for sample in family.samples)
+        except (ValueError, StopIteration):
+            return None
+        if not math.isfinite(value):
+            return None
+        total += value
+        found = True
     return total if found else None
 
 
@@ -317,8 +322,13 @@ def run_completion(
         "output_sha256": observer.output_sha256 if not failed else None,
         "usage": observer.usage,
         "failed": failed,
-        "error": error or ("stream error" if observer.error else ("no first token" if ttft_ms is None else None)),
+        "error": error
+        or ("stream error" if observer.error else ("no first token" if ttft_ms is None else None)),
     }
+
+
+def _positive_ssd_hits(delta) -> bool:
+    return type(delta) in (int, float) and math.isfinite(delta) and delta > 0
 
 
 def evaluate_reload_cycle(
@@ -354,13 +364,15 @@ def evaluate_reload_cycle(
             reasons.append(f"cached_tokens_below_threshold:{cached}<{min_hit}")
         reused = cached
 
-    if check_output and expected_sha256 is not None:
-        if sample.get("output_sha256") != expected_sha256:
+    if check_output:
+        if not expected_sha256:
+            reasons.append("missing_output_reference")
+        elif sample.get("output_sha256") != expected_sha256:
             reasons.append("output_sha256_mismatch")
 
     if require_ssd_hits:
         ssd_delta = sample.get("delta_ssd_hits")
-        if ssd_delta is None or ssd_delta <= 0:
+        if not _positive_ssd_hits(ssd_delta):
             reasons.append(f"missing_ssd_hit_delta:{ssd_delta}")
 
     return len(reasons) == 0, reasons, reused
@@ -407,7 +419,10 @@ def calibrate_length(
     # 2. HBM baseline probes (median of hbm_repeats).
     hbm_samples = []
     valid_hbm_ttfts = []
-    reference_sha = warm.get("output_sha256")
+    reference_sha = warm.get("output_sha256") if not warm.get("failed") else None
+    reference_error = None
+    if check_output and not reference_sha:
+        reference_error = "missing_warm_output"
     for _ in range(hbm_repeats):
         sample = run_completion(
             client,
@@ -428,14 +443,23 @@ def calibrate_length(
                 ok = total_h >= min_hit
         elif ok:
             ok = (sample["cached_tokens"] or 0) >= min_hit
+        sample["reasons"] = []
+        if ok and check_output:
+            if not reference_sha:
+                sample["reasons"].append("missing_warm_output")
+                ok = False
+            elif sample.get("output_sha256") != reference_sha:
+                reference_error = "hbm_output_sha256_mismatch"
+                sample["reasons"].append(reference_error)
+                ok = False
         sample["valid"] = ok
         hbm_samples.append(sample)
         if ok:
             valid_hbm_ttfts.append(sample["ttft_ms"])
-            if reference_sha is None:
-                reference_sha = sample["output_sha256"]
 
-    hbm_median = statistics.median(valid_hbm_ttfts) if valid_hbm_ttfts else None
+    # Never fit a length with conflicting baseline outputs, even if another
+    # repeat happened to agree with the warm-up.
+    hbm_median = statistics.median(valid_hbm_ttfts) if valid_hbm_ttfts and not reference_error else None
 
     # 3. Eviction + target-tier reload cycles.
     reload_samples = []
@@ -443,7 +467,7 @@ def calibrate_length(
     valid_reused = []
     for cycle in range(reload_cycles):
         if cycle > 0:
-            # Re-populate main prompt before the next eviction/spill cycle (important when SSD reads rewarm DRAM).
+            # Re-populate the prompt before each eviction cycle. SSD reads may rewarm DRAM.
             run_completion(
                 client,
                 served_model=cfg.served_model,
@@ -467,7 +491,9 @@ def calibrate_length(
                 max_tokens=1,
             )
             if evict_res["failed"]:
-                raise RuntimeError(f"eviction filler failed at L={length} cycle={cycle} idx={idx}: {evict_res['error']}")
+                raise RuntimeError(
+                    f"eviction filler failed at L={length} cycle={cycle} idx={idx}: {evict_res['error']}"
+                )
 
         if quiet_seconds > 0:
             time.sleep(quiet_seconds)
@@ -497,7 +523,10 @@ def calibrate_length(
             if ok and hbm_median is not None and probe["ttft_ms"] is not None
             else None
         )
-        if ok and hbm_median is None:
+        if reference_error:
+            ok = False
+            reasons.append(reference_error)
+        elif ok and hbm_median is None:
             ok = False
             reasons.append("no_valid_hbm_baseline")
         probe.update(
@@ -517,6 +546,7 @@ def calibrate_length(
         "min_hit": min_hit,
         "rank": rank,
         "warm": warm,
+        "reference_error": reference_error,
         "hbm_samples": hbm_samples,
         "hbm_ttft_median_ms": hbm_median,
         "reload_samples": reload_samples,
@@ -531,42 +561,79 @@ def extract_fit_points(records: list[dict]) -> list[tuple[float, float]]:
     """Extract valid (reused_tokens_median, delta_ttft_median_ms) pairs from length summaries."""
     points = []
     for row in records:
-        if row.get("valid") and row.get("reused_tokens_median") and row.get("delta_ttft_median_ms") is not None:
+        if (
+            row.get("valid")
+            and row.get("reused_tokens_median")
+            and row.get("delta_ttft_median_ms") is not None
+        ):
             points.append((float(row["reused_tokens_median"]), float(row["delta_ttft_median_ms"])))
     return points
 
 
-def load_length_records(paths: list[str | Path]) -> list[dict]:
-    """Load per-length summaries from JSON measurement reports or JSONL logs."""
+def _valid_samples(record: dict, field: str) -> list[dict]:
+    samples = record.get(field)
+    if not isinstance(samples, list) or any(
+        not isinstance(s, dict) or type(s.get("valid")) is not bool for s in samples
+    ):
+        raise ValueError(f"missing or malformed {field}")
+    selected = [s for s in samples if s["valid"]]
+    if not selected or any(s.get("failed") for s in selected):
+        raise ValueError(f"missing successful {field}")
+    return selected
+
+
+def _check_fit_evidence(record: dict, *, check_output: bool, require_ssd_hits: bool) -> None:
+    """Recheck the samples used by the original median, never silently drop a cycle."""
+    if not (check_output or require_ssd_hits):
+        return
+    reloads = _valid_samples(record, "reload_samples")
+    if record.get("valid_reload_cycles", len(reloads)) != len(reloads):
+        raise ValueError("valid_reload_cycles differs from reload_samples")
+    if require_ssd_hits and any(not _positive_ssd_hits(s.get("delta_ssd_hits")) for s in reloads):
+        raise ValueError("--require-ssd-hits needs a positive delta_ssd_hits for every valid reload")
+    if check_output:
+        warm = record.get("warm")
+        if not isinstance(warm, dict) or warm.get("failed") or not warm.get("output_sha256"):
+            raise ValueError("missing successful warm output for --fit-from")
+        baselines = _valid_samples(record, "hbm_samples")
+        if record.get("reference_error") or any(
+            s.get("output_sha256") != warm["output_sha256"] for s in baselines + reloads
+        ):
+            raise ValueError("warm/HBM/reload output_sha256 mismatch")
+
+
+def load_length_records(
+    paths: list[str | Path], *, tier: str, check_output: bool, require_ssd_hits: bool
+) -> list[dict]:
+    """Read full JSON reports or tier-tagged JSONL rows and validate before pooling."""
     records: list[dict] = []
     for raw_path in paths:
         text = Path(raw_path).read_text(encoding="utf-8").strip()
         if not text:
-            continue
-        parsed = None
+            raise ValueError(f"empty calibration file: {raw_path}")
         try:
-            parsed = json.loads(text)
+            items = [json.loads(text)]
         except json.JSONDecodeError:
-            parsed = None
-        if parsed is not None:
-            if isinstance(parsed, dict) and isinstance(parsed.get("lengths"), list):
-                records.extend(parsed["lengths"])
-            elif isinstance(parsed, dict) and "length" in parsed:
-                records.append(parsed)
-            else:
-                raise ValueError(f"unrecognized calibration measurement file: {raw_path}")
-        else:
-            for line in text.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                item = json.loads(line)
-                if isinstance(item, dict) and isinstance(item.get("lengths"), list):
-                    records.extend(item["lengths"])
-                elif isinstance(item, dict) and "length" in item:
-                    records.append(item)
-                else:
-                    raise ValueError(f"unrecognized JSONL row in {raw_path}")
+            items = [json.loads(line) for line in text.splitlines() if line.strip()]
+        for item in items:
+            if not isinstance(item, dict) or "tier" not in item:
+                raise ValueError(f"{raw_path}: missing tier, use the original tier-tagged JSON report")
+            if item["tier"] != tier:
+                raise ValueError(f"{raw_path}: expected tier {tier}, found {item['tier']!r}")
+            rows = item.get("lengths", [item])
+            if not isinstance(rows, list) or not rows:
+                raise ValueError(f"{raw_path}: expected calibration length records")
+            for row in rows:
+                if not isinstance(row, dict) or "length" not in row or type(row.get("valid")) is not bool:
+                    raise ValueError(f"{raw_path}: malformed calibration length record")
+                if row.get("tier", tier) != tier:
+                    raise ValueError(f"{raw_path}: length {row['length']} has a conflicting tier")
+                if row["valid"]:
+                    try:
+                        _check_fit_evidence(row, check_output=check_output, require_ssd_hits=require_ssd_hits)
+                    except ValueError as exc:
+                        raise ValueError(f"{raw_path}: length {row['length']}: {exc}") from exc
+                records.append({**row, "tier": tier})
     return records
 
 
@@ -588,52 +655,82 @@ def apply_calibration_to_config(cfg: Config, tier: str, fit: dict) -> Config:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--tier", choices=TIERS, required=True, help="target reload tier to calibrate")
     parser.add_argument("--config", required=True, help="input KVCompass JSON config")
     parser.add_argument("--output", help="optional output config path to write fitted coefficients")
-    parser.add_argument("--measurements", default="results/reload_calibration.json", help="output JSON report path")
+    parser.add_argument(
+        "--measurements", default="results/reload_calibration.json", help="output JSON report path"
+    )
     parser.add_argument("--append-jsonl", help="optional JSONL file to append per-length summary rows")
     parser.add_argument(
         "--fit-from",
         nargs="+",
-        help="offline mode: fit across one or more previously saved measurement JSON/JSONL files without sending traffic",
+        help="fit tier-tagged JSON/JSONL reports offline, rechecking output and requested SSD evidence",
     )
     parser.add_argument("--lengths", default="8192,20480,32768", help="comma-separated prompt token lengths")
-    parser.add_argument("--require-mod", type=int, help="require every length to satisfy L %% N == 0 (e.g. 4096)")
-    parser.add_argument("--avoid-mod", type=int, help="require every length to satisfy L %% M != 0 (e.g. 384)")
+    parser.add_argument(
+        "--require-mod", type=int, help="require every length to satisfy L %% N == 0 (e.g. 4096)"
+    )
+    parser.add_argument(
+        "--avoid-mod", type=int, help="require every length to satisfy L %% M != 0 (e.g. 384)"
+    )
     parser.add_argument("--rank", type=int, default=0, help="pinned DP rank to probe")
-    parser.add_argument("--hbm-repeats", type=int, default=5, help="number of HBM baseline repeats per length")
-    parser.add_argument("--reload-cycles", type=int, default=3, help="number of eviction+reload cycles per length")
-    parser.add_argument("--evict-count", type=int, default=6, help="number of unique filler prompts per eviction cycle")
-    parser.add_argument("--evict-length", type=int, default=32768, help="token length of each eviction filler prompt")
+    parser.add_argument(
+        "--hbm-repeats", type=int, default=5, help="number of HBM baseline repeats per length"
+    )
+    parser.add_argument(
+        "--reload-cycles", type=int, default=3, help="number of eviction+reload cycles per length"
+    )
+    parser.add_argument(
+        "--evict-count", type=int, default=6, help="number of unique filler prompts per eviction cycle"
+    )
+    parser.add_argument(
+        "--evict-length", type=int, default=32768, help="token length of each eviction filler prompt"
+    )
     parser.add_argument(
         "--evict-all-ranks",
         action="store_true",
         help="spread eviction fillers across all DP ranks (useful to spill shared MemCache DRAM to SSD)",
     )
-    parser.add_argument("--max-tokens", type=int, default=16, help="generated tokens per probe for output SHA256 check")
+    parser.add_argument(
+        "--max-tokens", type=int, default=16, help="generated tokens per probe for output SHA256 check"
+    )
     parser.add_argument(
         "--min-hit-ratio",
         type=float,
         default=0.8,
         help="minimum fraction of prompt tokens that must be cached/reloaded to accept a sample",
     )
-    parser.add_argument("--quiet-seconds", type=float, default=1.5, help="settle delay after warm/eviction phases")
-    parser.add_argument("--drop-caches", action="store_true", help="sync and drop Linux OS page caches before reload")
+    parser.add_argument(
+        "--quiet-seconds", type=float, default=1.5, help="settle delay after warm/eviction phases"
+    )
+    parser.add_argument(
+        "--drop-caches", action="store_true", help="sync and drop Linux OS page caches before reload"
+    )
     parser.add_argument(
         "--allow-split-hbm",
         action="store_true",
         help="allow HBM baseline hits to combine local+external cache counters (useful on offload backends)",
     )
-    parser.add_argument("--no-check-output", action="store_true", help="disable deterministic output SHA256 gate")
-    parser.add_argument("--no-metrics-gate", action="store_true", help="disable vLLM /metrics local==0 external>=min gate")
-    parser.add_argument("--meta-metrics-url", help="optional MemCache/MetaService metrics URL for SSD hit gating")
-    parser.add_argument("--ssd-metric-regex", default=DEFAULT_SSD_METRIC_REGEX, help="regex matching SSD hit counter")
+    parser.add_argument(
+        "--no-check-output", action="store_true", help="disable deterministic output SHA256 gate"
+    )
+    parser.add_argument(
+        "--no-metrics-gate", action="store_true", help="disable vLLM /metrics local==0 external>=min gate"
+    )
+    parser.add_argument(
+        "--meta-metrics-url", help="optional MemCache/MetaService metrics URL for SSD hit gating"
+    )
+    parser.add_argument(
+        "--ssd-metric-regex", default=DEFAULT_SSD_METRIC_REGEX, help="regex matching SSD hit counter"
+    )
     parser.add_argument(
         "--require-ssd-hits",
         action="store_true",
-        help="require positive SSD hit counter delta on each reload cycle (needs --meta-metrics-url)",
+        help="require positive SSD hit delta on every fitted reload (--meta-metrics-url or saved evidence)",
     )
     parser.add_argument("--min-r2", type=float, default=0.5, help="minimum R^2 required to accept OLS fit")
     return parser
@@ -643,6 +740,8 @@ def main():
     parser = build_parser()
     args = parser.parse_args()
     cfg = Config.load(args.config)
+    if args.require_ssd_hits and args.tier != "offload_ssd":
+        parser.error("--require-ssd-hits requires --tier offload_ssd")
     if args.require_ssd_hits and not args.meta_metrics_url and not args.fit_from:
         parser.error("--require-ssd-hits requires --meta-metrics-url")
     if not 0 <= args.rank < cfg.workers:
@@ -651,7 +750,15 @@ def main():
         parser.error("--min-hit-ratio must be in (0, 1]")
 
     if args.fit_from:
-        length_records = load_length_records(args.fit_from)
+        try:
+            length_records = load_length_records(
+                args.fit_from,
+                tier=args.tier,
+                check_output=not args.no_check_output,
+                require_ssd_hits=args.require_ssd_hits,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
     else:
         lengths = validate_lengths(
             [int(x.strip()) for x in args.lengths.split(",") if x.strip()],
@@ -682,6 +789,8 @@ def main():
                     ssd_metric_regex=args.ssd_metric_regex,
                     require_ssd_hits=args.require_ssd_hits,
                 )
+                # Standalone JSONL rows must carry the same provenance as full reports.
+                rec["tier"] = args.tier
                 length_records.append(rec)
                 if args.append_jsonl:
                     jpath = Path(args.append_jsonl)

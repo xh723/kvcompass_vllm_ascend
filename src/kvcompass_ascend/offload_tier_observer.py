@@ -605,8 +605,34 @@ class OffloadTierObserver:
             for key, identity, start, end in spans
         ]
 
+    def _retire_misses_locked(self, candidates):
+        # A pending child may need several missing links, possibly in different
+        # batches or groups. Walk only those chains and never renew a media lease.
+        needed = set(self.registry.awaited_descriptors())
+        pending = list(needed)
+        while pending:
+            endpoint = pending.pop()
+            for group in self._group_sizes:
+                link = self.tracked.get((group, endpoint))
+                if link is None:
+                    continue
+                parent = hash_id(link["parent"])
+                if parent is not None and parent not in needed:
+                    needed.add(parent)
+                    pending.append(parent)
+        for key, entry in candidates.items():
+            # Ingest can reset the observer under capacity pressure.
+            if (
+                key[1] not in needed
+                and self.tracked.get(key) is entry
+                and not entry["in_gpu"]
+                and entry["external_medium"] is None
+            ):
+                self._forget(key, [])
+
     def _publish(self, result, started):
         events = []
+        candidates = {}
         self.polls_completed += 1
         self.consecutive_failures = 0
         self.last_error = None
@@ -636,12 +662,8 @@ class OffloadTierObserver:
                 self._removed(key, events)
                 if not live["in_gpu"]:
                     live["miss_polls"] += 1
-                    # A later parent confirmation can unlock an already confirmed
-                    # child. Keep probing it within the normal rotation and cap.
-                    if (previous is not None or live["miss_polls"] >= self.max_miss_polls) and (
-                        not self.registry.awaits_descriptor(key[1])
-                    ):
-                        self._forget(key, events)
+                    if previous is not None or live["miss_polls"] >= self.max_miss_polls:
+                        candidates[key] = live
                 continue
             live["miss_polls"] = 0
             if observed != previous:
@@ -663,6 +685,11 @@ class OffloadTierObserver:
             self._confirmed[key] = started
             self._confirmed.move_to_end(key)
         self.registry.ingest(events)
+        # A child confirmed anywhere in this poll can start waiting for a
+        # parent that just hit its miss limit. Revoke stale claims above, but
+        # retire descriptors only after applying the full batch under one lock.
+        if candidates:
+            self._retire_misses_locked(candidates)
         return events
 
     def _run(self) -> None:
