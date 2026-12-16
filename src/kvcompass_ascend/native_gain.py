@@ -116,7 +116,7 @@ def _equal_cache(decision):
     return quotes is None or all(q == quotes[0] for q in quotes)
 
 
-def _same_price(decision, rank, native):
+def _same_price(decision, rank, native, *, allow_unquoted=False):
     """Directional equality. Never trade away unpriced local evidence to balance a queue."""
     if any(decision[k][rank] != decision[k][native] for k in ("matches", "tiers")):
         return False
@@ -126,7 +126,7 @@ def _same_price(decision, rank, native):
         return False
     quotes = decision.get("tier_quotes")
     if not quotes:
-        return False
+        return allow_unquoted
     a, b = quotes[rank], quotes[native]
     return a.get("shared_floor_hbm", 0) >= b.get("shared_floor_hbm", 0) and all(
         a[k] == b[k]
@@ -426,12 +426,24 @@ def native_gain_evidence(
 
     stickiness_penalties = None
     effective_estimates = estimates
+    use_capacity_price = False
     if auto_snap is not None:
         ratios = auto_snap["hbm_stickiness_ratios"]
         stickiness_penalties = [
             float(ratios[r]) * cfg.beta_ms_per_token[r] * external_tokens[r] for r in range(cfg.workers)
         ]
         effective_estimates = [e + p for e, p in zip(estimates, stickiness_penalties)]
+        # On non-shared deployments (pure HBM or per-rank DRAM), missing a local hit forces
+        # full cold NPU recomputation on native. Preserve KVCompass's primal-dual capacity price
+        # lambda on residual prefill work so high-reuse throughput matches classic B2 while still
+        # enforcing Loop 2 (Soft PD / makespan) and Loop 3 (exact HBM capacity guard).
+        if not cfg.shared_offload:
+            lam = decision.get("capacity_price", 0.0)
+            if type(lam) not in (int, float) or not math.isfinite(lam) or lam < 0.0:
+                raise ValueError("invalid capacity_price")
+            if lam > 0.0:
+                effective_estimates = [e + lam * res for e, res in zip(effective_estimates, residual)]
+                use_capacity_price = True
     elif cfg.affinity_hbm_stickiness_ratio > 0:
         kv_usage = native_view.get("kv_usage")
         if (
@@ -478,7 +490,8 @@ def native_gain_evidence(
         [
             r
             for r in range(cfg.workers)
-            if r != native and (equal or (cfg.pairwise_balance and _same_price(decision, r, native)))
+            if r != native
+            and (equal or (cfg.pairwise_balance and _same_price(decision, r, native, allow_unquoted=not cfg.shared_offload)))
         ]
         if cfg.affinity_balance_equal_cache
         else []
@@ -590,7 +603,7 @@ def native_gain_evidence(
         estimated_net_saving_ms=estimates[native] - estimates[candidate],
         min_net_saving_ms=cfg.affinity_min_net_saving_ms or 0.0,
         unpriced_estimates_ms=estimates,
-        capacity_price_used_for_admission=False,
+        capacity_price_used_for_admission=use_capacity_price,
         **extra,
         **selection,
     )

@@ -1255,7 +1255,7 @@ class InProcessRuntime:
                             else {}
                         ),
                     )
-                    if self.cfg.shared_offload
+                    if (self.cfg.shared_offload or self.cfg.affinity_auto_adapt)
                     else {}
                 ),
                 **(

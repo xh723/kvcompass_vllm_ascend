@@ -145,7 +145,9 @@ class Config:
     @property
     def pairwise_balance(self) -> bool:
         return (
-            self.affinity_balance_equal_cache and not self.affinity_legacy_equal_cache and self.shared_offload
+            self.affinity_balance_equal_cache
+            and not self.affinity_legacy_equal_cache
+            and (self.shared_offload or self.affinity_auto_adapt)
         )
 
     @classmethod
@@ -292,17 +294,20 @@ class Config:
         ):
             raise ValueError("affinity_soft_prefix_home requires legacy KVCompass with >=2 workers")
         if self.affinity_auto_adapt and not (
-            self.shared_offload
+            self.workers >= 2
             and self.pairwise_balance
             and self.affinity_enabled
+            and self.policy == "kvcompass"
+            and self.load_model == "legacy"
+            and self.hbm_load_mode != "active"
             and len(set(self.beta_ms_per_token)) == 1
             and self.affinity_throughput_mode in ("pd_observe", "pd_balanced")
             and self.affinity_hbm_capacity_guard
             and self.affinity_soft_prefix_home
         ):
             raise ValueError(
-                "affinity_auto_adapt requires shared offload Q with pooled beta, "
-                "pd_observe/pd_balanced throughput mode, hbm_capacity_guard and soft_prefix_home"
+                "affinity_auto_adapt requires >=2-worker legacy KVCompass with native_ttft Q, "
+                "pooled beta, pd_observe/pd_balanced throughput mode, hbm_capacity_guard and soft_prefix_home"
             )
         if self.affinity_auto_adapt and (
             self.affinity_hbm_stickiness_ratio > 0 or self.affinity_hbm_capacity_headroom != 0.05
@@ -393,7 +398,7 @@ class Config:
             self.pairwise_balance and self.affinity_enabled and len(set(self.beta_ms_per_token)) == 1
         ):
             raise ValueError(
-                "throughput mode requires shared offload Q with pooled beta and pairwise balance"
+                "throughput mode requires native_ttft Q with pooled beta and pairwise balance"
             )
         if self.hbm_load_mode != "off" and len(set(self.beta_ms_per_token)) != 1:
             raise ValueError("HBM progress costs require the existing shared beta control")

@@ -255,7 +255,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--auto-adapt",
         action="store_true",
-        help="enable zero-knob online closed-loop adaptation (sets native_ttft + Q + conditional_reload + pd_balanced + capacity_guard + soft_prefix_home)",
+        help="enable unified zero-knob online closed-loop adaptation across pure HBM, standalone DRAM, shared DRAM-only, and 3-tier offload",
     )
     parser.add_argument(
         "--observe-engine-progress",
@@ -314,7 +314,7 @@ if __name__ == "__main__":
         config = pool_beta(config)
     if args.auto_adapt:
         config = apply_admission(config, "native_ttft", balance_equal_cache=True)
-        config.affinity_conditional_reload = True
+        config.affinity_conditional_reload = bool(config.shared_offload)
         config.affinity_throughput_mode = args.throughput_mode or "pd_balanced"
         config.affinity_hbm_capacity_guard = True
         config.affinity_soft_prefix_home = True

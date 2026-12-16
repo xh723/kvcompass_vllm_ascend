@@ -12,8 +12,9 @@ import pytest
 from conftest import store
 from test_active import dispatch_rows
 from test_completion_reservation import script
+from test_discovery import metrics
 from test_engine_state import DirectClient
-from test_inprocess import batch, request
+from test_inprocess import batch, request, source_type
 from test_offload_synergy_v2 import _bootstrap_4dp_runtime, _hybrid_layout, _quote, _shared_offload_cfg, _view
 from test_tier_chain import put
 
@@ -30,12 +31,14 @@ from kvcompass_ascend.auto_adapt import (
     extract_ladder_digests,
 )
 from kvcompass_ascend.config import Config
-from kvcompass_ascend.engine_state import EngineRegistry
+from kvcompass_ascend.engine_state import DRAM_CONNECTOR_NAME, DRAM_CONNECTOR_REVISION, EngineRegistry, layout_contract
 from kvcompass_ascend.engine_subscriber import EngineStateSubscriber
 from kvcompass_ascend.events import Discovery
 from kvcompass_ascend.index import DRAM, HBM, NONE, ExactIndex
+from kvcompass_ascend.inprocess import InProcessRuntime
 from kvcompass_ascend.native_gain import native_gain_evidence
 from kvcompass_ascend.policy import RouterPolicy
+from kvcompass_ascend.vllm_plugin import install
 
 audit = script("audit_execution_path").assess
 
@@ -845,4 +848,384 @@ async def test_bugfix_regressions_bypass_window_isolation_and_homer_gate_trigger
     assert row["soft_prefix_home_applied"] is True
     await client.process_engine_outputs(client, batch("shared-home", home_rank, tokens=(1,), cached=0, done=True))
     assert audit(cfg, list(state.rows), state.snapshot())["passed"]
+
+
+# ---------------------------------------------------------------------------
+# 8. Unified --auto-adapt across Pure HBM, Standalone DRAM, DRAM-only, 3-Tier
+# ---------------------------------------------------------------------------
+
+
+def _nonshared_layout(rank, epoch, *, workers=4, pool_blocks=2040, block_size=384, dram=False):
+    rec = _hybrid_layout(rank, epoch, workers=workers, pool_blocks=pool_blocks, block_size=block_size, ssd=False)
+    rec.pop("engine_state_offload", None)
+    rec.pop("engine_state_offload_tiers", None)
+    rec.pop("engine_state_ssd", None)
+    if dram:
+        rec["engine_state_dram"] = True
+        rec["dram_connector"] = {
+            "name": DRAM_CONNECTOR_NAME,
+            "revision": DRAM_CONNECTOR_REVISION,
+            "cpu_blocks": 6068,
+        }
+    return rec
+
+
+def _pure_hbm_or_dram_auto_cfg(*, workers=4, pool_blocks=2040, block_size=384, dram=False, beta=0.085):
+    rec = _nonshared_layout(0, "epoch-0", workers=workers, pool_blocks=pool_blocks, block_size=block_size, dram=dram)
+    cfg = Config(
+        upstream="http://127.0.0.1:2411",
+        served_model="qwen3.8",
+        namespace="qwen:unified-auto",
+        workers=workers,
+        group_modes={0: "full", 1: "checkpoint", 2: "checkpoint", 3: "checkpoint"},
+        affinity_enabled=True,
+        cpu_enabled=dram,
+        cpu_scope="per_rank",
+        ssd_enabled=False,
+        ssd_scope="per_rank",
+        engine_state_enabled=True,
+        engine_state_offload=False,
+        engine_contract=layout_contract(rec),
+        cut_mode="observed",
+        cuts=[block_size * k for k in (1, 2, 4, 8, 16, 32, 64)],
+        beta_ms_per_token=[beta] * workers,
+        network_ms=[0.0] * workers,
+        gamma_ms_per_token=0.0012 if dram else 0.0,
+        affinity_admission_enabled=True,
+        affinity_max_inflight_skew=None,
+        affinity_native_pressure_guard=True,
+        affinity_ttft_priority=True,
+        affinity_balance_equal_cache=True,
+        affinity_conditional_reload=False,
+        affinity_throughput_mode="pd_balanced",
+        affinity_hbm_capacity_guard=True,
+        affinity_soft_prefix_home=True,
+        affinity_auto_adapt=True,
+    )
+    cfg.validate()
+    return cfg
+
+
+def test_configure_from_log_unified_auto_adapt_across_all_four_topologies(tmp_path):
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "configure_from_log.py"
+    cases = [
+        ("pure_hbm", False, False, False, False, []),
+        ("standalone_dram", True, False, False, False, ["--gamma", "0.0012"]),
+        ("shared_dram_only", False, True, True, False, ["--gamma", "0.0015"]),
+        ("tier3_offload", False, True, True, True, ["--gamma", "0.0015", "--gamma-ssd", "0.0115"]),
+    ]
+    for name, dram, offload, tiers, ssd, extra_cli in cases:
+        base = Config(
+            upstream="http://127.0.0.1:2411",
+            served_model="qwen3.8",
+            namespace=f"qwen:{name}",
+            workers=4,
+            beta_ms_per_token=[0.088, 0.084, 0.082, 0.083],
+            network_ms=[0.0] * 4,
+            gamma_ms_per_token=0.0,
+            gamma_ssd_ms_per_token=0.0,
+        )
+        base_path = tmp_path / f"base_{name}.json"
+        base_path.write_text(json.dumps(base.to_dict(), indent=2), encoding="utf-8")
+
+        lines = []
+        for r in range(4):
+            if offload:
+                rec = _hybrid_layout(r, f"ep-{r}", workers=4, pool_blocks=2040, block_size=384, ssd=ssd)
+            else:
+                rec = _nonshared_layout(r, f"ep-{r}", workers=4, pool_blocks=2040, block_size=384, dram=dram)
+            lines.append(f"(EngineCore_DP{r} pid={2000 + r}) INFO KVCOMPASS_LAYOUT {json.dumps(rec)}")
+        log_path = tmp_path / f"layout_{name}.log"
+        log_path.write_text("\n".join(lines), encoding="utf-8")
+
+        out_path = tmp_path / f"auto_{name}.json"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script_path),
+                "--config",
+                str(base_path),
+                "--log",
+                str(log_path),
+                "--cut-mode",
+                "observed",
+                "--pool-beta",
+                "--auto-adapt",
+                *extra_cli,
+                "--output",
+                str(out_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{name} failed: {proc.stderr}"
+        built = Config.load(out_path)
+        assert built.affinity_auto_adapt is True
+        assert built.affinity_throughput_mode == "pd_balanced"
+        assert built.affinity_hbm_capacity_guard is True
+        assert built.affinity_soft_prefix_home is True
+        assert built.pairwise_balance is True
+        assert built.affinity_conditional_reload is built.shared_offload
+        assert built.cpu_enabled is (dram or tiers)
+        assert built.cpu_scope == ("shared" if tiers else "per_rank")
+        assert built.ssd_enabled is ssd
+        assert built.ssd_scope == ("shared" if ssd else "per_rank")
+
+
+def test_pure_hbm_auto_adapt_preserves_b2_hit80_capacity_price_and_guards_tight_pool():
+    cfg_hbm = _pure_hbm_or_dram_auto_cfg(workers=4, pool_blocks=2040, block_size=384, dram=False, beta=0.085)
+    prompt = 32768
+    hit = 24576  # 2,089 ms cold prefill saving
+    auto_snap = dict(
+        hbm_fill=[0.8] * 4,
+        spill_pressure=0.0,
+        hbm_stickiness_ratios=[0.023] * 4,
+        cluster_tpot_ms=30.0,
+        capacity_headroom=0.01,
+        home_depth=1536,
+    )
+
+    # A. Wide pool + temporary queue on Rank 0 (2,400ms > 2,089ms single-req TTFT saving, so unpriced
+    # gain is -311ms), with capacity_price lambda=1.5 reflecting cluster prefill contention:
+    # Pure HBM preserves (1+lambda) cold-recompute saving -> ADMITS Rank 0 just like classic B2!
+    dec_hit = dict(
+        rank=0,
+        matches=[hit, 0, 0, 0],
+        tiers=[HBM, NONE, NONE, NONE],
+        effective_belief=[1.0] * 4,
+        queue_ms=[2400.0, 0.0, 0.0, 0.0],
+        scores_ms=[4140.0, 6963.0, 6963.0, 6963.0],
+        capacity_price=1.5,
+    )
+    nv_wide = _view(1, inflight=[8] * 4, running=[8] * 4, kv_usage=[0.45] * 4)
+    ev_wide = native_gain_evidence(
+        cfg_hbm,
+        dec_hit,
+        nv_wide,
+        prompt,
+        prefill_work_ms=[2400.0, 0.0, 0.0, 0.0],
+        decode_counts=[8] * 4,
+        output_tokens=512,
+        decode_context_tokens=[8 * prompt] * 4,
+        decode_remaining_tokens=[8 * 256] * 4,
+        total_remaining_output_tokens=[8 * 256] * 4,
+        remaining_output_complete=[True] * 4,
+        auto_adapt=auto_snap,
+    )
+    assert ev_wide["estimated_net_saving_ms"] < 0
+    assert ev_wide["capacity_price_used_for_admission"] is True
+    assert ev_wide["gate"] is None and ev_wide["candidate_rank"] == 0
+
+    # B. Tight pool preemption protection: same 24K hit & lambda=1.5, but Rank 0 is near full ->
+    # Loop 3 exact HBM capacity guard HARD-VETOES Rank 0 before lambda can trigger preemptions!
+    cfg_tight = _pure_hbm_or_dram_auto_cfg(workers=2, pool_blocks=846, block_size=896, dram=False, beta=0.15)
+    dec_tight = dict(
+        rank=0,
+        matches=[hit, 0],
+        tiers=[HBM, NONE],
+        effective_belief=[1.0, 1.0],
+        queue_ms=[1000.0, 0.0],
+        scores_ms=[4000.0, 12000.0],
+        capacity_price=1.5,
+    )
+    nv_tight = dict(
+        rank=1,
+        scores=[22.0, 10.0],
+        waiting=[2, 0],
+        running=[10, 8],
+        kv_usage=[0.88, 0.45],
+        inflight=[12, 8],
+    )
+    snap_2 = dict(
+        hbm_fill=[0.9, 0.5],
+        spill_pressure=0.0,
+        hbm_stickiness_ratios=[0.027, 0.013],
+        cluster_tpot_ms=40.0,
+        capacity_headroom=0.05,
+        home_depth=None,
+    )
+    ev_tight = native_gain_evidence(
+        cfg_tight,
+        dec_tight,
+        nv_tight,
+        65536,
+        prefill_work_ms=[1000.0, 0.0],
+        prefill_counts=[2, 0],
+        prefill_prompt_tokens=[2 * 65536, 0],
+        decode_counts=[10, 8],
+        output_tokens=512,
+        decode_context_tokens=[10 * 65536, 8 * 65536],
+        decode_remaining_tokens=[10 * 256, 8 * 256],
+        total_remaining_output_tokens=[10 * 256, 8 * 256],
+        remaining_output_complete=[True, True],
+        auto_adapt=snap_2,
+    )
+    assert ev_tight["rank_gates"][0] == "hbm_capacity"
+    assert ev_tight["gate"] is not None
+
+    # C. Equal cold requests: lambda*residual cancels identically across ranks, so Loop 2 makespan
+    # cleanly steers cold prefills onto nearly-done Rank 3!
+    dec_cold = dict(
+        rank=0,
+        matches=[0] * 4,
+        tiers=[NONE] * 4,
+        effective_belief=[1.0] * 4,
+        queue_ms=[0.0] * 4,
+        scores_ms=[6963.0] * 4,
+        capacity_price=1.5,
+    )
+    ev_cold = native_gain_evidence(
+        cfg_hbm,
+        dec_cold,
+        _view(0, inflight=[8] * 4, running=[8] * 4, kv_usage=[0.4] * 4),
+        prompt,
+        prefill_work_ms=[0.0] * 4,
+        decode_counts=[8] * 4,
+        output_tokens=512,
+        decode_context_tokens=[8 * prompt] * 4,
+        decode_remaining_tokens=[3840, 2800, 2400, 480],
+        total_remaining_output_tokens=[3840, 2800, 2400, 480],
+        remaining_output_complete=[True] * 4,
+        auto_adapt=auto_snap,
+    )
+    assert ev_cold["gate"] is None and ev_cold["candidate_rank"] == 3
+    assert ev_cold["candidate_basis"] == "pd_balance"
+
+    # D. Shared offload NEVER uses lambda for admission even when capacity_price > 0.
+    cfg_shared = _auto_cfg(workers=4, pool_blocks=2040, block_size=384, ssd=True)
+    q_hbm = _quote(cfg_shared, hbm=hit)
+    q_dram = _quote(cfg_shared, dram=hit)
+    dec_shared = dict(
+        rank=0,
+        matches=[hit] * 4,
+        tiers=[HBM, DRAM, DRAM, DRAM],
+        effective_belief=[1.0] * 4,
+        queue_ms=[2400.0, 0.0, 0.0, 0.0],
+        scores_ms=[4140.0, 1760.0, 1760.0, 1760.0],
+        capacity_price=2.0,
+        tier_quotes=[q_hbm, q_dram, q_dram, q_dram],
+    )
+    ev_shared = native_gain_evidence(
+        cfg_shared,
+        dec_shared,
+        nv_wide,
+        prompt,
+        prefill_work_ms=[2400.0, 0.0, 0.0, 0.0],
+        decode_counts=[8] * 4,
+        output_tokens=512,
+        decode_context_tokens=[8 * prompt] * 4,
+        decode_remaining_tokens=[8 * 256] * 4,
+        total_remaining_output_tokens=[8 * 256] * 4,
+        remaining_output_complete=[True] * 4,
+        auto_adapt=auto_snap,
+    )
+    assert ev_shared["capacity_price_used_for_admission"] is False
+    assert ev_shared["rank_gates"][0] == "no_native_latency_advantage"
+
+
+@pytest.mark.parametrize("mode_name,dram", [("pure_hbm", False), ("standalone_dram", True)])
+async def test_end_to_end_pure_hbm_and_standalone_dram_auto_adapt_runtime_and_audit(
+    tmp_path, monkeypatch, mode_name, dram
+):
+    cfg = _pure_hbm_or_dram_auto_cfg(workers=4, pool_blocks=2040, block_size=384, dram=dram)
+    state = InProcessRuntime(
+        cfg,
+        tmp_path / f"j_{mode_name}.jsonl",
+        tmp_path / f"s_{mode_name}.json",
+        {},
+        mode="active",
+        budget_ms=1000,
+        inflight_coalesce=True,
+        inflight_coalesce_block=384,
+        inflight_coalesce_min_blocks=4,
+    )
+    state.policy.update_metrics(metrics(4))
+    cls = source_type()
+    install(cls, lambda *args: state)
+    client = cls()
+    client.core_engines = [bytes([r, 0]) for r in range(4)]
+    client.engine_ranks_managed = [0, 1, 2, 3]
+    client.lb_engines = [[0, 0, 0.2] for _ in range(4)]
+    for e in client.core_engines:
+        client.engine_inflight.setdefault(e, 0)
+    for r in range(4):
+        rec = _nonshared_layout(r, f"ep-{r}", workers=4, pool_blocks=2040, block_size=384, dram=dram)
+        registry = EngineRegistry(rec)
+        await EngineStateSubscriber(cfg, state.discovery, r, client=DirectClient(registry)).restore()
+
+    clock_ns = [10_000_000_000]
+    monkeypatch.setattr(inprocess.time, "monotonic_ns", lambda: clock_ns[0])
+
+    # 1. Warm Loop 4 (adaptive prefix depth) on 4 recurring families -> activates home_depth=1536.
+    fams = [[fam * 100000 + j for j in range(3000)] for fam in range(4)]
+    for i in range(12):
+        r = request(f"w-{i}", prompt_token_ids=fams[i % 4] + [900000 + i])
+        r.sampling_params = SimpleNamespace(max_tokens=512, extra_args=None)
+        chosen = client.get_core_engine_for_request(r)
+        rk = client.core_engines.index(chosen)
+        await client.process_engine_outputs(client, batch(f"w-{i}", rk, tokens=(1,), cached=0, done=True))
+    assert state.auto_adapt.prefix_depth.active_depth == 1536
+
+    # 2. Verify Soft Prefix Home activates on cold family post-grace.
+    state.inflight_coalescer.expire(inprocess.time.monotonic() + 60.0)
+    target_fam = None
+    for fam_toks in fams:
+        dig = dict(extract_ladder_digests(fam_toks + [1], cfg.namespace, 384))[1536]
+        h = state.prefix_homer.home_rank(dig)
+        if h != 0:
+            target_fam = fam_toks
+            expected_home = h
+            break
+    assert target_fam is not None
+    client.eng_start_index = 0
+    r_home = request("homed", prompt_token_ids=target_fam + [777777])
+    r_home.sampling_params = SimpleNamespace(max_tokens=512, extra_args=None)
+    assert client.core_engines.index(client.get_core_engine_for_request(r_home)) == expected_home
+    assert dispatch_rows(state)[-1]["soft_prefix_home_applied"] is True
+    await client.process_engine_outputs(client, batch("homed", expected_home, tokens=(1,), cached=0, done=True))
+
+    # 3. Verify Loop 2 makespan + local hit admission (GPU on pure_hbm, CPU per-rank DRAM on standalone_dram).
+    for r in range(4):
+        req = request(f"dec-{r}", prompt_token_ids=[300000 + r * 20000 + j for j in range(3000)], data_parallel_rank=r)
+        req.sampling_params = SimpleNamespace(max_tokens=512, extra_args=None)
+        client.get_core_engine_for_request(req)
+        await client.process_engine_outputs(
+            client, batch(f"dec-{r}", r, tokens=tuple(range(450 if r == 2 else 10)), cached=0, done=False)
+        )
+        client.lb_engines[r] = [0, 1, 0.35]
+    for _ in range(4):
+        clock_ns[0] += 120_000_000  # 40ms/tok
+        await client.process_engine_outputs(client, batch("dec-0", 0, tokens=(1, 2, 3), cached=0, done=False))
+
+    # Cold request steered by Loop 2 makespan to nearly-done Rank 2.
+    client.eng_start_index = 0
+    r_cold = request("cold-mk", prompt_token_ids=[555000 + j for j in range(3000)])
+    r_cold.sampling_params = SimpleNamespace(max_tokens=512, extra_args=None)
+    assert client.core_engines.index(client.get_core_engine_for_request(r_cold)) == 2
+    await client.process_engine_outputs(client, batch("cold-mk", 2, tokens=(1,), cached=0, done=True))
+
+    # Seed local hit on Rank 3 (HBM for pure_hbm, per-rank CPU for standalone_dram) -> steered to Rank 3!
+    hit_toks = list(range(384 * 10))
+    medium = "CPU" if dram else "GPU"
+    for g in cfg.group_modes:
+        put(state.discovery, 3, medium, 0, len(hit_toks), group=g, size=384)
+    client.eng_start_index = 0
+    r_hit = request("local-hit", prompt_token_ids=hit_toks + [666000 + j for j in range(1000)])
+    r_hit.sampling_params = SimpleNamespace(max_tokens=512, extra_args=None)
+    assert client.core_engines.index(client.get_core_engine_for_request(r_hit)) == 3
+    await client.process_engine_outputs(client, batch("local-hit", 3, tokens=(1,), cached=len(hit_toks), done=True))
+
+    for r in range(4):
+        await client.process_engine_outputs(client, batch(f"dec-{r}", r, tokens=(1,), cached=0, done=True))
+    assert not state.pending and not state.policy.reservations
+
+    status = state.snapshot()
+    assert status["affinity_admission"]["auto_adapt"] is True
+    assert status["affinity_admission"]["pairwise_balance"] is True
+    assert status["affinity_admission"]["conditional_reload"] is False
+    assert status["affinity_admission"]["throughput_mode"] == "pd_balanced"
+    report = audit(cfg, list(state.rows), status)
+    assert report["passed"], report
+
 
