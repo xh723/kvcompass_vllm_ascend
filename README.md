@@ -8,7 +8,7 @@ KVCompass 在 vLLM API Server 进程内为请求选择 DP 实例，综合考虑�
 | --- | --- |
 | 首次部署 KVCompass | [安装与参数](#setup) → [纯 HBM 部署](#hbm) → [验收与回退](#verify) |
 | 已有同一纯 HBM 部署的标定配置 | [安装与参数](#setup) → [启动 Active](#active) → [验收与回退](#verify) |
-| 已有共享 DRAM 或 SSD 服务 | [安装与参数](#setup) → [可选的共享缓存感知](#shared) → [验收与回退](#verify) |
+| 已有共享 DRAM 或 SSD 服务 | [安装与参数](#setup) → [接入开关](#shared) → [标定 DRAM / SSD 并绑定](#calibrate-shared) → [验收与回退](#verify) |
 | 换模型、排查启动或路由异常 | [配置变更和排障](#ops) · [架构与源码](#architecture) · [专项文档](#guides) |
 
 <a id="setup"></a>
@@ -100,7 +100,17 @@ grep 'KVCOMPASS_LAYOUT' "$D/layout.log"
 
 ### 2.2 生成标定配置并测量 β
 
-[基础模板](configs/dp4_tp2.json) 里的 namespace、实例数和 β 仅供初始化。下面先设置实际模型、端口和拓扑。`workers` 等于 DP 实例数。为每种模型、权重精度、拓扑与缓存范围使用不同的 namespace。
+**按当前部署生成 `base.json`，无需为每种模型维护一份模板。** [dp4_tp2.json](configs/dp4_tp2.json) 是历史示例，含旧的 Qwen3.5-9B 标识、4 个副本和 β 占位值。即使同为 DP4×TP2，也不能直接把它当作已标定的 Active 配置。
+
+| 参数 | 换模型或实例时如何处理 |
+| --- | --- |
+| `upstream`、`served_model`、`namespace` | 匹配实际端口和服务别名。用权重版本、精度、DP/TP 和缓存范围区分命名空间 |
+| `workers`、`beta_ms_per_token`、`network_ms` | `workers=DP_SIZE`，两个数组各有 DP 个元素。DP4×TP2 填 4 项，DP2×TP4 填 2 项。单机网络附加成本从零开始，β 由下方冷算标定覆盖 |
+| `group_modes`、`cuts`、`cut_mode`、`engine_contract` | 从当前启动日志生成。脚本把候选切点向上对齐至各组块大小的最小公倍数，纯全注意力用 `fixed`，混合模型用 `observed` |
+| `queue_ms_per_request`、`running_ms_per_request`、`lambda_max`、`tau_ms` | 可先沿用代码默认值 10 ms、1 ms、8、100 ms。这些是调度初值，β 标定不会拟合它们，换负载后需通过配对压测确认效果 |
+| DRAM / SSD 回载系数 | 纯 HBM 跳过。需要共享缓存感知时，先设定[作用域](#shared)，在对应服务上测 β，再按[第 4.2 节](#calibrate-shared)测 γ |
+
+当前布局绑定支持 `full_attention` 和 `mamba`。新模型先检查第 2.1 节的实际布局。配置校验允许 1–16 个 DP 实例，只有一个实例时没有跨实例选路空间。
 
 ```bash
 python - "$D/base.json" <<'PY'
@@ -109,19 +119,22 @@ from pathlib import Path
 from kvcompass_ascend.config import Config
 
 env = os.environ
-cfg = Config.load("configs/dp4_tp2.json")
-cfg.upstream = "http://127.0.0.1:" + env["VLLM_PORT"]
-cfg.served_model = env["SERVED_MODEL_NAME"]
-cfg.workers = int(env["DP_SIZE"])
-scope = "hbm"
+dp, tp = int(env["DP_SIZE"]), int(env["TP_SIZE"])
+scope = "offload-hbm" if env["KVCOMPASS_ENGINE_STATE_OFFLOAD"] == "1" else "hbm"
 if env["KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS"] == "1":
     scope = "shared-dram-ssd" if env["KVCOMPASS_ENGINE_STATE_SSD"] == "1" else "shared-dram"
-cfg.namespace = f"{env['MODEL_ID']}:dp{cfg.workers}tp{env['TP_SIZE']}:{scope}:text"
-cfg.engine_state_base_port = int(env["KVCOMPASS_ENGINE_STATE_BASE_PORT"])
-cfg.beta_ms_per_token = [0.1] * cfg.workers
-cfg.network_ms = [0.0] * cfg.workers
+cfg = Config(
+    upstream="http://127.0.0.1:" + env["VLLM_PORT"],
+    served_model=env["SERVED_MODEL_NAME"],
+    namespace=f"{env['MODEL_ID']}:dp{dp}tp{tp}:{scope}:text",
+    workers=dp,
+    engine_state_base_port=int(env["KVCOMPASS_ENGINE_STATE_BASE_PORT"]),
+    beta_ms_per_token=[0.1] * dp,  # 只用于启动标定
+    network_ms=[0.0] * dp,
+)
 cfg.validate()
 Path(sys.argv[1]).write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
+print(cfg.namespace, cfg.upstream, cfg.served_model, cfg.workers)
 PY
 
 python scripts/calibrate_prefill.py --config "$D/base.json" \
@@ -131,7 +144,9 @@ python scripts/calibrate_prefill.py --config "$D/base.json" \
 
 β 表示每多计算一个未命中 token 的 prefill 时间，单位为 ms/token。标定期间保持服务空闲，长度覆盖实际业务范围。检查 `prefill.json` 的 `per_rank_fits`、正斜率和拟合质量。`--pool-beta` 将同轮实测的各 rank 斜率取均值，适合同构且速度接近的实例。若各实例速度有稳定差异，去掉该参数保留各自的 β。
 
-### 2.3 绑定实际布局
+### 2.3 绑定纯 HBM 布局
+
+需要共享 DRAM 或 SSD 感知时，保留 `$D/beta.json` 并直接转至[第 4.2 节](#calibrate-shared)。
 
 ```bash
 python scripts/configure_from_log.py --config "$D/beta.json" --log "$D/layout.log" \
@@ -251,23 +266,82 @@ export KVCOMPASS_INPROCESS_MODE=off
 --kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:6557","topic":"kvcompass","buffer_steps":10000}'
 ```
 
-### 4.2 绑定共享缓存配置并启用路由
+<a id="calibrate-shared"></a>
+### 4.2 执行共享 DRAM / SSD 标定并绑定
 
-1. 用上述 `off` 环境启动**原服务**，将包含所有 `KVCOMPASS_LAYOUT` 的本次日志保存为 `$D/layout.log`。按第 2.2 节在同一服务上测 β。
-2. 用 [calibrate_reload.py](scripts/calibrate_reload.py) 获取实测回载成本。共享 DRAM 使用 `--tier offload_dram`，将 `gamma_ms_per_token` 赋给 `GAMMA_DRAM`。有 SSD 时再用 `--tier offload_ssd`，将 `gamma_ssd_ms_per_token` 和 `ssd_fixed_overhead_ms` 分别赋给 `GAMMA_SSD` 和 `SSD_FIXED_MS`。斜率单位为 ms/token，固定开销单位为 ms。测量方法见[标定说明](docs/39_offload_reliability.md)。
-3. 用下面的命令替代第 2.3 节。Q0 是本分支共享缓存的回归配置，采用 `native_ttft`、全 rank 等价报价分流和在途合流。
+用第 4.1 节的 `off` 环境启动**已有服务**，保持目标缓存层开启。把本次所有 rank 的布局日志保存为 `$D/layout.log`，按第 2.2 节在这个服务上生成 `$D/beta.json`。标定会发送请求并替换缓存，请使用独占、空闲的测试服务。
+
+[calibrate_reload.py](scripts/calibrate_reload.py) 在同一 rank 对比 HBM 命中与逐出后回载的 TTFT，按实际复用 token 数拟合增量成本。下面的 Bash 脚本根据 `KVCOMPASS_ENGINE_STATE_SSD` 自动选择流程，标定结果通过 `--output` 逐步传递，无需手工复制系数。
+
+| 目标 | 脚本参数 | 配置传递顺序 |
+| --- | --- | --- |
+| 共享 DRAM | `--tier offload_dram` | `beta.json → dram.json → active.json` |
+| 共享 DRAM + SSD | 先 `offload_dram`，再 `--tier offload_ssd --require-ssd-hits` | `beta.json → dram.json → ssd.json → active.json` |
+
+以下按 32K 长前缀给出起点。`NEVICT_DRAM` 是每次向目标 rank 发送的填充请求数，需刚好能逐出本地 HBM 且在共享 DRAM 中保留目标。`NEVICT_SSD` 是分摊到所有 rank 的**总数**，需足以让目标从共享 DRAM 移到 SSD。按实际池容量调整，两者都不是模型常量。仅启用 SSD 时才需要提供可读的介质指标地址。
 
 ```bash
-costs=(--gamma "${GAMMA_DRAM:?填写实测共享 DRAM 斜率}")
-if [[ "$KVCOMPASS_ENGINE_STATE_SSD" == 1 ]]; then
-  costs+=(--gamma-ssd "${GAMMA_SSD:?填写实测 SSD 斜率}"
-          --ssd-fixed-overhead-ms "${SSD_FIXED_MS:?填写实测 SSD 固定开销}")
-fi
-python scripts/configure_from_log.py --config "$D/beta.json" --log "$D/layout.log" \
-  "${costs[@]}" --admission native_ttft --balance-equal-cache --legacy-equal-cache \
-  --min-net-saving-ms 0 --kv-pressure-threshold 0.5 --throughput-mode off \
-  --engine-state-period-s 0.025 --output "$D/active.json"
+CALIB_RANK=0
+RELOAD_LENGTHS=8192,20480,32768
+EVICT_LENGTH=32768
+NEVICT_DRAM=36
+NEVICT_SSD=$((NEVICT_DRAM * DP_SIZE))  # DP4 示例共 144 次，按实际溢写情况调整
+META_METRICS_URL="${META_METRICS_URL:-http://127.0.0.1:18000/metrics}"
+
+(
+  set -euo pipefail
+  [[ "$KVCOMPASS_INPROCESS_MODE" == off && "$KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS" == 1 ]] ||
+    { echo "请先按第 4.1 节启动带共享缓存的 off 服务"; exit 1; }
+  [[ -s "$D/beta.json" && -s "$D/layout.log" && ! -e "$D/active.json" ]] ||
+    { echo "检查本轮 beta.json、layout.log，勿复用已有 active.json 的目录"; exit 1; }
+  fit=$(mktemp -d "$D/reload.XXXXXXXX")
+  echo "标定报告目录 $fit"
+  common=(--rank "$CALIB_RANK" --lengths "$RELOAD_LENGTHS" --evict-length "$EVICT_LENGTH"
+          --hbm-repeats 5 --reload-cycles 3)
+  if [[ "$KVCOMPASS_ENGINE_STATE_SSD" == 1 ]]; then
+    common+=(--meta-metrics-url "$META_METRICS_URL")
+  fi
+
+  # 两种共享模式均测 DRAM γ，保留同一服务标定的 β
+  python scripts/calibrate_reload.py --tier offload_dram --config "$D/beta.json" \
+    "${common[@]}" --evict-count "$NEVICT_DRAM" \
+    --measurements "$fit/dram.fit.json" --output "$fit/dram.json"
+  measured="$fit/dram.json"
+
+  if [[ "$KVCOMPASS_ENGINE_STATE_SSD" == 1 ]]; then
+    # 标定脚本的外层命中数合并了 DRAM 和 SSD，单独排除 DRAM 拟合中的 SSD 读回
+    python - "$fit/dram.fit.json" <<'PY'
+import json, sys
+from pathlib import Path
+report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+for row in report["lengths"]:
+    for sample in row["reload_samples"]:
+        if sample["valid"] and sample.get("delta_ssd_hits") != 0:
+            raise SystemExit(f"长度 {row['length']} 的 DRAM 样本混入 SSD 或指标缺失，请检查计数器和填充量")
+PY
+    # 仅开启 SSD 时测 SSD γ 和每请求固定开销，保留 β 和 DRAM γ
+    python scripts/calibrate_reload.py --tier offload_ssd --config "$fit/dram.json" \
+      "${common[@]}" --evict-count "$NEVICT_SSD" --evict-all-ranks --require-ssd-hits \
+      --measurements "$fit/ssd.fit.json" --output "$fit/ssd.json"
+    measured="$fit/ssd.json"
+  fi
+
+  # 绑定实际布局，采用共享缓存回归配置 Q0
+  python scripts/configure_from_log.py --config "$measured" --log "$D/layout.log" \
+    --admission native_ttft --balance-equal-cache --legacy-equal-cache \
+    --min-net-saving-ms 0 --kv-pressure-threshold 0.5 --throughput-mode off \
+    --engine-state-period-s 0.025 --output "$D/active.json"
+  sha256sum "$D/active.json"
+)
 ```
+
+**验收标定结果后再启用 Active。** 在打印的报告目录中查看 `dram.fit.json` 和适用的 `ssd.fit.json`。
+
+- `passed=true` 要求至少两个不同的有效回载深度、正斜率和默认 R² ≥ 0.5。两种 γ 的单位均为 ms/token。SSD 固定开销为拟合截距与零的较大值，单位为 ms。
+- 查看 `lengths[].reload_samples[]` 的 `valid` 与 `reasons`。默认要求本地命中为零、外层命中至少约为 prompt 的 80%，且输出摘要与有效 HBM 参照一致。若仍命中本地，增加目标 rank 的填充量。输出不一致时先排查回载正确性。
+- DRAM 样本需核实已有缓存服务的 DRAM 读增量。启用 SSD 时，DRAM 有效样本的 `delta_ssd_hits` 必须为零，缺失值不能当零。SSD 有效样本要求该值为正，表示 SSD 参与回载，不能说明所有 token 都来自 SSD。若现场指标名称不同，给 `common` 增加 `--ssd-metric-regex` 匹配实际命中计数器。
+
+### 4.3 启用共享缓存感知并验收
 
 停止采集服务，执行第 2.4 节的**第一段环境设置**，保留第 4.1 节的共享缓存开关，用原服务命令重新启动。确认原启动器没有覆盖 `KVCOMPASS_INPROCESS_CONFIG`、`KVCOMPASS_INPROCESS_MODE` 和日志路径。先按第 3.1 节验收，再核对 `cpu_scope=shared`、`engine_state_offload_tiers=true`、`engine_state_ssd` 与实际介质一致。上述状态由配置派生，不要直接将 `engine_state_offload_tiers` 或 `engine_state_ssd` 添加到顶层 JSON。
 
