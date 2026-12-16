@@ -1,375 +1,318 @@
-# KVCompass on vLLM Ascend（单机多实例 HBM / DRAM / SSD 三级调度）
+# KVCompass on vLLM Ascend
 
-从 `a8fe620` 升级三级卸载部署时，请按[分段计价与升级验收](docs/36_tier_routing_validation.md)用新启动日志重绑布局，检查 MTP 验证组与外层观测。旧稿中的已完成测试可离线复核。
+KVCompass 在 vLLM API Server 进程内为请求选择 DP 实例，综合考虑前缀缓存命中和实例负载。**默认只使用各实例本地的 vLLM HBM KV cache**，无需额外代理、共享缓存服务或 SSD。客户端继续使用原有的 OpenAI 兼容接口。
 
-面向昇腾 910B4 单机多卡（如 8 卡 DP4×TP2 / DP2×TP4）的 KVCompass 缓存感知路由与分级调度实现，当前分支 **`main-0.30.0`** 面向 **vLLM / vLLM Ascend 0.30.0+、CANN 9.2.1、torch 2.10.0+cpu、torch_npu 2.10.0.post7**。
+本分支 `main-0.30.0` 面向单机多实例，已验证环境为 **vLLM 0.30.0、vLLM Ascend 0.30.0、CANN 9.2.1**。下文以 8×910B4、Qwen3.8-9B-Distill、DP4×TP2 为例。
 
-本仓库同时支持三种部署形态（均复用同一套进程内 `kvcompass_inprocess` 插件与权威 `EngineState` 目录，不修改 attention kernel、模型权重或 KV 张量布局）：
+| 你的场景 | 阅读路径 |
+| --- | --- |
+| 首次部署 KVCompass | [安装与参数](#setup) → [纯 HBM 部署](#hbm) → [验收与回退](#verify) |
+| 已有同一纯 HBM 部署的标定配置 | [安装与参数](#setup) → [启动 Active](#active) → [验收与回退](#verify) |
+| 已有共享 DRAM 或 SSD 服务 | [安装与参数](#setup) → [可选的共享缓存感知](#shared) → [验收与回退](#verify) |
+| 换模型、排查启动或路由异常 | [配置变更和排障](#ops) · [架构与源码](#architecture) · [专项文档](#guides) |
 
-| 部署模式 | 存储层级 | 启动脚本 | 适用场景 |
-| --- | --- | --- | --- |
-| **模式 A：纯 HBM 调度** | HBM | `scripts/serve_backend.sh` + `scripts/serve_active.sh` | 无外部卸载，仅跨 DP 实例做本地 HBM 前缀亲和与负载均衡 |
-| **模式 B：独立 HBM + Host DRAM** | HBM + 每卡私有 pinned DRAM (`KVCompassCPUOffloadConnector`) | `scripts/serve_backend.sh` + `scripts/serve_active.sh` (`KVCOMPASS_ENGINE_STATE_DRAM=1`) | 无需外部 MemCache/SSD，单机利用宿主内存扩大 KV 容量 |
-| **模式 C：叠加三级卸载（完整三级调度）** | HBM + 共享 MemCache DRAM + 共享 DirStore SSD (`AscendStoreConnector`) | `scripts/deploy_offload_kvcompass_030.sh` (`KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS=1`) | 叠加 MemFabric + MemCache + DirStore 三级卸载，统一对 HBM/DRAM/SSD 净收益选路 |
+<a id="setup"></a>
+## 1. 安装与参数
 
----
+### 1.1 安装进程内插件
 
-## 目录
-
-1. [前置环境与插件安装](#1-前置环境与插件安装)
-2. [完整部署流程（Clone 到 Active 上线）](#2-完整部署流程clone-到-active-上线)
-   - [2.1 第 1 步：准备基础配置](#21-第-1-步准备基础配置)
-   - [2.2 第 2 步：拉起原生基线采集缓存布局日志](#22-第-2-步拉起原生基线采集缓存布局日志)
-   - [2.3 第 3 步：标定全部系数（β / γ_dram / γ_ssd）](#23-第-3-步标定全部系数β--γ_dram--γ_ssd)
-   - [2.4 第 4 步：绑定引擎契约与配置（含可选实时负载模型）](#24-第-4-步绑定引擎契约与配置含可选实时负载模型)
-   - [2.5 第 5 步：拉起 KVCompass Active 服务](#25-第-5-步拉起-kvcompass-active-服务)
-   - [2.6 第 6 步：就绪门控与功能验收](#26-第-6-步就绪门控与功能验收)
-3. [核心架构与文件组成](#3-核心架构与文件组成)
-4. [关键环境变量与运维排障](#4-关键环境变量与运维排障)
-5. [进阶文档索引](#5-进阶文档索引)
-
----
-
-## 1. 前置环境与插件安装
-
-以下命令在 **昇腾 Linux 服务器的 vLLM Python 环境** 中执行，工作目录为本仓库根目录。
-
-### 1.1 系统前提检查
-
-- 确认 vLLM / vLLM Ascend（0.30.0+）、CANN 9.2.1、`torch_npu` 已安装；若使用**模式 C（三级卸载）**，需预先安装 `memfabric_hybrid` 与 `memcache_hybrid`（含 `DirStore`）。
-- **容器 `/dev/shm` 扩容（关键）**：vLLM 0.30.0 `ShmRingBuffer` 启动至少需要 160 MiB；若容器默认 `/dev/shm` 仅 64 MB，启动 `EngineCore` 会直接失败。建议先扩容（模式 C 的 `deploy_offload_kvcompass_030.sh` 会自动执行）：
+在 Ascend Linux 服务器运行 vLLM 的 Python 环境中操作。准备 Python ≥3.10、CANN、PyTorch、`torch_npu` 和 [pyproject.toml](pyproject.toml) 中的依赖。参考环境使用 `torch 2.10.0+cpu` 和 `torch_npu 2.10.0.post7`。先加载现场 CANN 环境，确认 `python` 与 `vllm` 来自同一环境。
 
 ```bash
-mount -o remount,size=32G /dev/shm   # 模式 A/B；模式 C 用 host_shm 时需大于 8 * MEM_PER_NPU（如 512G）
-```
-
-### 1.2 干净安装 KVCompass 插件与环境自检
-
-使用 [scripts/reinstall_clean.py](scripts/reinstall_clean.py) 会清理历史安装残留、以 editable 模式重新安装当前仓库，并审计已注册的 vLLM 插件入口点（仅保留 `kvcompass_inprocess` 与 `kvcompass_batch_profile`）：
-
-```bash
-git clone <repo-url> kvcompass_vllm_ascend
+# 首次获取仓库
+git clone --branch main-0.30.0 https://gitee.com/dmsgk23/kvcompass_vllm_ascend.git
 cd kvcompass_vllm_ascend
-git checkout main-0.30.0
-
-# 1) 干净安装插件并审计 entry points（如离线环境可加 --no-build-isolation）
-python scripts/reinstall_clean.py
-
-# 若只需运行 CPU 单元测试且缺少测试依赖：
-# pip install pytest pytest-asyncio msgspec
-
-# 2) 验证插件安装完整性
-python -m kvcompass_ascend.installation
-
-# 3) 硬件与环境预检
-python scripts/preflight.py --npu --output results/preflight.json
-
-# 4) 运行全量 CPU 单元测试（当前 756 passed）
-pytest -q
 ```
 
-> **重要提示（`VLLM_PLUGINS`）**：不要把 `VLLM_PLUGINS` 写死为仅 `kvcompass_inprocess`，否则会屏蔽 `vllm_ascend` 自带的 `ascend_kv_connector` / `ascend_model` 等插件（导致 `AscendStoreConnector` 无法注册）。保持 `VLLM_PLUGINS` 未设置即可，或仅在已有值后追加 `,kvcompass_inprocess`。
-
----
-
-## 2. 完整部署流程（Clone 到 Active 上线）
-
-全流程 6 步：**基础配置 → 原生基线采集布局 → 系数标定 → 绑定契约 → 拉起 Active → 门控验收**。
-
-### 2.1 第 1 步：准备基础配置
-
-以 [configs/dp4_tp2.json](configs/dp4_tp2.json) 为模板复制一份本地基配置（如 `configs/base.local.json`），核对 `upstream`（默认 `http://127.0.0.1:2411`）、`served_model`、`workers`（等于 `DP_SIZE`）和 `namespace`（不同模型/精度/拓扑必须使用唯一 `namespace`）：
+已有仓库时，先停止使用该 editable 目录的旧服务。用 `git status -sb` 检查并保留现场改动，再执行 `git switch main-0.30.0` 和 `git pull --ff-only origin main-0.30.0`。以下命令在仓库根目录的同一个 Bash 会话执行。
 
 ```bash
-cp configs/dp4_tp2.json configs/base.local.json
+git rev-parse HEAD
+python -m pip install -e . --no-deps --no-build-isolation
+python -m kvcompass_ascend.installation --source-root "$PWD"
+npu-smi info
+df -h /dev/shm
+# 可选，安装 test 依赖后运行 CPU 回归
+# python -m pytest -q
 ```
 
-> 也可直接用 `scripts/configure_from_log.py --workers <DP> --served-model <name> --namespace <unique-ns>` 在绑定时自动重设目标模型拓扑（会拒绝复用旧模型拟合先验）。
+- 检查本项目的两个插件入口 `kvcompass_inprocess` 和 `kvcompass_batch_profile`。若存在重复安装或旧入口，先用 `python scripts/reinstall_clean.py --audit-only` 检查，确认后用 `python scripts/reinstall_clean.py` 清理并重装。
+- 通常保持 `VLLM_PLUGINS` 未设置。若环境使用插件白名单，需在保留 Ascend 原有插件的基础上加入 `kvcompass_inprocess`。
+- 确认卡数、设备可见性和容器共享内存满足 vLLM 启动要求。下列脚本会在 `0.0.0.0` 监听 API，请按现场访问策略限制接口和事件端口的访问范围。
 
----
-
-### 2.2 第 2 步：拉起原生基线采集缓存布局日志
-
-先以 **`KVCOMPASS_INPROCESS_MODE=off`**（原生 DP 路由，不接管选路）启动一次服务，供 `InspectAsyncScheduler` 在每个 DP rank 打印权威 `KVCOMPASS_LAYOUT` 日志，同时也直接用于下一步系数标定。
-
-#### 模式 A：纯 HBM 调度
+### 1.2 设置模型和实例
 
 ```bash
-mkdir -p logs
-MODEL_PATH=/path/to/model SERVED_MODEL_NAME=qwen3.8 DP_SIZE=4 TP_SIZE=2 \
-KVCOMPASS_INPROCESS_MODE=off KVCOMPASS_ENGINE_STATE_ENABLED=1 KVCOMPASS_ENGINE_STATE_DRAM=0 \
-  setsid nohup bash scripts/serve_backend.sh > logs/layout_hbm.log 2>&1 < /dev/null &
+export MODEL_PATH=/softwarePlatform/models_directory/Qwen3.8-9B-Distill
+export MODEL_ID=qwen38-9b-distill-bf16-v1   # 按实际权重版本及精度填写
+export SERVED_MODEL_NAME=qwen3.8 VLLM_PORT=2411
+export DP_SIZE=4 TP_SIZE=2 DEVICE_IDS=0,1,2,3,4,5,6,7
+export MAX_MODEL_LEN=262144 MAX_NUM_BATCHED_TOKENS=4096 MAX_NUM_SEQS=128
+export GPU_MEMORY_UTILIZATION=0.9
+export MAMBA_CACHE_DTYPE=bfloat16 MAMBA_SSM_CACHE_DTYPE=bfloat16
+export KVCOMPASS_ENGINE_STATE_ENABLED=1 KVCOMPASS_ENGINE_STATE_BASE_PORT=7557
+export KVCOMPASS_OBSERVE_EVENTS=1 KVCOMPASS_ACTIVE_PASSTHROUGH=0
+export KVCOMPASS_HYBRID_RETENTION=observe KVCOMPASS_CACHE_REPLACEMENT=native
+export KVCOMPASS_INFLIGHT_COALESCE=1 KVCOMPASS_INFLIGHT_COALESCE_BLOCK=0
+export KVCOMPASS_INFLIGHT_COALESCE_MIN_BLOCKS=4 KVCOMPASS_INFLIGHT_COALESCE_MAX_SKEW=2
+
+# 纯 HBM 默认值。已有共享缓存的服务按第 4 节覆盖。
+export KVCOMPASS_ENGINE_STATE_DRAM=0 KVCOMPASS_ENGINE_STATE_OFFLOAD=0
+export KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS=0 KVCOMPASS_ENGINE_STATE_SSD=0
+
+# 换成 Qwen3.8-27B BF16 时，在预检前覆盖以下参数
+# export MODEL_PATH=/softwarePlatform/models_directory/Qwen3.8-27B
+# export MODEL_ID=qwen38-27b-bf16-v1 DP_SIZE=2 TP_SIZE=4
+
+mkdir -p results
+D=$(mktemp -d "$PWD/results/kvcompass.XXXXXXXX") && export D
+echo "本轮目录 $D"
+git rev-parse HEAD > "$D/commit.txt"
+python scripts/preflight.py --npu --model "$MODEL_PATH" --output "$D/preflight.json"
 ```
 
-#### 模式 B：独立 HBM + Host DRAM（`KVCompassCPUOffloadConnector`）
+检查 `preflight.json` 中的 `npu.available`、`npu.count`、安装版本和 `model_config_sha256`。`DP_SIZE × TP_SIZE` 应等于设备数。根据模型实际能力设置最大长度、MTP、RoPE 和图捕获参数。已有服务应保持原启动参数，避免改变测试条件。客户端并发 C32/C64 与引擎 `MAX_NUM_SEQS` 分开设置。
+
+| 默认端口 | 用途 |
+| --- | --- |
+| `2411` | vLLM HTTP 接口，供客户端、标定脚本及健康检查使用 |
+| `7557 + DP rank` | EngineState 本机快照和增量订阅，DP4 使用 `7557–7560` |
+| `5557 / 6557` | KV 事件发布和回放的基准端口，按 DP rank 偏移 |
+
+<a id="hbm"></a>
+## 2. 纯 HBM 部署
+
+### 2.1 启动原生 DP 服务并采集布局
+
+`off` 关闭 KVCompass 选路，保留缓存事件与引擎状态观测。先用这个服务采集布局和标定 β。每次启动使用新的日志，避免混入旧的 EngineCore 记录。
 
 ```bash
-mkdir -p logs
-MODEL_PATH=/path/to/model SERVED_MODEL_NAME=qwen3.8 DP_SIZE=4 TP_SIZE=2 \
-KVCOMPASS_INPROCESS_MODE=off \
-KVCOMPASS_ENGINE_STATE_ENABLED=1 \
-KVCOMPASS_ENGINE_STATE_DRAM=1 \
-KVCOMPASS_DRAM_CPU_BYTES=85899345920 \
-KVCOMPASS_DRAM_LAZY_OFFLOAD=0 \
-  setsid nohup bash scripts/serve_backend.sh > logs/layout_dram.log 2>&1 < /dev/null &
+export KVCOMPASS_INPROCESS_MODE=off
+nohup bash scripts/serve_backend.sh > "$D/layout.log" 2>&1 </dev/null &
+echo "$!" > "$D/layout.pid"
+
+curl -fsS --retry 120 --retry-delay 5 --retry-connrefused "http://127.0.0.1:$VLLM_PORT/health"
+curl -fsS "http://127.0.0.1:$VLLM_PORT/v1/models"
+grep 'KVCOMPASS_LAYOUT' "$D/layout.log"
 ```
 
-> 启动完成后，在 `logs/layout_dram.log` 中应能看到全部 TP worker 打印 `KVCompass DRAM: registered ...`，以及全部 DP rank 打印 `KVCOMPASS_LAYOUT ... "engine_state_dram": true`。
+核对服务别名、所有 DP rank 的布局、各组块大小、实际 KV 池、Mamba 模式与 MTP 设置。EngineCore 本地 `dp_size=1` 可以正常，`global_dp_size` 应与 `DP_SIZE` 一致。混合模型需要 `mamba_cache_mode=align` 和稀疏 checkpoint 事件适配。
 
-#### 模式 C：叠加三级卸载（`AscendStoreConnector` + MemCache DRAM + DirStore SSD）
+### 2.2 生成标定配置并测量 β
+
+[基础模板](configs/dp4_tp2.json) 里的 namespace、实例数和 β 仅供初始化。下面先设置实际模型、端口和拓扑。`workers` 等于 DP 实例数。为每种模型、权重精度、拓扑与缓存范围使用不同的 namespace。
 
 ```bash
-mkdir -p logs
-MODEL_PATH=/path/to/model SERVED_NAME=qwen3.8 VLLM_PORT=2411 DP_SIZE=4 TP_SIZE=2 \
-MEM_PER_NPU=40 KV_DIR=/home/kvcache PROTOCOL=device_rdma \
-KVCOMPASS_INPROCESS_MODE=off \
-KVCOMPASS_ENGINE_STATE_ENABLED=1 \
-KVCOMPASS_ENGINE_STATE_OFFLOAD=1 \
-KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS=1 \
-  setsid nohup bash scripts/deploy_offload_kvcompass_030.sh > logs/layout_3tier.log 2>&1 < /dev/null &
+python - "$D/base.json" <<'PY'
+import json, os, sys
+from pathlib import Path
+from kvcompass_ascend.config import Config
+
+env = os.environ
+cfg = Config.load("configs/dp4_tp2.json")
+cfg.upstream = "http://127.0.0.1:" + env["VLLM_PORT"]
+cfg.served_model = env["SERVED_MODEL_NAME"]
+cfg.workers = int(env["DP_SIZE"])
+scope = "hbm"
+if env["KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS"] == "1":
+    scope = "shared-dram-ssd" if env["KVCOMPASS_ENGINE_STATE_SSD"] == "1" else "shared-dram"
+cfg.namespace = f"{env['MODEL_ID']}:dp{cfg.workers}tp{env['TP_SIZE']}:{scope}:text"
+cfg.engine_state_base_port = int(env["KVCOMPASS_ENGINE_STATE_BASE_PORT"])
+cfg.beta_ms_per_token = [0.1] * cfg.workers
+cfg.network_ms = [0.0] * cfg.workers
+cfg.validate()
+Path(sys.argv[1]).write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
+PY
+
+python scripts/calibrate_prefill.py --config "$D/base.json" \
+  --lengths 4096,8192,16384,32768 --repeats 3 --pool-beta \
+  --measurements "$D/prefill.json" --output "$D/beta.json"
 ```
 
-> 单机如无 RoCE/RDMA 条件可将 `PROTOCOL=host_shm`。若仅需 HBM-only 对照臂，可将 `KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS=0`。
+β 表示每多计算一个未命中 token 的 prefill 时间，单位为 ms/token。标定期间保持服务空闲，长度覆盖实际业务范围。检查 `prefill.json` 的 `per_rank_fits`、正斜率和拟合质量。`--pool-beta` 将同轮实测的各 rank 斜率取均值，适合同构且速度接近的实例。若各实例速度有稳定差异，去掉该参数保留各自的 β。
 
-等待健康检查通过：
+### 2.3 绑定实际布局
 
 ```bash
-curl -sf http://127.0.0.1:2411/health
+python scripts/configure_from_log.py --config "$D/beta.json" --log "$D/layout.log" \
+  --admission off --engine-state-period-s 0.025 --output "$D/active.json"
+sha256sum "$D/active.json"
 ```
 
----
+本例沿用纯 HBM 的回归配置，使用 `exact` 索引和 `legacy` 负载模型，开启在途合流。**`--admission off` 仅关闭准入过滤，KVCompass 仍会在 Active 模式下选路。** 脚本从真实布局推导缓存组、切点和引擎契约，混合模型自动采用 `observed`。标定后不要再次传入 `--workers --served-model --namespace` 组合，该操作会把 β 重置为占位值。
 
-### 2.3 第 3 步：标定全部系数（`β` / `γ_dram` / `γ_ssd`）
+<a id="active"></a>
+### 2.4 启动 Active
 
-所有系数标定脚本均已内置在 `scripts/` 中，**clone 后可直接运行，无需自写脚本**。所有标定建议在 **服务空闲 + `KVCOMPASS_INPROCESS_MODE=off`** 状态下执行。
-
-#### 3.1 标定 Prefill 系数 `β`（全部模式必做）
-
-使用 [scripts/calibrate_prefill.py](scripts/calibrate_prefill.py)。同构单机多卡**强烈建议加 `--pool-beta`**，将各 rank `β` 池化为均值，避免测量噪声在 `(1+λ)` 放大下引起冷请求和共享层倾斜：
+先通过现场服务管理工具停止采集服务，确认旧 API、EngineCore 和 TP worker 均已退出。复用已验证的配置时，把 `CFG` 改为该 JSON 的绝对路径。先设置下面的插件环境，每次启动用新的 `RUN` 目录。
 
 ```bash
-python scripts/calibrate_prefill.py \
-  --config configs/base.local.json \
-  --lengths 2048,4096,8192,16384 \
-  --repeats 3 \
-  --pool-beta \
-  --measurements results/prefill_calibration.json \
-  --output configs/base_beta.local.json
+CFG="$D/active.json"
+RUN=$(mktemp -d "$D/active.XXXXXXXX") && export RUN
+cp -- "$CFG" "$RUN/config.json"
+export KVCOMPASS_INPROCESS_MODE=active
+export KVCOMPASS_INPROCESS_CONFIG="$RUN/config.json"
+export KVCOMPASS_INPROCESS_LOG="$RUN/kvcompass.journal.jsonl"
+export KVCOMPASS_INPROCESS_STATUS="$RUN/kvcompass.status.json"
+export KVCOMPASS_ACTIVE_DISABLE_FILE="$RUN/kvcompass.disable"
+export KVCOMPASS_RECOVERY_REQUEST_FILE="$RUN/kv.recovery"
+echo "本次服务目录 $RUN"
 ```
 
-#### 3.2 标定 DRAM 回载系数 `γ_dram`（模式 B / 模式 C 必做）
-
-使用 [scripts/calibrate_reload.py](scripts/calibrate_reload.py)（同 rank、空闲、同匹配深度下配对 HBM 中位数 vs 驱逐后 DRAM 回载中位数，自动校验 `local==0 && external>=min_hit` 与确定性输出 SHA256 一致性）：
-
-- **模式 B（独立 DRAM）**：建议在小 HBM 池（或确保 `evict_count * evict_length` 显著大于单 rank HBM 池容量且不溢出 CPU 池）下运行：
+**纯 HBM** 直接使用 [serve_active.sh](scripts/serve_active.sh)。使用已有外部缓存服务时，按[第 4 节](#shared)保留原启动命令和连接器。
 
 ```bash
-python scripts/calibrate_reload.py \
-  --tier dram \
-  --config configs/base_beta.local.json \
-  --lengths 8192,24576,40960 \
-  --hbm-repeats 5 --reload-cycles 3 \
-  --evict-count 6 --evict-length 32768 \
-  --measurements results/gamma_dram.json \
-  --output configs/base_dram.local.json
+nohup bash scripts/serve_active.sh > "$RUN/backend.log" 2>&1 </dev/null &
+echo "$!" > "$RUN/launcher.pid"
 ```
 
-- **模式 C（MemCache 共享 DRAM）**：如使用混合模型 + MTP（`block_size=384`，chunk `4096`），可用 `--require-mod 4096 --avoid-mod 384` 自动校验长度避开上游 `vllm-ascend 0.30.0` 的边界缺陷：
+<a id="verify"></a>
+## 3. 验收与回退
+
+### 3.1 确认主动路由就绪
+
+在服务所在容器内检查当前进程的状态文件。`/health` 只能确认 vLLM 可用，KVCompass 有单独的就绪检查。
 
 ```bash
-python scripts/calibrate_reload.py \
-  --tier offload_dram \
-  --config configs/base_beta.local.json \
-  --lengths 8192,20480,32768,45056 \
-  --require-mod 4096 --avoid-mod 384 \
-  --hbm-repeats 5 --reload-cycles 3 \
-  --evict-count 36 --evict-length 32768 \
-  --allow-split-hbm --quiet-seconds 2.0 \
-  --measurements results/gamma_offload_dram.json \
-  --output configs/base_dram.local.json
+curl -fsS --retry 120 --retry-delay 5 --retry-connrefused "http://127.0.0.1:$VLLM_PORT/health"
+python -m kvcompass_ascend.readiness --mode active --timeout 120 \
+  --config "$KVCOMPASS_INPROCESS_CONFIG" --status "$KVCOMPASS_INPROCESS_STATUS"
 ```
 
-#### 3.3 标定 DirStore SSD 回载系数 `γ_ssd` 与固定开销 `ssd_fixed_overhead_ms`（模式 C 必做）
+预期 `passed=true`。再核对 `$RUN/kvcompass.status.json` 的运行时字段。
 
-为避免跨长度缓存干扰和 Linux OS Page Cache 掩盖真实 NVMe 读盘延迟，**推荐逐档独立重启小 DRAM 池（如 `MEM_PER_NPU=4`）采集，再用 `--fit-from` 离线合并拟合**：
+| 字段 | 预期 |
+| --- | --- |
+| `effective_active`、`readiness.checks.engine_views_verified` | 均为 `true` |
+| `discovery.ranks[*].fresh` | 全部为 `true`，rank 数量等于 DP 数 |
+| `affinity_admission.mode` | 本文纯 HBM 配置为 `off` |
+| `active_options.inflight_coalesce.enabled` | 本文合流配置为 `true` |
+| `engine_progress[*].registry.ancestor_recovery` | 允许暂时存在 `pending`，祖先补齐后可观察到 `promoted` 增长 |
+
+### 3.2 验证实际派发与目录恢复
+
+向原有业务接口发送带共同长前缀的请求，按请求 ID 关联 journal 的 `dispatch` 和 `finish`。检查实际派发 rank、回退原因与 `actual_local_cached_tokens`。主动选中的实例可能与原生选择一致，应分别统计主动决策次数和实际改派次数。
+
+纯 HBM 可在空闲、独占的测试服务上运行[恢复探针](scripts/probe_hbm_recovery.py)。将当前 tokenizer 渲染的一维整数 token ID 数组保存为 `$D/prompt.json`。下例适用于可复用部分超过 28000 tokens 的长前缀。使用新的输出文件和事先不存在的恢复请求文件。
 
 ```bash
-# 对每个长度 L ∈ {8192, 20480, 32768, 45056, 57344}：
-# 1) 以 MEM_PER_NPU=4 KVCOMPASS_INPROCESS_MODE=off 重启 deploy_offload_kvcompass_030.sh
-# 2) 运行单档采集（开启 --drop-caches 与 --require-ssd-hits 硬门控）：
-python scripts/calibrate_reload.py \
-  --tier offload_ssd \
-  --config configs/base_dram.local.json \
-  --lengths 8192 \
-  --require-mod 4096 --avoid-mod 384 \
-  --hbm-repeats 5 --reload-cycles 3 \
-  --evict-count 10 --evict-length 32768 --evict-all-ranks \
-  --allow-split-hbm --drop-caches --quiet-seconds 2.0 \
-  --meta-metrics-url http://127.0.0.1:18000/metrics --require-ssd-hits \
-  --measurements results/ssd_8192.json
-
-# 全部档位采集完毕后，离线汇总拟合 γ_ssd 与 ssd_fixed_overhead_ms 并直接写入配置：
-python scripts/calibrate_reload.py \
-  --tier offload_ssd \
-  --config configs/base_dram.local.json \
-  --fit-from results/ssd_8192.json results/ssd_20480.json results/ssd_32768.json results/ssd_45056.json results/ssd_57344.json \
-  --measurements results/gamma_ssd_fit.json \
-  --output configs/base_3tier.local.json
+python scripts/probe_hbm_recovery.py \
+  --config "$KVCOMPASS_INPROCESS_CONFIG" --status "$KVCOMPASS_INPROCESS_STATUS" \
+  --journal "$KVCOMPASS_INPROCESS_LOG" --recovery-file "$KVCOMPASS_RECOVERY_REQUEST_FILE" \
+  --prompt-tokens "$D/prompt.json" --rank 0 --minimum-hit 28000 --output "$RUN/recovery.json"
 ```
 
-> 也可在单次服务进程中通过 `--lengths 8192,20480,32768,45056,57344 --output configs/base_3tier.local.json` 一次性完成标定。
+探针会主动使 API 目录失效，并验证同一引擎启动周期内能否在无新推理的情况下恢复。正式压测应另起干净的服务，保持原生与 Active 的后端配置、输入顺序、并发和输出长度一致。等派发与完成记录结清后，可执行 `python scripts/analyze_router_log.py --log "$KVCOMPASS_INPROCESS_LOG" --output "$RUN/profile.json"` 复核路由。
 
----
+### 3.3 临时回退原生 DP 选择
 
-### 2.4 第 4 步：绑定引擎契约与配置（含可选实时负载模型）
-
-使用 [scripts/configure_from_log.py](scripts/configure_from_log.py) 从第 2 步的原生布局日志自动提取全部 cache group、块对齐与 `engine_contract` 指纹，并将标定好的系数绑定为最终运行配置（任何几何变更如修改 `mamba-cache-dtype` / `max-model-len` / `speculative-config` 后均需重新绑定）：
+创建禁用文件后，等待状态刷新，确认 `effective_active=false` 且 `manual_enabled` 检查失败。服务仍可接收请求。
 
 ```bash
-# 模式 A（纯 HBM）
-python scripts/configure_from_log.py \
-  --config configs/base_beta.local.json \
-  --log logs/layout_hbm.log \
-  --output configs/bound_hbm.local.json \
-  --pool-beta --engine-state-period-s 0.025
-
-# 模式 B（独立 HBM + Host DRAM）
-python scripts/configure_from_log.py \
-  --config configs/base_dram.local.json \
-  --log logs/layout_dram.log \
-  --output configs/bound_dram.local.json \
-  --pool-beta --engine-state-period-s 0.025
-
-# 模式 C（叠加三级卸载：HBM + 共享 MemCache DRAM + 共享 DirStore SSD）
-python scripts/configure_from_log.py \
-  --config configs/base_3tier.local.json \
-  --log logs/layout_3tier.log \
-  --output configs/bound_3tier.local.json \
-  --pool-beta --engine-state-period-s 0.025
+touch "$KVCOMPASS_ACTIVE_DISABLE_FILE"
 ```
 
-> 也可直接用 `--gamma`、`--gamma-ssd`、`--ssd-fixed-overhead-ms` 在绑定命令中覆盖系数；模式 C 绑定时会自动写入 `engine_state_offload_tiers=true`、`cpu_enabled=true`、`cpu_scope="shared"`、`ssd_enabled=true`、`ssd_scope="shared"`。
+排障完成后执行 `rm -f -- "$KVCOMPASS_ACTIVE_DISABLE_FILE"`，再运行第 3.1 节就绪检查。热回退只影响新请求的选路，已派发请求继续执行。
 
-**（可选）生成观测 / 原生 Ludo 变体与拟合实时负载模型 (`hbm_load_mode=active`)**：
+<a id="shared"></a>
+## 4. 可选接入已有的共享 DRAM 或 SSD
+
+**纯 HBM 用户可以跳过本节。** 这里假设已有能独立读写共享缓存的 vLLM 服务。保留该服务的模型、连接器、存储配置与启动方式，只为 KVCompass 增加观测和选路。以下开关决定 KVCompass 可以使用哪些缓存证据，不负责创建、扩容或启停物理缓存。
+
+### 4.1 在原启动环境中设置作用域
+
+沿用第 1.2 节的模型和 DP 参数，按实际服务设置别名、端口与设备。当前共享层适配路径为 `AscendStoreConnector`、`backend=memcache`、`kv_role=kv_both`、`use_layerwise=false`、`load_async=true`。布尔参数使用 JSON 布尔类型。
+
+| KVCompass 环境变量 | 纯 HBM | 已有共享 DRAM | 已有共享 DRAM + SSD |
+| --- | :---: | :---: | :---: |
+| `KVCOMPASS_ENGINE_STATE_ENABLED` | 1 | 1 | 1 |
+| `KVCOMPASS_ENGINE_STATE_OFFLOAD` | 0 | 1 | 1 |
+| `KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS` | 0 | 1 | 1 |
+| `KVCOMPASS_ENGINE_STATE_DRAM` | 0 | 0 | 0 |
+| `KVCOMPASS_ENGINE_STATE_SSD` | 0 | 0 | 1 |
+
+`KVCOMPASS_ENGINE_STATE_DRAM=1` 专用于[各实例私有的 CPU 缓存](docs/35_vllm_030_offload_and_dram.md)，共享 DRAM 保持 `0`。若后端已使用外部缓存，只想让 KVCompass 按本地 HBM 选路，可保留 `KVCOMPASS_ENGINE_STATE_OFFLOAD=1` 并设置 `KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS=0`，然后按第 2.3 节重新绑定。
 
 ```bash
-# 一键生成 exact / observe / native_raw / native_filtered 四组配置
-python scripts/configure_hbm.py \
-  --config configs/bound_3tier.local.json \
-  --layout-log logs/layout_3tier.log \
-  --output-dir configs/variants_3tier
-
-# 若已收集独立 train/val 的 observe 模式 journal，可离线拟合实时负载成本模型：
-python scripts/fit_hbm_cost.py \
-  --config configs/variants_3tier/observe.json \
-  --manifest results/hbm_cost_manifest.json \
-  --output results/hbm_cost_fit.json \
-  --output-config configs/bound_3tier_hbm_load.local.json
+export KVCOMPASS_GLOBAL_DP_SIZE="$DP_SIZE"
+export KVCOMPASS_ENGINE_STATE_ENABLED=1 KVCOMPASS_ENGINE_STATE_DRAM=0
+export KVCOMPASS_ENGINE_STATE_OFFLOAD=1 KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS=1
+export KVCOMPASS_ENGINE_STATE_SSD=0    # 已有共享 DRAM + SSD 时改为 1
+export KVCOMPASS_INPROCESS_MODE=off
 ```
 
----
-
-### 2.5 第 5 步：拉起 KVCompass Active 服务
-
-停止第 2 步的原生采集进程后，按对应模式拉起正式 **Active** 服务（请确保配置路径为绝对路径，且同一时刻只运行一个占用 2411 端口的实例）：
-
-#### 模式 A：纯 HBM Active
+以下是需要合并进现有 `vllm serve` 命令的参数片段。保持单 API 进程、单机内部 DP 负载均衡和异步调度。相同参数只保留一处。若设置了插件白名单，确保其中包含 `kvcompass_inprocess`。
 
 ```bash
-MODEL_PATH=/path/to/model SERVED_MODEL_NAME=qwen3.8 DP_SIZE=4 TP_SIZE=2 \
-KVCOMPASS_ENGINE_STATE_ENABLED=1 KVCOMPASS_ENGINE_STATE_DRAM=0 \
-KVCOMPASS_INPROCESS_CONFIG="$(pwd)/configs/bound_hbm.local.json" \
-KVCOMPASS_INPROCESS_LOG="$(pwd)/logs/active_hbm.jsonl" \
-KVCOMPASS_INPROCESS_STATUS="$(pwd)/logs/active_hbm.status.json" \
-  setsid nohup bash scripts/serve_active.sh > logs/serve_active_hbm.log 2>&1 < /dev/null &
+--api-server-count 1 --distributed-executor-backend mp --async-scheduling \
+--data-parallel-size "$DP_SIZE" --data-parallel-size-local "$DP_SIZE" --tensor-parallel-size "$TP_SIZE" \
+--enable-prefix-caching --enable-prompt-tokens-details \
+--scheduler-cls kvcompass_ascend.diagnostics.InspectAsyncScheduler \
+--kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:6557","topic":"kvcompass","buffer_steps":10000}'
 ```
 
-#### 模式 B：独立 HBM + Host DRAM Active
+### 4.2 绑定共享缓存配置并启用路由
+
+1. 用上述 `off` 环境启动**原服务**，将包含所有 `KVCOMPASS_LAYOUT` 的本次日志保存为 `$D/layout.log`。按第 2.2 节在同一服务上测 β。
+2. 用 [calibrate_reload.py](scripts/calibrate_reload.py) 获取实测回载成本。共享 DRAM 使用 `--tier offload_dram`，将 `gamma_ms_per_token` 赋给 `GAMMA_DRAM`。有 SSD 时再用 `--tier offload_ssd`，将 `gamma_ssd_ms_per_token` 和 `ssd_fixed_overhead_ms` 分别赋给 `GAMMA_SSD` 和 `SSD_FIXED_MS`。斜率单位为 ms/token，固定开销单位为 ms。测量方法见[标定说明](docs/39_offload_reliability.md)。
+3. 用下面的命令替代第 2.3 节。Q0 是本分支共享缓存的回归配置，采用 `native_ttft`、全 rank 等价报价分流和在途合流。
 
 ```bash
-MODEL_PATH=/path/to/model SERVED_MODEL_NAME=qwen3.8 DP_SIZE=4 TP_SIZE=2 \
-KVCOMPASS_ENGINE_STATE_ENABLED=1 KVCOMPASS_ENGINE_STATE_DRAM=1 \
-KVCOMPASS_DRAM_CPU_BYTES=85899345920 KVCOMPASS_DRAM_LAZY_OFFLOAD=0 \
-KVCOMPASS_INPROCESS_CONFIG="$(pwd)/configs/bound_dram.local.json" \
-KVCOMPASS_INPROCESS_LOG="$(pwd)/logs/active_dram.jsonl" \
-KVCOMPASS_INPROCESS_STATUS="$(pwd)/logs/active_dram.status.json" \
-  setsid nohup bash scripts/serve_active.sh > logs/serve_active_dram.log 2>&1 < /dev/null &
+costs=(--gamma "${GAMMA_DRAM:?填写实测共享 DRAM 斜率}")
+if [[ "$KVCOMPASS_ENGINE_STATE_SSD" == 1 ]]; then
+  costs+=(--gamma-ssd "${GAMMA_SSD:?填写实测 SSD 斜率}"
+          --ssd-fixed-overhead-ms "${SSD_FIXED_MS:?填写实测 SSD 固定开销}")
+fi
+python scripts/configure_from_log.py --config "$D/beta.json" --log "$D/layout.log" \
+  "${costs[@]}" --admission native_ttft --balance-equal-cache --legacy-equal-cache \
+  --min-net-saving-ms 0 --kv-pressure-threshold 0.5 --throughput-mode off \
+  --engine-state-period-s 0.025 --output "$D/active.json"
 ```
 
-#### 模式 C：三级卸载 + KVCompass 完整三级调度 Active
+停止采集服务，执行第 2.4 节的**第一段环境设置**，保留第 4.1 节的共享缓存开关，用原服务命令重新启动。确认原启动器没有覆盖 `KVCOMPASS_INPROCESS_CONFIG`、`KVCOMPASS_INPROCESS_MODE` 和日志路径。先按第 3.1 节验收，再核对 `cpu_scope=shared`、`engine_state_offload_tiers=true`、`engine_state_ssd` 与实际介质一致。上述状态由配置派生，不要直接将 `engine_state_offload_tiers` 或 `engine_state_ssd` 添加到顶层 JSON。
+
+各 rank 有真实缓存流量后，按对应介质追加检查。开了 SSD 但还没有出现 SSD 块时，先补充能触发外层驻留的测试流量。
 
 ```bash
-MODEL_PATH=/path/to/model SERVED_NAME=qwen3.8 VLLM_PORT=2411 DP_SIZE=4 TP_SIZE=2 \
-MEM_PER_NPU=40 KV_DIR=/home/kvcache PROTOCOL=device_rdma \
-KVCOMPASS_INPROCESS_MODE=active \
-KVCOMPASS_ENGINE_STATE_ENABLED=1 \
-KVCOMPASS_ENGINE_STATE_OFFLOAD=1 \
-KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS=1 \
-KVCOMPASS_CONFIG="$(pwd)/configs/bound_3tier.local.json" \
-RUN="$(pwd)/logs/run_3tier_active" \
-  setsid nohup bash scripts/deploy_offload_kvcompass_030.sh > logs/serve_active_3tier.log 2>&1 < /dev/null &
+evidence=--require-dram-only
+if [[ "$KVCOMPASS_ENGINE_STATE_SSD" == 1 ]]; then evidence=--require-ssd-evidence; fi
+python -m kvcompass_ascend.readiness --mode active --timeout 120 \
+  --config "$KVCOMPASS_INPROCESS_CONFIG" --status "$KVCOMPASS_INPROCESS_STATUS" "$evidence"
 ```
 
----
+介质检查验证 KVCompass 已看到对应缓存块。实际回载量查看 `finish.actual_external_cached_tokens`。区分 DRAM 和 SSD 的真实读回还需结合现有缓存服务的介质计数。对比调度收益时，保持外部缓存条件相同，只切换 KVCompass 的 `off` 和 `active`。
 
-### 2.6 第 6 步：就绪门控与功能验收
+<a id="ops"></a>
+## 5. 配置变更和排障
 
-1. **无推理就绪门控（全部模式必过）**：
+| 变更或现象 | 建议操作 |
+| --- | --- |
+| 更换权重、量化方式、DP/TP 或推理版本 | 更新模型标识与实例数，重新采集布局、测 β 并绑定。启用共享层时复核对应 γ |
+| 调整缓存精度、MTP、图、最大长度、池大小或可见介质 | 用实际启动日志重绑契约，核对各 rank 容量和缓存几何。计算或回载路径改变时重新标定 |
+| 只换数据集或客户端并发 | 同一服务配置通常可复用标定。若 prompt 长度明显超出标定区间，补充测点 |
+| `/health` 正常但无插件状态文件 | 检查插件入口、白名单、`KVCOMPASS_INPROCESS_MODE`、配置绝对路径、文件写权限和 API 日志 |
+| `engine_views_verified=false` | 逐 rank 查看 `discovery.ranks[*].state_error`、`last_invalidation` 和 `engine_progress[*].received_age_s`。确认 API 与全部 EngineCore 使用相同提交、布局和端口 |
+| `snapshot lacks a resident prefix's ancestor descriptors` | 更新并重启 API 和所有 EngineCore。观察 `snapshot_missing_ancestors`、`snapshot_ancestor_backoff`、`engine_state_error` 的增量。详见[快照恢复验收](docs/40_engine_state_ancestor_recovery.md) |
+| 预期纯 HBM 关闭准入却出现大量压力回退 | 核对实际加载的 `affinity_admission.mode`、`active_options.inflight_coalesce.enabled` 和配置指纹，避免沿用 `native_pressure` 实验配置 |
 
-```bash
-python -m kvcompass_ascend.readiness \
-  --status logs/run_3tier_active/kvcompass.status.json \
-  --config configs/bound_3tier.local.json
-```
+`KVCOMPASS_HYBRID_RETENTION=observe` 和 `KVCOMPASS_CACHE_REPLACEMENT=native` 为本文的对照条件。若已有环境验证了 `semantic` 等其他策略，保持原生与 Active 两边一致并按实际布局绑定。升级时通过 `git rev-parse HEAD` 确认代码版本，避免仅凭 Python 包版本判断。
 
-预期返回 `"passed": true`，且：
-- `effective_active == true`、`readiness.ready == true`
-- 对应作用域开关为 `true`（模式 B：`dram_scope`；模式 C：`offload_scope` + `offload_tiers_scope` + `dram_scope` + `ssd_scope`）
-- `engine_progress` 各 rank `available == true`
-- `counters.observer_errors == 0`、`actual_rank_mismatch == 0`、`tracking_expired == 0`、`journal_dropped == 0`
-- 模式 C 可在 `kvcompass.status.json` 中实时观测 `shared_belief: {"dram": ..., "ssd": ...}` 与每 rank HBM `belief` 分离状态。
+<a id="architecture"></a>
+## 6. 架构与源码
 
-2. **模式 B（独立 DRAM）12 项功能探针验收**：
-
-```bash
-python scripts/probe_dram_affinity.py \
-  --config configs/bound_dram.local.json \
-  --status logs/active_dram.status.json \
-  --journal logs/active_dram.jsonl \
-  --prompt-tokens <main_tokens.json> \
-  --filler-tokens <filler_tokens.json> \
-  --rank 0 --minimum-hit 28000 \
-  --output results/dram_probe.json
-```
-
-3. **紧急热降级（不重启服务即时回退原生 DP 选路）**：
-
-```bash
-touch logs/run_3tier_active/kvcompass.disable   # 立即停用 KVCompass 改派，回退原生 LB
-rm -f logs/run_3tier_active/kvcompass.disable   # 恢复 KVCompass Active
-```
-
----
-
-## 3. 核心架构与文件组成
-
-新路径以 **vLLM 进程内插件 (`kvcompass_inprocess`)** 直接挂载在 API Server（默认 `:2411`）的 `DPLBAsyncMPClient` 上，无需额外代理跳数：KVCompass 仅计算推荐 DP rank 并经准入守卫复核，原 vLLM selector 仍唯一拥有派发登记与 `engine_inflight` 生命周期。
+`kvcompass_inprocess` 挂载到 API Server 的 `DPLBAsyncMPClient`。KVCompass 读取各 rank 的缓存目录和负载，计算推荐 rank。vLLM 负责最终派发、在途请求计数和完成登记。下图展示纯 HBM 的 DP4 部署。
 
 ```mermaid
 flowchart LR
-    U[OpenAI 客户端] --> A[vLLM API Server :2411 + kvcompass_inprocess]
-    A --> D0["DP0 (EngineCore + EngineState :7557)"]
-    A --> D1["DP1 (EngineCore + EngineState :7558)"]
-    A --> D2["DP2 (EngineCore + EngineState :7559)"]
-    A --> D3["DP3 (EngineCore + EngineState :7560)"]
-    D0 -. "HBM/DRAM/SSD 权威快照 & 实时进度" .-> A
-    D1 -. "HBM/DRAM/SSD 权威快照 & 实时进度" .-> A
-    D2 -. "HBM/DRAM/SSD 权威快照 & 实时进度" .-> A
-    D3 -. "HBM/DRAM/SSD 权威快照 & 实时进度" .-> A
-    D0 <--> M["MemCache 共享 DRAM + DirStore SSD (模式 C) / 本地 DRAM (模式 B)"]
-    D1 <--> M
-    D2 <--> M
-    D3 <--> M
+    U[OpenAI 客户端] --> A["vLLM API Server :2411 + KVCompass"]
+    A --> D0["DP0 · 本地 HBM · EngineState :7557"]
+    A --> D1["DP1 · 本地 HBM · EngineState :7558"]
+    A --> D2["DP2 · 本地 HBM · EngineState :7559"]
+    A --> D3["DP3 · 本地 HBM · EngineState :7560"]
+    D0 -. 快照与增量 .-> A
+    D1 -. 快照与增量 .-> A
+    D2 -. 快照与增量 .-> A
+    D3 -. 快照与增量 .-> A
 ```
 
 | 路径 | 职责 |
@@ -378,50 +321,20 @@ flowchart LR
 | `src/kvcompass_ascend/policy.py` | 联合评分、容量价格 `λ`、per-rank HBM `belief` 与共享层 `shared_belief` 隔离、实时进度融合 |
 | `src/kvcompass_ascend/index.py` | 2-bit 四态槽位编码 (`NONE=0, HBM=1, DRAM=2, SSD=3`)、`ExactIndex` 与可选 `NativeIndex` (Ludo + Bloom) |
 | `src/kvcompass_ascend/events.py`、`engine_state.py`、`engine_subscriber.py` | 组感知前缀链验证、共享 DRAM/SSD 传播、epoch 快照恢复与按层清空 |
-| `src/kvcompass_ascend/engine_observer.py`、`dram_connector.py`、`dram_observer.py` | 0.30.0+ `KVCompassCPUOffloadConnector` v2（#51718 非连续混合视图合并）、`AscendHybridKVCacheCoordinator` 契约补齐、实时 `WAITING_FOR_REMOTE_KVS` 进度观测 |
+| `src/kvcompass_ascend/engine_observer.py`、`dram_connector.py`、`dram_observer.py` | 0.30.0 `KVCompassCPUOffloadConnector` v2（#51718 非连续混合视图合并）、`AscendHybridKVCacheCoordinator` 契约补齐、实时 `WAITING_FOR_REMOTE_KVS` 进度观测 |
 | `src/kvcompass_ascend/offload_tier_observer.py` | 非阻塞只读 MemCache DRAM/SSD 层级观测器（兼容 0.30.0 整数块哈希，不触发 SSD→DRAM Rewarm） |
 | `src/kvcompass_ascend/diagnostics.py`、`engine_events.py` | `InspectAsyncScheduler` 布局采集与稀疏 Mamba checkpoint 区间修正 |
 | `src/kvcompass_ascend/engine_load.py`、`engine_fit.py`、`readiness.py` | 实时引擎负载特征、离线非负拟合与无推理就绪门控 |
 | `scripts/reinstall_clean.py`、`preflight.py` | 干净安装/插件审计与 NPU 环境预检 |
 | `scripts/calibrate_prefill.py`、`calibrate_reload.py`、`fit_hbm_cost.py` | 全套系数标定（`β`、`γ_dram`、`γ_ssd`、`ssd_fixed_overhead_ms` 与实时负载模型） |
 | `scripts/configure_from_log.py`、`configure_hbm.py` | 布局契约绑定（含 `--pool-beta`）与多变体配置生成 |
-| `scripts/serve_backend.sh`、`serve_active.sh`、`deploy_offload_kvcompass_030.sh` | 纯 HBM、独立 DRAM 与叠加三级卸载的一键启动脚本 |
-| `tests/` | 756 项 CPU 回归测试（涵盖协议、三层编码、观测器、准入守卫与标定流程） |
+| `scripts/serve_backend.sh`、`serve_active.sh`、`serve_shadow.sh` | 原生选路、主动选路与只观测模式的启动入口 |
+| `tests/` | CPU 回归测试（涵盖协议、三层编码、观测器、准入守卫与标定流程） |
 
----
+<a id="guides"></a>
+## 7. 专项文档
 
-## 4. 关键环境变量与运维排障
-
-### 核心环境变量速查
-
-| 变量 | 默认值 | 说明 |
-| --- | --- | --- |
-| `KVCOMPASS_INPROCESS_MODE` | `off` | `off`（原生基线/布局采集）、`shadow`（只观测不改派）、`active`（正式接管路由） |
-| `KVCOMPASS_INPROCESS_CONFIG` / `KVCOMPASS_CONFIG` | — | 绑定后的 JSON 配置文件路径（`serve_active.sh` 用前者，`deploy_offload_kvcompass_030.sh` 用后者） |
-| `KVCOMPASS_ENGINE_STATE_ENABLED` | `1` | 启用权威 `EngineState` 本地快照（推荐开启） |
-| `KVCOMPASS_ENGINE_STATE_DRAM` | `0` | 模式 B 置 `1`（启用 `KVCompassCPUOffloadConnector`）；模式 A/C 必须为 `0` |
-| `KVCOMPASS_DRAM_CPU_BYTES` / `KVCOMPASS_DRAM_LAZY_OFFLOAD` | `0` / `0` | 模式 B 每 DP rank 分配的 CPU DRAM 字节数，以及是否开启 `lazy_offload` |
-| `KVCOMPASS_ENGINE_STATE_OFFLOAD` | `0` | 模式 C 置 `1`（与 `AscendStoreConnector` 叠加时的权威本地 HBM + 延迟入池守护） |
-| `KVCOMPASS_ENGINE_STATE_OFFLOAD_TIERS` | `0` | 模式 C 置 `1` 开启 MemCache DRAM + DirStore SSD 非阻塞实时层级观测（`0` 为仅 HBM 消融） |
-| `KVCOMPASS_OFFLOAD_TIER_POLL_S` / `KVCOMPASS_OFFLOAD_TIER_BATCH` | `0.1` / `1024` | 模式 C 双队列优先级观测器轮询周期（秒）与单批上限（驱逐块优先即时对账） |
-| `KVCOMPASS_OFFLOAD_TIER_TTL_S` / `KVCOMPASS_OFFLOAD_TIER_MAX_FAILURES` | `10` / `3` | 单块外层证据有效秒数与连续失败清理阈值，保留 HBM |
-| `KVCOMPASS_INFLIGHT_COALESCE` / `KVCOMPASS_INFLIGHT_COALESCE_MAX_SKEW` | `0`（模式 C 脚本默认 `1`） / `2` | 尝试把共享前缀发往同一副本，并限制相对原生的在途请求数差。实际读取次数由后端决定 |
-| `KVCOMPASS_ACTIVE_DISABLE_FILE` | `logs/active.disable` | 创建该文件即时热降级回退原生，删除后自动恢复 |
-
-### 常见排障清单
-
-1. **模式 C `kv-transfer-config` 约束**：`load_async` 必须为 JSON 布尔值 `true`（不可写字符串 `"false"`，Python 中非空字符串会按真值解析），`use_layerwise` 必须为 `false`，`backend` 为 `"memcache"`，`kv_role` 为 `"kv_both"`。
-2. **契约指纹不匹配（`engine_state_error` / `engine_progress: not received`）**：只要修改了影响 KV 几何的启动参数（如 `mamba-cache-dtype`、`speculative-config`、`gpu-memory-utilization`、`max-model-len`），必须重新以 `MODE=off` 采集日志并执行 `scripts/configure_from_log.py` 重新绑定契约。
-3. **A/B 压测串扰**：模式 C 每次切换对照臂或数据集前必须完整重启 vLLM、重启 `MetaService` 并清空 `KV_DIR`（`deploy_offload_kvcompass_030.sh` 默认 `RESTART_META=1` 已自动执行）。
-4. **C++ `NativeIndex`（Ludo）可选加速**：默认 `index_backend="exact"` 无需编译；若需启用 `native` 索引，运行 `python scripts/build_ludo.py`（依赖系统 `openssl` 开发头文件 `openssl/evp.h`）。
-
----
-
-## 5. 进阶文档索引
-
-- [EngineState 祖先缺失与快照恢复验收](docs/40_engine_state_ancestor_recovery.md) 说明迟到的驻留事件如何处理，以及如何复查各 rank 的订阅健康状态。
-- **[docs/35_vllm_030_offload_and_dram.md](docs/35_vllm_030_offload_and_dram.md)**：vLLM Ascend 0.30.0 外部三级卸载、非连续混合页 DRAM 连接器与完整三级调度技术细节（**推荐首先阅读**）。
-- **[docs/33_single_host_hbm_fix_main.md](docs/33_single_host_hbm_fix_main.md)**：单机 HBM 架构、epoch 恢复、实时进度成本模型与 readiness 验收规范。
-- **[docs/34_dp_topology_and_clean_install.md](docs/34_dp_topology_and_clean_install.md)**：DP2/DP4 拓扑契约核验与干净安装迁移说明。
-- **[docs/01_paper_and_source.md](docs/01_paper_and_source.md)** / **[docs/02_design_and_plan.md](docs/02_design_and_plan.md)**：原论文算法公式、系统设计与适配差异。
-- **[docs/03_runbook.md](docs/03_runbook.md)** / **[docs/22_shared_beta_ablation.md](docs/22_shared_beta_ablation.md)**：基础运维手册与同构 `β` 池化分析。
+- [安装迁移与 DP 拓扑](docs/34_dp_topology_and_clean_install.md) · [单机 HBM、索引与负载模型](docs/33_single_host_hbm_fix_main.md)
+- [同构副本 β 标定](docs/22_shared_beta_ablation.md) · [EngineState 祖先缺失与恢复验收](docs/40_engine_state_ancestor_recovery.md)
+- [可选缓存层与连接器](docs/35_vllm_030_offload_and_dram.md) · [分段计价验证](docs/36_tier_routing_validation.md) · [可靠性验收与配对压测](docs/39_offload_reliability.md)
+- [原论文和作者实现](docs/01_paper_and_source.md) · [设计与适配差异](docs/02_design_and_plan.md)
