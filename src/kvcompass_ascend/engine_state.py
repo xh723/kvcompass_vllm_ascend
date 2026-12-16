@@ -11,7 +11,7 @@ from collections import OrderedDict, deque
 import msgpack
 import zmq
 
-from .events import hash_id
+from .events import hash_id, plain_text_store
 from .index import token_bytes
 
 SCHEMA = "kvcompass-engine-state-v1"
@@ -231,6 +231,14 @@ class EngineRegistry:
         self.rank = layout["rank"]
         self.max_nodes, self.log_bytes, self.log_entries = max_nodes, log_bytes, log_entries
         self.nodes, self.log, self.leases = {}, deque(), OrderedDict()
+        # A digest identifies an endpoint across groups. Only rooted descriptors
+        # belong in nodes, and therefore in the snapshot and the revision log.
+        self._groups = tuple(g["group_idx"] for g in self.contract["groups"])
+        self._rooted = set()
+        self._pending = OrderedDict()
+        self._waiting = {}
+        self._pending_tokens = 0
+        self._deferred = self._promoted = self._discarded = 0
         self.revision, self.log_size = 0, 0
         self.error = None
         self.removals_since_compact = 0
@@ -254,6 +262,7 @@ class EngineRegistry:
         """
         if self.error:
             raise ValueError("cannot recover a failed registry")
+        self._clear_pending()
         for key, node in self.nodes.items():
             media = ["GPU"] if key in resident and "GPU" in node["media"] else []
             self.nodes[key] = {**node, "media": media}
@@ -268,24 +277,94 @@ class EngineRegistry:
         # also invalidate on this unspecific clear instead of bridging the gap.
         self.append_log([dict(type="AllBlocksCleared")])
 
-    def _apply(self, event):
+    def _clear_pending(self):
+        self._pending.clear()
+        self._waiting.clear()
+        self._pending_tokens = 0
+
+    def awaits_descriptor(self, name):
+        """Called under the shared registry lock by the offload observer."""
+        return name in self._waiting
+
+    def _pop_pending(self, key):
+        node = self._pending.pop(key)
+        self._pending_tokens -= len(node["tokens"])
+        for name in (hash_id(node["parent"]), key[1]):
+            del self._waiting[name][key]
+            if not self._waiting[name]:
+                del self._waiting[name]
+        return node
+
+    def _limit_pending(self, discarded):
+        # Share both existing budgets. Missing links must never push a good
+        # HBM view over capacity or force a reset of unrelated external tiers.
+        while self._pending and (
+            len(self.nodes) + len(self._pending) > self.max_nodes
+            or self.token_ids + self._pending_tokens > self.max_token_ids
+        ):
+            key = next(iter(self._pending))
+            self._pop_pending(key)
+            self._discarded += 1
+            discarded.add(key)
+
+    def _release_children(self, name, updates):
+        """Promote only still-live evidence, in dependency order and without recursion."""
+        ready = deque([name])
+        while ready:
+            endpoint = ready.popleft()
+            for key in list(self._waiting.get(endpoint, ())):
+                node = self._pop_pending(key)
+                self.nodes[key] = node
+                self.token_ids += len(node["tokens"])
+                self._promoted += 1
+                for medium in node["media"]:
+                    updates.append(
+                        dict(
+                            type="BlockStored",
+                            group_idx=key[0],
+                            medium=medium,
+                            parent_block_hash=node["parent"],
+                            block_hashes=[node["hash"]],
+                            block_size=len(node["tokens"]),
+                            token_ids=node["tokens"],
+                        )
+                    )
+                if key[1] not in self._rooted:
+                    self._rooted.add(key[1])
+                    ready.append(key[1])
+
+    def _revoke_pending(self, key, medium):
+        node = self._pending.get(key)
+        if node and medium in node["media"]:
+            node["media"].remove(medium)
+            if not node["media"]:
+                # This descriptor was never published. Its children still have
+                # to wait for a fresh description; never replay a withdrawn tier.
+                self._pop_pending(key)
+
+    def _apply(self, event, updates, discarded):
         kind = event.get("type")
         if kind == "AllBlocksCleared":
             medium = event.get("medium")
             if medium is None:
                 self.nodes.clear()
+                self._rooted.clear()
+                self._clear_pending()
                 self.token_ids = 0
             else:
                 if medium not in self.media:
                     raise ValueError("cache reset names a tier outside the engine contract")
+                for key in list(self._pending):
+                    self._revoke_pending(key, medium)
                 for key, node in self.nodes.items():
                     if medium in node["media"]:
                         remaining = [tier for tier in node["media"] if tier != medium]
                         self.nodes[key] = {**node, "media": remaining}
                 self.compact()
+            updates.append(event)
             return
         group, medium = event.get("group_idx"), event.get("medium")
-        if group not in {g["group_idx"] for g in self.contract["groups"]}:
+        if group not in self._groups:
             raise ValueError("event cache group outside actual layout")
         if medium not in self.media or event.get("locality") == "REMOTE" or event.get("ownership"):
             return
@@ -295,41 +374,57 @@ class EngineRegistry:
                 node = self.nodes.get(key)
                 if node is not None and medium in node["media"]:
                     self.nodes[key] = {**node, "media": [tier for tier in node["media"] if tier != medium]}
+                elif self._pending:
+                    self._revoke_pending(key, medium)
+            updates.append(event)
             return
         if kind != "BlockStored":
             raise ValueError("unsupported engine cache event")
-        if (
-            event.get("lora_id") not in (None, 0)
-            or event.get("lora_name")
-            or any(event.get("extra_keys") or [])
-        ):
+        if not plain_text_store(event):
             return
         hashes, tokens, block = event["block_hashes"], event["token_ids"], event["block_size"]
         if type(block) is not int or block <= 0 or len(tokens) != block * len(hashes):
             raise ValueError("invalid normalized cache range")
         token_bytes(tokens)
-        parent = event.get("parent_block_hash")
-        for index, raw in enumerate(hashes):
+        for fragment in self._split_store(event):
+            raw = fragment["block_hashes"][0]
+            parent = fragment["parent_block_hash"]
             key = (group, hash_id(raw))
-            if key[1] is None or key[1] == hash_id(parent):
+            parent_id = hash_id(parent)
+            if key[1] is None or key[1] == parent_id:
                 raise ValueError("invalid engine hash chain")
             node = dict(
                 group=group,
                 hash=raw,
                 parent=parent,
-                tokens=tuple(tokens[index * block : (index + 1) * block]),
+                tokens=tuple(fragment["token_ids"]),
                 media=[medium],
             )
-            old = self.nodes.get(key)
+            old = self.nodes.get(key) or self._pending.get(key)
             if old and any(old[k] != node[k] for k in ("parent", "tokens")):
                 raise ValueError("ambiguous engine descriptor")
             if old:
                 node["tokens"] = old["tokens"]
                 node["media"] = sorted({*old["media"], medium})
-            else:
+            if parent_id is not None and parent_id not in self._rooted and key[1] not in self._rooted:
+                if not old:
+                    self._pending_tokens += block
+                    # Either the parent or the same endpoint described by a
+                    # different group interval can complete the digest chain.
+                    for name in (parent_id, key[1]):
+                        self._waiting.setdefault(name, {})[key] = None
+                    self._deferred += 1
+                self._pending[key] = node
+                continue
+            if not old:
                 self.token_ids += len(node["tokens"])
             self.nodes[key] = node
-            parent = raw
+            updates.append(fragment)
+            if key[1] not in self._rooted:
+                self._rooted.add(key[1])
+                if key[1] in self._waiting:
+                    self._limit_pending(discarded)
+                    self._release_children(key[1], updates)
 
     def compact(self):
         """Keep nonresident ancestors; never reconstruct a token sequence from a hash."""
@@ -347,6 +442,7 @@ class EngineRegistry:
                     needed.add(parent)
                     pending.append(parent)
         self.nodes = {key: node for key, node in self.nodes.items() if key[1] in needed}
+        self._rooted = {key[1] for key in self.nodes}
         self.token_ids = sum(len(node["tokens"]) for node in self.nodes.values())
 
     def ingest(self, events):
@@ -360,8 +456,9 @@ class EngineRegistry:
                 # leak disabled SSD hints or clears through the replay log.
                 if self._dram_only_offload:
                     events = [event for event in events if event.get("medium") != "SSD"]
+                updates, discarded = [], set()
                 for event in events:
-                    self._apply(event)
+                    self._apply(event, updates, discarded)
                 self.removals_since_compact += sum(
                     len(e["block_hashes"]) for e in events if e["type"] == "BlockRemoved"
                 )
@@ -381,14 +478,21 @@ class EngineRegistry:
                     self.offload_tier_observer.reset_for_capacity()
                     clears = [dict(type="AllBlocksCleared", medium=m) for m in sorted(self.media - {"GPU"})]
                     for event in clears:
-                        self._apply(event)
-                    events = [*events, *clears]
+                        self._apply(event, updates, discarded)
+                self._limit_pending(discarded)
+                # The observer already applied the *whole* poll to its TTL
+                # queue. A later event may have re-confirmed a dropped key on
+                # a different tier. Never detach that new claim from expiry.
+                if self.offload_tier_observer is not None:
+                    for key in discarded:
+                        node = self.nodes.get(key) or self._pending.get(key)
+                        self.offload_tier_observer.discard_unpublished(key, node["media"] if node else ())
                 if len(self.nodes) > self.max_nodes:
                     raise ValueError("resident descriptor capacity exceeded")
                 if self.token_ids > self.max_token_ids:
                     raise ValueError("resident descriptor token budget exceeded")
                 batch, size = [], 0
-                for event in self.fragments(events):
+                for event in updates:
                     event_size = len(msgpack.packb(event, use_bin_type=True))
                     if batch and size + event_size > 1024 * 1024:
                         self.append_log(batch)
@@ -414,17 +518,23 @@ class EngineRegistry:
             if event["type"] != "BlockStored":
                 yield event
                 continue
-            parent, size = event.get("parent_block_hash"), event["block_size"]
-            for index, raw in enumerate(event["block_hashes"]):
-                extra = event.get("extra_keys")
-                yield {
-                    **event,
-                    "block_hashes": [raw],
-                    "parent_block_hash": parent,
-                    "token_ids": event["token_ids"][index * size : (index + 1) * size],
-                    "extra_keys": extra[index : index + 1] if extra else None,
-                }
-                parent = raw
+            # Receive recovery can also call fragments before ingest.
+            if plain_text_store(event):
+                yield from EngineRegistry._split_store(event)
+
+    @staticmethod
+    def _split_store(event):
+        parent, size = event.get("parent_block_hash"), event["block_size"]
+        for index, raw in enumerate(event["block_hashes"]):
+            extra = event.get("extra_keys")
+            yield {
+                **event,
+                "block_hashes": [raw],
+                "parent_block_hash": parent,
+                "token_ids": event["token_ids"][index * size : (index + 1) * size],
+                "extra_keys": extra[index : index + 1] if extra else None,
+            }
+            parent = raw
 
     def request(self, body):
         with self.lock:
@@ -448,6 +558,13 @@ class EngineRegistry:
                     revision_log_bytes=self.log_size,
                     revision_log_entries=len(self.log),
                     snapshot_leases=len(self.leases),
+                    ancestor_recovery=dict(
+                        pending=len(self._pending),
+                        pending_token_ids=self._pending_tokens,
+                        deferred=self._deferred,
+                        promoted=self._promoted,
+                        capacity_drops=self._discarded,
+                    ),
                 ),
             )
             if self.offload_tier_observer is not None:

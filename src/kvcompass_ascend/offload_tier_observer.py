@@ -9,7 +9,7 @@ import time
 from collections import Counter, OrderedDict, defaultdict
 from functools import wraps
 
-from .events import hash_id
+from .events import hash_id, plain_text_store
 from .offload_keys import OffloadKeys
 
 logger = logging.getLogger("vllm.kvcompass_ascend.offload_tier_observer")
@@ -261,6 +261,12 @@ class OffloadTierObserver:
         self.priority_queue.pop(key, None)
         self._non_gpu.pop(key, None)
 
+    def discard_unpublished(self, key, retained_media):
+        """Registry pressure dropped a deferred claim. Require a fresh poll before reusing it."""
+        # The registry lock is shared. Nothing was published, so no removal is due on the wire.
+        if key in self._confirmed and self.tracked[key]["external_medium"] not in retained_media:
+            self._removed(key, [])
+
     def _invalidate_external(self):
         """Fence replies in flight. Caller owns registry.lock and clears tier claims."""
         self._generation += 1
@@ -397,11 +403,7 @@ class OffloadTierObserver:
                     continue
                 if kind != "BlockStored":
                     continue
-                if (
-                    event.get("lora_id") not in (None, 0)
-                    or event.get("lora_name")
-                    or any(event.get("extra_keys") or [])
-                ):
+                if not plain_text_store(event) or event.get("locality") == "REMOTE" or event.get("ownership"):
                     continue
                 hashes = event.get("block_hashes") or ()
                 tokens = event.get("token_ids") or ()
@@ -634,7 +636,11 @@ class OffloadTierObserver:
                 self._removed(key, events)
                 if not live["in_gpu"]:
                     live["miss_polls"] += 1
-                    if previous is not None or live["miss_polls"] >= self.max_miss_polls:
+                    # A later parent confirmation can unlock an already confirmed
+                    # child. Keep probing it within the normal rotation and cap.
+                    if (previous is not None or live["miss_polls"] >= self.max_miss_polls) and (
+                        not self.registry.awaits_descriptor(key[1])
+                    ):
                         self._forget(key, events)
                 continue
             live["miss_polls"] = 0

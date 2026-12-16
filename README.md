@@ -419,6 +419,7 @@ flowchart LR
 
 ## 5. 进阶文档索引
 
+- [EngineState 祖先缺失与快照恢复验收](docs/40_engine_state_ancestor_recovery.md) 说明迟到的驻留事件如何处理，以及如何复查各 rank 的订阅健康状态。
 - **[docs/35_vllm_030_offload_and_dram.md](docs/35_vllm_030_offload_and_dram.md)**：vLLM Ascend 0.30.0 外部三级卸载、非连续混合页 DRAM 连接器与完整三级调度技术细节（**推荐首先阅读**）。
 - **[docs/33_single_host_hbm_fix_main.md](docs/33_single_host_hbm_fix_main.md)**：单机 HBM 架构、epoch 恢复、实时进度成本模型与 readiness 验收规范。
 - **[docs/34_dp_topology_and_clean_install.md](docs/34_dp_topology_and_clean_install.md)**：DP2/DP4 拓扑契约核验与干净安装迁移说明。

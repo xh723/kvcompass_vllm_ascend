@@ -53,6 +53,15 @@ def hash_id(value) -> str | None:
     raise ValueError("unsupported external block hash")
 
 
+def plain_text_store(event):
+    """Decide on the original range, before any per-block fragmentation."""
+    return (
+        event.get("lora_id") in (None, 0)
+        and not event.get("lora_name")
+        and not any(event.get("extra_keys") or ())
+    )
+
+
 @dataclass
 class Node:
     parent: str | None
@@ -412,11 +421,7 @@ class Discovery:
                 self._compact(rank)
             return
         # This implementation intentionally indexes only unsalted, plain text base-model KV.
-        if (
-            event.get("lora_id") not in (None, 0)
-            or event.get("lora_name")
-            or any(event.get("extra_keys") or [])
-        ):
+        if not plain_text_store(event):
             self.counters["non_text_namespace"] += 1
             return
         hashes = event["block_hashes"]
@@ -486,12 +491,12 @@ class Discovery:
     def _propagate(self, rank: int, initial) -> None:
         state = self.ranks[rank]
         pending = deque(initial)
-        visited = set()
+        # A tier clear can reach a descendant via a shorter path first.
+        # Deduplicate queued work, but allow a later parent change to revisit it.
+        queued = set(pending)
         while pending:
             ident = pending.popleft()
-            if ident in visited:
-                continue
-            visited.add(ident)
+            queued.discard(ident)
             group, name = ident
             node = state.nodes[ident]
             content_added = False
@@ -582,11 +587,17 @@ class Discovery:
                                 del state.ssd_evidence[(group, key)]
                     self._publish(rank, key)
             if changed or content_added:
-                pending.extend(state.children.get(name, ()))
-                # Another cache group can already hold the same endpoint.
-                pending.extend(
-                    (g, name) for g in self.cfg.group_modes if (g, name) in state.nodes and (g, name) != ident
-                )
+                # Digest reachability is shared. A residency chain belongs to one group.
+                for child in state.children.get(name, ()):
+                    if (content_added or child[0] == group) and child not in queued:
+                        queued.add(child)
+                        pending.append(child)
+            if content_added:
+                for g in self.cfg.group_modes:
+                    peer = (g, name)
+                    if g != group and peer in state.nodes and peer not in queued:
+                        queued.add(peer)
+                        pending.append(peer)
 
     def _publish(self, rank: int, key: int) -> None:
         state = self.ranks[rank]
