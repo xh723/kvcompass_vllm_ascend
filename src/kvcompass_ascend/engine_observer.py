@@ -30,6 +30,21 @@ def _is_vllm_030_plus(layout):
 def validate_offload_connector(scheduler, layout):
     config = scheduler.vllm_config.kv_transfer_config
     connector = getattr(scheduler, "connector", None)
+    if getattr(connector, "_oscar_offload", False) is True:
+        if (
+            os.environ.get("KVCOMPASS_ALLOW_EXTERNAL_CONNECTOR") != "1"
+            or not _is_vllm_030_plus(layout)
+            or getattr(config, "kv_connector", None) != "OscarAscendStoreConnector"
+            or getattr(config, "kv_role", None) != "kv_both"
+            or getattr(connector, "load_async", None) is not True
+        ):
+            raise ValueError(
+                "OSCAR requires KVCOMPASS_ALLOW_EXTERNAL_CONNECTOR=1, "
+                "vLLM 0.30+, OscarAscendStoreConnector kv_both and load_async=true"
+            )
+        if layout.get("engine_state_offload_tiers"):
+            layout["oscar_checkpoint_protocol"] = 1
+        return
     pool_scheduler = getattr(connector, "connector_scheduler", None)
     if (
         not _is_vllm_030_plus(layout)
@@ -279,7 +294,11 @@ def install_engine_state(
 
         recovery = registry.receive_recovery = ReceiveRecovery(registry, pools)
         observe_offload_admission(scheduler, registry)
-        if offload_tiers:
+        if layout.get("oscar_checkpoint_protocol"):
+            from .oscar_observer import install_oscar_observer
+
+            install_oscar_observer(scheduler, registry, start_thread=start_server)
+        elif offload_tiers:
             from .offload_tier_observer import install_offload_tier_observer
 
             offload_tier_observer = install_offload_tier_observer(
@@ -422,6 +441,8 @@ def install_engine_state(
         @wraps(shutdown)
         def closed(*args, **kwargs):
             try:
+                if layout.get("oscar_checkpoint_protocol"):
+                    registry.offload_tier_observer.close()
                 return shutdown(*args, **kwargs)
             finally:
                 if offload_tier_observer is not None:

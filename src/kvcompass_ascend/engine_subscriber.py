@@ -177,6 +177,18 @@ class EngineStateSubscriber:
             self.revision = sequence
         if response["caught_up"] and self.revision != response["revision"]:
             raise ValueError("engine watermark not reached")
+        if response["caught_up"] and (self.contract or {}).get("oscar_checkpoint_protocol"):
+            payload = response.get("oscar")
+            if not isinstance(payload, dict):
+                raise ValueError("missing OSCAR checkpoint snapshot")
+            if "rows" in payload:
+                discovery.set_oscar_snapshot(self.rank, payload)
+            elif (
+                type(payload.get("revision")) is not int
+                or payload["revision"] < 0
+                or payload["revision"] != discovery.ranks[self.rank].oscar_revision
+            ):
+                raise ValueError("OSCAR checkpoint revision gap")
 
     async def restore(self):
         self.discovery.clear_rank(self.rank, "engine_state_bootstrap")
@@ -241,7 +253,10 @@ class EngineStateSubscriber:
         )
 
     async def poll(self):
-        response = await self.client.call(dict(op="poll", epoch=self.epoch, after=self.revision))
+        query = dict(op="poll", epoch=self.epoch, after=self.revision)
+        if (self.contract or {}).get("oscar_checkpoint_protocol"):
+            query["oscar_revision"] = self.discovery.ranks[self.rank].oscar_revision
+        response = await self.client.call(query)
         recovery = (response.get("registry") or {}).get("receive_recovery")
         if recovery and recovery["revision"] > self.revision:
             # Do not apply pre-failure leases or deltas to the rebuilt view.

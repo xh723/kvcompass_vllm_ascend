@@ -59,6 +59,15 @@ def _validate_verifier(geometry, groups):
         raise ValueError("invalid EAGLE full-attention group list")
 
 
+def _oscar_protocol(layout):
+    if "oscar_checkpoint_protocol" not in layout:
+        return {}
+    version = layout["oscar_checkpoint_protocol"]
+    if type(version) is not int or version != 1 or layout.get("engine_state_offload_tiers") is not True:
+        raise ValueError("invalid OSCAR checkpoint protocol or tier scope")
+    return {"oscar_checkpoint_protocol": version}
+
+
 def layout_contract(layout):
     offload = layout.get("engine_state_offload", False)
     if type(offload) is not bool:
@@ -150,6 +159,7 @@ def layout_contract(layout):
         # mp can rewrite EngineCore's data_parallel_size to one. It is not a global count.
         workers=layout.get("global_dp_size"),
         tensor_parallel_size=layout.get("tp_size"),
+        **_oscar_protocol(layout),
         **({"engine_state_offload": True} if offload else {}),
         **({"engine_state_offload_tiers": True} if offload_tiers else {}),
         **({"engine_state_dram": True, "dram_connector": dict(dram_connector)} if dram else {}),
@@ -174,6 +184,7 @@ def validate_contract(contract, cfg):
         raise ValueError("engine_state_dram contract differs from configuration")
     if contract.get("engine_state_ssd", False) is not cfg.engine_state_ssd:
         raise ValueError("engine_state_ssd contract differs from configuration")
+    _oscar_protocol(contract)
     validate_dram_scope(cfg.engine_state_dram, contract.get("dram_connector"))
     validate_replacement(contract.get("replacement"))
     modes = {}
@@ -633,10 +644,15 @@ class EngineRegistry:
                         size += len(packed)
                         if len(rows) == 128:
                             break
+                caught_up = not rows or rows[-1][0] == self.revision
+                if caught_up and self.contract.get("oscar_checkpoint_protocol"):
+                    # Whole manifests are independent of BlockPool descriptor revisions.
+                    # A reconnect always obtains an atomic current set, even when HBM is idle.
+                    result["oscar"] = self.offload_tier_observer.snapshot(body.get("oscar_revision"))
                 return {
                     **result,
                     "updates": rows,
-                    "caught_up": not rows or rows[-1][0] == self.revision,
+                    "caught_up": caught_up,
                     "progress": copy.deepcopy(self.progress),
                 }
             return {**result, "error": "unsupported_operation"}

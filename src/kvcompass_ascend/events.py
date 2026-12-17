@@ -18,6 +18,7 @@ import zmq.asyncio
 from zmq.utils.monitor import recv_monitor_message
 
 from .index import DRAM, HBM, NONE, SSD, digest_key, new_digest, token_bytes
+from .oscar_evidence import OscarSnapshot, visible_checkpoints
 
 LOG = logging.getLogger(__name__)
 END_SEQ = b"\xff" * 8
@@ -129,6 +130,7 @@ class RankEvidence:
         # Keep these with the rank so replacing a snapshot drops all old edges.
         self.external_blocks: dict[int, dict[tuple[int, str], tuple[int, int, int]]] = {}
         self.external_depths: Counter[int] = Counter()
+        self.oscar: OscarSnapshot | None = None
         self.key_depths: dict[int, int] = {}
         self.last_sync = 0.0
         self.reset_at = time.monotonic()
@@ -142,6 +144,10 @@ class RankEvidence:
         self.removals_since_compaction = 0
         self.compacted = False
         self.unresolved_after_compaction: set[str] = set()
+
+    @property
+    def oscar_revision(self) -> int:
+        return -1 if self.oscar is None else self.oscar.revision
 
 
 class Discovery:
@@ -199,6 +205,18 @@ class Discovery:
         self.ranks[rank].last_sync = time.monotonic()
         self.ranks[rank].recovering = False
 
+    def set_oscar_snapshot(self, rank: int, payload: dict) -> None:
+        """Replace one endpoint directory atomically, independently of HBM descriptors."""
+        if type(rank) is not int or not 0 <= rank < self.cfg.workers:
+            raise ValueError("OSCAR rank outside configured pool")
+        state = self.ranks[rank]
+        contract = getattr(state, "contract", None) or self.cfg.engine_contract or {}
+        alignment = contract.get("geometry", {}).get("hit_alignment_tokens", 1)
+        snapshot = OscarSnapshot.parse(payload, self.cfg, alignment)
+        if snapshot.revision <= state.oscar_revision and snapshot != state.oscar:
+            raise ValueError("stale or conflicting OSCAR snapshot")
+        state.oscar = snapshot
+
     def _remove_depth(self, depth: int) -> None:
         self.depth_holders[depth] -= 1
         if self.depth_holders[depth] <= 0:
@@ -224,8 +242,11 @@ class Discovery:
                     return []
                 limit = last + 1
             depths = set(self.depth_holders)
-            for state in self.ranks:
+            for r, state in enumerate(self.ranks):
                 depths.update(state.external_depths)
+                if state.oscar is not None and self.fresh(r):
+                    now = time.monotonic()
+                    depths.update(d for d, deadline in state.oscar.deadlines.items() if deadline > now)
             candidates = {c for c in depths if c < limit}
             # The verifier needs the next full-attention hash, even when the
             # successor itself has no matching sparse checkpoint.
@@ -274,6 +295,18 @@ class Discovery:
         paths = [_TierPath() for _ in self.ranks]
         external = _TierPath() if shared_cuts is not None else None
         verifier = self._verifier()
+        snapshots = {r: self.ranks[r].oscar for r in fresh if self.ranks[r].oscar is not None}
+        # The conditional-reload fallback has no rank dimension. A private or
+        # mismatched view must never contribute a shared floor to a local hit.
+        common_view = (
+            snapshots
+            and shared_cuts is not None
+            and self.cfg.shared_offload
+            and len(snapshots) == len(fresh)
+            and all(s.shared for s in snapshots.values())
+            and len({s.scope for s in snapshots.values()}) == 1
+        )
+        now = time.monotonic() if snapshots else None
         result = {}
         for cut, key in keys.items():
             packed = self.index.lookup(key)
@@ -295,6 +328,13 @@ class Discovery:
                 whole = external.extend(cut, shared, full, len(groups))
                 if (whole[1] or whole[2]) and (fixed is None or cut in fixed):
                     shared_cuts[cut] = whole
+            checkpoints = None
+            # OSCAR terminal_position also subtracts the EAGLE lookahead from
+            # the external search limit. No resident successor page is needed.
+            if snapshots and (fixed is None or cut in fixed) and all(cut + m in keys for _, m in verifier):
+                checkpoints = visible_checkpoints(snapshots, key, cut, now, self.cfg.shared_offload)
+                if checkpoints and common_view:
+                    shared_cuts[cut] = next(iter(checkpoints.values())).segments(cut)
             row = [(0, 0, 0)] * self.cfg.workers
             for r in fresh:
                 # Never start a shared suffix on a native-index false hit.
@@ -312,6 +352,8 @@ class Discovery:
                 ):
                     paths[r] = _TierPath(local=cut)
                     row[r] = (cut, 0, 0)
+                elif checkpoints and r in checkpoints:
+                    row[r] = checkpoints[r].segments(cut, paths[r].local)
                 # A rejected local hit can still have a valid independent external copy.
                 elif shared or r in private:
                     blocks = shared
@@ -727,6 +769,15 @@ class Discovery:
                     "fresh": self.fresh(r),
                     "nodes": len(s.nodes),
                     "prefixes": len(s.published),
+                    **(
+                        {
+                            "oscar_revision": s.oscar_revision,
+                            "oscar_shared": s.oscar.shared,
+                            "oscar_live_checkpoints": sum(e.expires > now for e in s.oscar.entries.values()),
+                        }
+                        if s.oscar is not None
+                        else {}
+                    ),
                     "unknown_groups": sorted(s.unknown_groups),
                     "last_sync_age_s": max(0, now - s.last_sync) if s.last_sync else None,
                     "metadata_lease_age_s": max(0, now - max(s.reset_at, s.last_sync)),

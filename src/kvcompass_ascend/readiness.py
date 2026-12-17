@@ -39,6 +39,15 @@ def _external_evidence(status, cfg, now):
                 last_success_age_s=age,
                 oldest_evidence_age_s=observer.get("oldest_evidence_age_s"),
                 per_group=observer.get("per_group"),
+                **(
+                    dict(
+                        checkpoint_results=observer.get("checkpoint_results"),
+                        shared_view=observer.get("shared_view"),
+                        scope=observer.get("scope"),
+                    )
+                    if observer.get("backend") == "oscar_checkpoint_v1"
+                    else {}
+                ),
             )
         )
     return dict(
@@ -59,6 +68,7 @@ def assess(
     require_dram_only=False,
     require_guarded_load=False,
     require_receive_recovery=False,
+    require_oscar_checkpoints=False,
 ):
     now = time.time() if now is None else now
     checks = dict(
@@ -111,8 +121,23 @@ def assess(
     external = None
     if status.get("engine_state_offload_tiers") is True:
         external = _external_evidence(status, expected_config, now)
-    if require_offload_tiers or require_ssd_evidence or require_dram_only:
+    if require_offload_tiers or require_ssd_evidence or require_dram_only or require_oscar_checkpoints:
         checks["offload_observers_fresh"] = bool(external and external["ready"])
+    if require_oscar_checkpoints:
+        ranks = external["ranks"] if external else []
+        checks["oscar_verified_checkpoints"] = bool(ranks) and all(
+            isinstance(row.get("checkpoint_results"), dict)
+            and type(row.get("confirmed")) is int
+            and row["confirmed"] > 0
+            and row.get("key_info_flag") == 0
+            for row in ranks
+        )
+        if status.get("cpu_scope") == "shared" or status.get("ssd_scope") == "shared":
+            checks["oscar_shared_view"] = (
+                bool(ranks)
+                and all(row.get("shared_view") is True and row.get("scope") for row in ranks)
+                and len({row["scope"] for row in ranks}) == 1
+            )
     if require_ssd_evidence or require_dram_only:
         # A shared pool need not expose a complete block to every DP rank.
         # Observations are cumulative metadata, not physical read counts.
@@ -121,6 +146,13 @@ def assess(
             type(row["key_info_flag"]) is int and row["key_info_flag"] == 0 for row in ranks
         )
         groups = [group for row in ranks for group in (row["per_group"] or {}).values()]
+        # One OSCAR observation proves an entire TP-complete checkpoint. Never
+        # multiply it into synthetic per-group hits.
+        groups.extend(
+            {"query_results": row["checkpoint_results"]}
+            for row in ranks
+            if isinstance(row.get("checkpoint_results"), dict)
+        )
     if require_ssd_evidence:
         ssd_counts = (g.get("query_results", {}).get("SSD") for g in groups)
         checks["ssd_block_observed"] = status.get("engine_state_ssd") is True and any(
@@ -133,6 +165,8 @@ def assess(
             and status.get("cpu_scope") == "shared"
             and bool(ranks)
             and all(row["ssd_enabled"] is False for row in ranks)
+            and all(row.get("shared_view", True) is True for row in ranks)
+            and len({row.get("scope") for row in ranks}) <= 1
         )
         checks["no_ssd_observed"] = all(row["ssd_filtered_blocks"] == 0 for row in ranks) and all(
             g.get("ssd_only_shards") == 0
@@ -195,6 +229,11 @@ def main():
     )
     medium = parser.add_mutually_exclusive_group()
     parser.add_argument(
+        "--require-oscar-checkpoints",
+        action="store_true",
+        help="after probing each rank, require live complete OSCAR checkpoints and compatible views",
+    )
+    parser.add_argument(
         "--require-guarded-load",
         action="store_true",
         help="after an aligned MTP probe, require guards on all ranks and a positive capped load plan",
@@ -231,6 +270,7 @@ def main():
                 require_dram_only=args.require_dram_only,
                 require_guarded_load=args.require_guarded_load,
                 require_receive_recovery=args.require_receive_recovery,
+                require_oscar_checkpoints=args.require_oscar_checkpoints,
             )
         except (OSError, ValueError, TypeError, KeyError) as exc:
             result = dict(passed=False, error=type(exc).__name__ + ": " + str(exc))

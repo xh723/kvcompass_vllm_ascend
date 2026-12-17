@@ -9,6 +9,7 @@ KVCompass 在 vLLM API Server 进程内为请求选择 DP 实例，综合考虑�
 | 首次部署 KVCompass | [安装与参数](#setup) → [纯 HBM 部署](#hbm) → [验收与回退](#verify) |
 | 已有同一纯 HBM 部署的标定配置 | [安装与参数](#setup) → [启动 Active](#active) → [验收与回退](#verify) |
 | 已有共享 DRAM 或 SSD 服务 | [安装与参数](#setup) → [接入开关](#shared) → [标定 DRAM / SSD 并绑定](#calibrate-shared) → [验收与回退](#verify) |
+| 已有 OSCAR 0.30.0 发布版服务 | [OSCAR de82d07 接入和完整前缀验收](docs/42_oscar_release_checkpoints.md) |
 | 换模型、排查启动或路由异常 | [配置变更和排障](#ops) · [架构与源码](#architecture) · [专项文档](#guides) |
 
 <a id="setup"></a>
@@ -236,7 +237,7 @@ touch "$KVCOMPASS_ACTIVE_DISABLE_FILE"
 
 ### 4.1 在原启动环境中设置作用域
 
-沿用第 1.2 节的模型和 DP 参数，按实际服务设置别名、端口与设备。当前共享层适配路径为 `AscendStoreConnector`、`backend=memcache`、`kv_role=kv_both`、`use_layerwise=false`、`load_async=true`。布尔参数使用 JSON 布尔类型。
+沿用第 1.2 节的模型和 DP 参数，按实际服务设置别名、端口与设备。原生共享层使用 `AscendStoreConnector`、`backend=memcache`、`kv_role=kv_both`、`use_layerwise=false`、`load_async=true`。布尔参数使用 JSON 布尔类型。已有 `OscarAscendStoreConnector` 服务请保留原连接器，按[手册 42](docs/42_oscar_release_checkpoints.md)显式启用适配并重新绑定布局。
 
 | KVCompass 环境变量 | 纯 HBM | 已有共享 DRAM | 已有共享 DRAM + SSD |
 | --- | :---: | :---: | :---: |
